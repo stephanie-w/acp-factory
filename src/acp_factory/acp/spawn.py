@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import shutil
-from collections.abc import Generator, Mapping
+from collections.abc import Generator, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -69,6 +69,7 @@ class ProcessSpawner(Protocol):
         silent: bool,
         transcript_recorder: Any,
         permission_hooks: list[Any],
+        additional_directories: Sequence[Path] | None = None,
     ) -> ACPAgent:
         """Construct the agent object that will own the spawned process."""
         ...
@@ -153,6 +154,7 @@ class AcptermProcessSpawner:
         silent: bool,
         transcript_recorder: Any,
         permission_hooks: list[Any],
+        additional_directories: Sequence[Path] | None = None,
     ) -> ACPAgent:
         """Construct an ``ACPAgent`` configured from factory settings."""
         return ACPAgent(
@@ -165,6 +167,7 @@ class AcptermProcessSpawner:
             silent=silent,
             transcript_recorder=transcript_recorder,
             permission_hooks=permission_hooks,
+            additional_directories=additional_directories,
         )
 
     def build_env(self, spec: SpawnSpec) -> dict[str, str]:

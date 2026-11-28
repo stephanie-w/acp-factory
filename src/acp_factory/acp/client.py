@@ -9,7 +9,7 @@ import inspect
 import logging
 import sys
 import uuid
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from types import TracebackType
@@ -23,6 +23,7 @@ from rich.markup import escape as escape_markup
 
 from ..config import AgentConfig, GuardrailsConfig
 from ..resources import (
+    get_bundled_resources_dir,
     parse_frontmatter_summary,
     resolve_resource_dirs,
     resolve_resources,
@@ -66,6 +67,7 @@ class FactoryACPClient:
         config_dir: Path | None = None,
         resources_dir: Path | None = None,
         resource_dirs: list[Path] | None = None,
+        additional_directories: Sequence[str | Path] | None = None,
         instructions: list[str] | None = None,
         discover_apm_resources: bool | None = None,
         session_name: str | None = None,
@@ -91,6 +93,11 @@ class FactoryACPClient:
         )
         self.resources_dir: Path | None = (
             self.resource_dirs[0] if self.resource_dirs else None
+        )
+        self.additional_directories: list[Path] = self._resolve_additional_directories(
+            self.resource_dirs,
+            additional_directories=additional_directories,
+            config_dir=self.config_dir,
         )
         self.agent_config = agent_config
         self.session_name = session_name or f"factory-{uuid.uuid4().hex[:8]}"
@@ -138,6 +145,33 @@ class FactoryACPClient:
 
         self.tracker = TurnEventTracker(thought_max_chars=thought_max_chars)
         self._agent: ACPAgent | None = None
+
+    @staticmethod
+    def _resolve_additional_directories(
+        resource_dirs: Sequence[Path],
+        *,
+        additional_directories: Sequence[str | Path] | None = None,
+        config_dir: Path | None = None,
+    ) -> list[Path]:
+        """Build the deduplicated list of existing directories forwarded via ACP additionalDirectories."""
+        resolved: list[Path] = []
+
+        def _add_if_dir(raw: str | Path) -> None:
+            if not str(raw).strip():
+                return
+            candidate = Path(raw).expanduser()
+            if not candidate.is_absolute() and config_dir is not None:
+                candidate = config_dir / candidate
+            path = candidate.resolve()
+            if path.is_dir() and path not in resolved:
+                resolved.append(path)
+
+        for directory in resource_dirs:
+            _add_if_dir(directory)
+        _add_if_dir(get_bundled_resources_dir())
+        for extra in additional_directories or ():
+            _add_if_dir(extra)
+        return resolved
 
     @property
     def session_id(self) -> str | None:
@@ -223,6 +257,7 @@ class FactoryACPClient:
             silent=self.silent,
             transcript_recorder=self.tracker.recorder,
             permission_hooks=hooks,
+            additional_directories=self.additional_directories or None,
         )
 
         spec = SpawnSpec(

@@ -33,12 +33,14 @@ class _FakeSpawner:
         self._agent = agent
         self.handshake = handshake or SpawnHandshake()
         self.specs: list[SpawnSpec] = []
+        self.create_agent_kwargs: list[dict[str, Any]] = []
 
     def resolve_command(self, agent_cfg: AgentConfig) -> list[str]:
         _ = agent_cfg
         return ["python3", "-c", "pass"]
 
-    def create_agent(self, **_kwargs: Any) -> Any:
+    def create_agent(self, **kwargs: Any) -> Any:
+        self.create_agent_kwargs.append(kwargs)
         return self._agent
 
     def build_env(self, spec: SpawnSpec) -> dict[str, str]:
@@ -870,3 +872,93 @@ async def test_thought_level_falls_back_to_cached_options(tmp_path: Path) -> Non
         config_id="thought_level", session_id="sess-1", value="low"
     )
     assert client.applied_thought_level == "low"
+
+
+async def test_client_forwards_resource_and_bundled_dirs_as_additional_directories(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """FactoryACPClient forwards resource_dirs, bundled resources, and explicit dirs (deduped, existing only)."""
+    monkeypatch.delenv("FACTORY_RESOURCES_DIR", raising=False)
+    monkeypatch.delenv("FACTORY_RESOURCES_DIRS", raising=False)
+
+    ws = tmp_path / "ws"
+    cfg_dir = ws / ".factory"
+    res_a = tmp_path / "res_a"
+    res_b = tmp_path / "res_b"
+    extra_abs = tmp_path / "extra_abs"
+    extra_rel = cfg_dir / "extra_rel"
+    missing_dir = tmp_path / "does_not_exist"
+    not_a_dir = tmp_path / "file.txt"
+    for d in (ws, cfg_dir, res_a, res_b, extra_abs, extra_rel):
+        d.mkdir(parents=True)
+    not_a_dir.write_text("hello", encoding="utf-8")
+
+    bundled = get_bundled_resources_dir().resolve()
+
+    mock_agent = MagicMock()
+    mock_agent.session_id = "sess-dirs"
+    mock_agent.start = AsyncMock()
+    mock_agent.stop = AsyncMock()
+    spawner = _FakeSpawner(mock_agent)
+
+    client = FactoryACPClient(
+        workspace=ws,
+        config_dir=cfg_dir,
+        agent_config=AgentConfig(name="opencode"),
+        resource_dirs=[res_a, res_b, res_a, missing_dir],
+        additional_directories=[
+            bundled,
+            extra_abs,
+            "extra_rel",
+            str(res_b),
+            missing_dir,
+            not_a_dir,
+            "   ",
+        ],
+        discover_apm_resources=False,
+        silent=True,
+        spawner=spawner,
+    )
+    await client.start()
+
+    expected = [
+        res_a.resolve(),
+        res_b.resolve(),
+        bundled,
+        extra_abs.resolve(),
+        extra_rel.resolve(),
+    ]
+    assert client.additional_directories == expected
+    assert len(spawner.create_agent_kwargs) == 1
+    assert spawner.create_agent_kwargs[0]["additional_directories"] == expected
+
+
+async def test_client_forwards_bundled_dir_without_external_resource_dirs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Bundled resources dir is forwarded even when no external resource_dirs are configured."""
+    monkeypatch.delenv("FACTORY_RESOURCES_DIR", raising=False)
+    monkeypatch.delenv("FACTORY_RESOURCES_DIRS", raising=False)
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+
+    mock_agent = MagicMock()
+    mock_agent.session_id = "sess-bundled"
+    mock_agent.start = AsyncMock()
+    mock_agent.stop = AsyncMock()
+    spawner = _FakeSpawner(mock_agent)
+
+    client = FactoryACPClient(
+        workspace=ws,
+        agent_config=AgentConfig(name="opencode"),
+        resource_dirs=[],
+        discover_apm_resources=False,
+        silent=True,
+        spawner=spawner,
+    )
+    await client.start()
+
+    expected = [get_bundled_resources_dir().resolve()]
+    assert client.additional_directories == expected
+    assert spawner.create_agent_kwargs[0]["additional_directories"] == expected

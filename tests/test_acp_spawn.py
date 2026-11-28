@@ -197,3 +197,127 @@ async def test_spawn_override_uses_workspace_env_and_cwd(tmp_path: Path) -> None
     lines = output[0].splitlines()
     assert lines[0] == str(tmp_path.resolve())
     assert lines[1] == "workspace-value"
+
+
+def test_create_agent_forwards_additional_directories(tmp_path: Path) -> None:
+    """AcptermProcessSpawner.create_agent passes additional_directories through to ACPAgent."""
+    dir_a = tmp_path / "res_a"
+    dir_b = tmp_path / "res_b"
+    dir_a.mkdir()
+    dir_b.mkdir()
+
+    agent = AcptermProcessSpawner().create_agent(
+        workspace=tmp_path,
+        agent_binary="opencode",
+        session_name="test-session",
+        auto_approve=True,
+        verbose=False,
+        read_only=True,
+        silent=True,
+        transcript_recorder=None,
+        permission_hooks=[],
+        additional_directories=[dir_a, dir_b],
+    )
+
+    assert agent._additional_directories == (dir_a.resolve(), dir_b.resolve())
+
+
+@pytest.mark.parametrize(
+    ("agent_name", "supports_additional_dirs"),
+    [("opencode", True), ("kiro", False)],
+    ids=["supported", "unsupported-kiro"],
+)
+async def test_additional_directories_handshake_handles_supported_and_unsupported_agents(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    agent_name: str,
+    supports_additional_dirs: bool,
+) -> None:
+    """Supported agents receive additional_directories on session/new; unsupported agents still start cleanly.
+
+    Note: Integration check against the pinned ``acpterm`` handshake contract
+    (exercises ``ACPAgent._initialize_session`` directly so capability gating
+    for unsupported agents like ``kiro`` stays covered end-to-end).
+    """
+    from unittest.mock import AsyncMock
+
+    ws = tmp_path / "ws"
+    res_dir = tmp_path / "resources"
+    ws.mkdir()
+    res_dir.mkdir()
+
+    agent = AcptermProcessSpawner().create_agent(
+        workspace=ws,
+        agent_binary=agent_name,
+        session_name="test-session",
+        auto_approve=True,
+        verbose=False,
+        read_only=True,
+        silent=True,
+        transcript_recorder=None,
+        permission_hooks=[],
+        additional_directories=[res_dir],
+    )
+
+    session_caps = SimpleNamespace(
+        additional_directories=SimpleNamespace() if supports_additional_dirs else None,
+        fork=None,
+        resume=None,
+    )
+    init_resp = SimpleNamespace(
+        agent_capabilities=SimpleNamespace(
+            session_capabilities=session_caps,
+            load_session=False,
+        )
+    )
+    new_session_resp = SimpleNamespace(
+        session_id="sess-1",
+        config_options=None,
+        modes=None,
+    )
+
+    fake_conn = SimpleNamespace(
+        initialize=AsyncMock(return_value=init_resp),
+        new_session=AsyncMock(return_value=new_session_resp),
+    )
+
+    from acpterm import config as acpterm_config
+    from acpterm import session_store as acpterm_session_store
+
+    monkeypatch.setattr(
+        acpterm_agent_mod,
+        "ClientSideConnection",
+        lambda _client, _writer, _reader: fake_conn,
+    )
+    monkeypatch.setattr(acpterm_agent_cache, "store", lambda *_a, **_kw: None)
+    monkeypatch.setattr(acpterm_session_store, "remove", lambda *_a, **_kw: None)
+    monkeypatch.setattr(
+        acpterm_config.Config,
+        "load",
+        classmethod(
+            lambda _cls: SimpleNamespace(
+                get_default_model=lambda _name: None,
+                get_default_mode=lambda _name: None,
+            )
+        ),
+    )
+
+    await agent._initialize_session(
+        cast(Any, object()),
+        None,
+        None,
+        cast(Any, object()),
+        target=None,
+        load_existing=False,
+        fork_from=None,
+        model_override=None,
+        mode_override=None,
+    )
+
+    assert agent.session_id == "sess-1"
+    fake_conn.new_session.assert_awaited_once()
+    call_kwargs = fake_conn.new_session.call_args.kwargs
+    if supports_additional_dirs:
+        assert call_kwargs["additional_directories"] == [str(res_dir.resolve())]
+    else:
+        assert "additional_directories" not in call_kwargs
