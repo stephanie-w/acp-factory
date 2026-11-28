@@ -85,12 +85,12 @@ version = "1"
 
 [agent]
 name = "opencode"
-persona = "personas/architect.md"
+persona = "agents/architect.agent.md"
 
 task = "personal-default-task"
 ```
 
-Place personas and skills alongside the config file (e.g. `~/.acp-factory/personas/architect.md`, `~/.acp-factory/skills/<skill>/SKILL.md`).
+Place agent personas and skills alongside the config file (e.g. `~/.acp-factory/agents/architect.agent.md`, `~/.acp-factory/skills/<skill>/SKILL.md`).
 
 ---
 
@@ -104,7 +104,7 @@ acp-factory init --multi-stage
 
 This creates:
 - `.factory/config.toml` — Stage definitions (`triage`, `spec`, `build`, `review`) and reusable checks (`lint`, `test`, `review`)
-- `.factory/personas/` and `.factory/prompts/` — Optional local overrides (core orchestration personas, prompts, and skills are bundled in `acp-factory`)
+- Core orchestration personas (`agents/*.agent.md`), prompts (`prompts/*.md`), and skills are bundled in `acp-factory`; optional local `.factory/agents/`, `.factory/prompts/`, and `.factory/skills/` overrides are not scaffolded
 - `apm.yml` — Agent Package Manager manifest for domain skills, instructions, and MCP dependencies (auto-discovered via `apm.lock.yaml` / `.agents/`)
 
 *(For a simple single-file config, run `acp-factory init` to generate `factory.yaml`.)*
@@ -234,7 +234,7 @@ Override agent, persona, or attach a skill on the CLI:
 acp-factory run "Review the pagination implementation" \
   --stage review \
   --agent opencode \
-  --persona .factory/personas/reviewer.md \
+  --persona .factory/agents/reviewer.agent.md \
   --skill code-reviewer \
   --read-only
 ```
