@@ -217,7 +217,7 @@ class StageConfig(BaseModel):
     )
     persona: str | None = Field(
         default=None,
-        description="Path to stage persona Markdown file (e.g. '.factory/personas/implementer.md')",
+        description="Path to stage persona Markdown file (e.g. 'agents/implementer.agent.md')",
     )
     skills: list[str] = Field(
         default_factory=list,

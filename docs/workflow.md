@@ -136,7 +136,7 @@ stateDiagram-v2
 ### A. Domain-Agnostic Factory Core vs. Pluggable Domain Skills
 `acp-factory` separates **universal factory governance** from **domain/tech-stack specifics**:
 
-1. **Universal Factory Core (`.factory/personas/`, `.factory/prompts/`, and bundled `skills/`)**:
+1. **Universal Factory Core (bundled `agents/*.agent.md`, `prompts/*.md`, and `skills/`, with optional `.factory/` overrides)**:
    - **Triage (`issue-triage`)**: Fact-checks claims against the repository, distinguishes `DUPLICATE` vs. `ALSO_FIXES`, and enforces single-PR sizing (**< ~400 changed lines** in one cohesive area) or outputs a build-order `### Suggested Split` (`STATUS: TOO_BIG`).
    - **Specification (`spec-writer`)**: Produces a falsifiable `## Acceptance Criteria` table (`| ID | Done when | How to check |` using `AC-1`, `AC-2`, ...) and applies the **cost-to-undo + dependency/compute/IAM filter** to decide between `## Assumptions` (`STATUS: SPEC_READY`) and `## Open Questions` (`STATUS: NEEDS_HUMAN` with 2-3 options + recommendation).
    - **Builder (`tdd-builder`)**: Turns each `AC-n` row into an executable local check/test first, implements minimal root-cause changes within `## Files to Touch`, probes bad/borderline inputs (including `NaN`/`Inf`/`null`/batch boundaries), and follows the 7-point quality standard.

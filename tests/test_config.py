@@ -260,40 +260,27 @@ def test_builtin_skills_and_nested_apm_resolution(tmp_path: Path) -> None:
     assert custom_resolved == [agents_skill.resolve(), nested_apm_skill.resolve()]
 
 
-def test_scaffolded_stage_prose_comes_from_bundled_resources(
+def test_scaffolded_multi_stage_writes_only_config_and_apm_manifest(
     tmp_path: Path,
 ) -> None:
-    """Scaffolded personas and prompts are the bundled catalog content, not inline copies."""
+    """Multi-stage scaffolding relies on bundled resources instead of local copies."""
     from typer.testing import CliRunner
 
     from acp_factory import cli
-    from acp_factory.resources import load_bundled_text
 
     runner = CliRunner()
     result = runner.invoke(cli.app, ["init", "--multi-stage", "--path", str(tmp_path)])
     assert result.exit_code == 0
 
-    expected_files = {
-        ".factory/personas/triage.md": "agents/triage.agent.md",
-        ".factory/personas/architect.md": "agents/architect.agent.md",
-        ".factory/personas/implementer.md": "agents/implementer.agent.md",
-        ".factory/personas/reviewer.md": "agents/reviewer.agent.md",
-        ".factory/personas/security.md": "agents/security.agent.md",
-        ".factory/prompts/TRIAGE.md": "prompts/triage.md",
-        ".factory/prompts/SPEC.md": "prompts/spec.md",
-        ".factory/prompts/BUILD.md": "prompts/build.md",
-        ".factory/prompts/REVIEW.md": "prompts/review.md",
-        ".factory/prompts/SECURITY.md": "prompts/security.md",
-        ".factory/prompts/RETRO.md": "prompts/retro.md",
-    }
-    for scaffolded, bundled_source in expected_files.items():
-        content = (tmp_path / scaffolded).read_text(encoding="utf-8")
-        assert content == load_bundled_text(bundled_source)
-        assert content.endswith("\n")
-        assert not content.endswith("\n\n")
+    factory_dir = tmp_path / ".factory"
+    assert (factory_dir / "config.toml").is_file()
+    assert (tmp_path / "apm.yml").is_file()
+    assert not (factory_dir / "personas").exists()
+    assert not (factory_dir / "prompts").exists()
+    assert not (factory_dir / "skills").exists()
 
-    assert not hasattr(cli, "DEFAULT_PERSONAS")
-    assert not hasattr(cli, "DEFAULT_STAGE_PROMPTS")
+    assert not hasattr(cli, "_SCAFFOLD_PERSONAS")
+    assert not hasattr(cli, "_SCAFFOLD_STAGE_PROMPTS")
 
 
 def test_scaffolded_config_files_come_from_bundled_templates(tmp_path: Path) -> None:
@@ -326,7 +313,7 @@ def test_scaffolded_config_files_come_from_bundled_templates(tmp_path: Path) -> 
     # template content drift that would silently change `init` output.
     expected_sha256 = {
         "factory.yaml": "e8aac907dbc7b310bb9bad1562021e439bda21712c5b266686328a07da576c3f",
-        ".factory/config.toml": "9c2fe87cdbac994d5523c9c6b84a4f8f954210408a7c086361c8cc9761bc539e",
+        ".factory/config.toml": "0b7d402236a9ae9c1c58f7116d2455cafbe03b9081ee4a73518ac00d79065779",
         "apm.yml": "95140312db2d7109299f321c36662e74b322085d784d549b60d251b673b6f1ce",
     }
     for relative_path, expected_digest in expected_sha256.items():
@@ -370,28 +357,58 @@ def test_scaffolded_init_writes_nothing_when_template_is_missing(
     assert not (tmp_path / "apm.yml").exists()
 
 
-def test_scaffolded_init_writes_nothing_when_bundle_is_incomplete(
+def test_copied_template_resolves_bundled_resources_without_local_overrides(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A missing bundled resource aborts before any scaffolded file is written."""
-    from typer.testing import CliRunner
+    """A verbatim template config resolves every stage and named check from the bundle."""
+    from acp_factory.resources import load_bundled_text, load_markdown_or_inline
 
-    from acp_factory import cli
+    monkeypatch.delenv("FACTORY_RESOURCES_DIR", raising=False)
+    monkeypatch.delenv("FACTORY_RESOURCES_DIRS", raising=False)
 
-    monkeypatch.setattr(
-        cli,
-        "_SCAFFOLD_PERSONAS",
-        {"triage.md": "agents/does-not-exist.agent.md"},
+    factory_dir = tmp_path / ".factory"
+    factory_dir.mkdir(parents=True)
+    (factory_dir / "config.toml").write_text(
+        load_bundled_text("templates/config.toml"), encoding="utf-8"
     )
 
-    result = CliRunner().invoke(
-        cli.app, ["init", "--multi-stage", "--path", str(tmp_path)]
+    cfg = FactoryConfig.discover(tmp_path)
+    stage_names = (
+        "triage",
+        "spec",
+        "build",
+        "review",
+        "retro",
+        "refactor-plan",
+        "refactor-apply",
+        "refactor-review",
     )
+    for stage_name in stage_names:
+        stage_cfg = cfg.with_overrides(
+            stage=stage_name, workspace=tmp_path, task="smoke"
+        )
+        client = FactoryACPClient(
+            workspace=tmp_path,
+            agent_config=stage_cfg.agent,
+            config_dir=stage_cfg.config_dir,
+        )
+        assert client.persona_text, stage_name
+        assert client.skill_paths, stage_name
+        assert "## Task Context" in stage_cfg.task, stage_name
 
-    assert result.exit_code == 1
-    assert "Failed to load bundled scaffold resources" in result.output
-    assert not (tmp_path / ".factory").exists()
-    assert not (tmp_path / "apm.yml").exists()
+    for check_name in ("review", "security"):
+        check = cfg.named_checks[check_name]
+        assert check.persona is not None, check_name
+        assert check.prompt is not None, check_name
+        assert resolve_persona_text(
+            check.persona, workspace=tmp_path, config_dir=cfg.config_dir
+        ), check_name
+        assert load_markdown_or_inline(
+            check.prompt, workspace=tmp_path, config_dir=cfg.config_dir
+        ), check_name
+
+    for local_dir in ("personas", "agents", "prompts"):
+        assert not (factory_dir / local_dir).exists(), local_dir
 
 
 def test_scaffolded_multi_stage_config_resolves_all_stages_and_skills(

@@ -18,44 +18,44 @@ max_cost_usd = 2.00
 agent = "opencode"
 mode = "plan"
 read_only = true
-persona = "personas/triage.md"
+persona = "agents/triage.agent.md"
 skills = ["issue-triage"]
-prompt = "prompts/TRIAGE.md"
+prompt = "prompts/triage.md"
 checks = ["validate-triage"]
 
 [stages.spec]
 agent = "opencode"
 mode = "plan"
 read_only = true
-persona = "personas/architect.md"
+persona = "agents/architect.agent.md"
 skills = ["spec-writer"]
-prompt = "prompts/SPEC.md"
+prompt = "prompts/spec.md"
 checks = ["validate-spec"]
 
 [stages.build]
 agent = "opencode"
 read_only = false
 pre = ["uv sync --frozen"]
-persona = "personas/implementer.md"
+persona = "agents/implementer.agent.md"
 skills = ["tdd-builder"]
-prompt = "prompts/BUILD.md"
+prompt = "prompts/build.md"
 checks = ["lint", "test"]
 
 [stages.review]
 agent = "opencode"
 read_only = true
-persona = "personas/reviewer.md"
+persona = "agents/reviewer.agent.md"
 skills = ["code-reviewer", "security-auditor"]
-prompt = "prompts/REVIEW.md"
+prompt = "prompts/review.md"
 checks = ["validate-review"]
 
 [stages.retro]
 agent = "opencode"
 mode = "plan"
 read_only = true
-persona = "personas/architect.md"
+persona = "agents/architect.agent.md"
 skills = ["retro"]
-prompt = "prompts/RETRO.md"
+prompt = "prompts/retro.md"
 checks = []
 
 # Built-in Refactoring Flow (`flow:refactor`) stages
@@ -113,11 +113,11 @@ command = "git diff --name-only --diff-filter=ACMR main -- '*.py' | xargs -r uv 
 command = "uv run --frozen pytest"
 
 [checks.review]
-persona = "personas/reviewer.md"
+persona = "agents/reviewer.agent.md"
 skills = ["code-reviewer"]
-prompt = "prompts/REVIEW.md"
+prompt = "prompts/review.md"
 
 [checks.security]
-persona = "personas/security.md"
+persona = "agents/security.agent.md"
 skills = ["security-auditor"]
-prompt = "prompts/SECURITY.md"
+prompt = "prompts/security.md"

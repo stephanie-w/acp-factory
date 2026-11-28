@@ -123,25 +123,6 @@ _SCAFFOLD_TEMPLATE_FILES: dict[str, str] = {
     "apm.yml": "templates/apm.yml",
 }
 
-# Scaffolded filename -> bundle-relative source. Prose lives in the resources
-# catalog; only the destination layout is encoded here.
-_SCAFFOLD_PERSONAS: dict[str, str] = {
-    "triage.md": "agents/triage.agent.md",
-    "architect.md": "agents/architect.agent.md",
-    "implementer.md": "agents/implementer.agent.md",
-    "reviewer.md": "agents/reviewer.agent.md",
-    "security.md": "agents/security.agent.md",
-}
-
-_SCAFFOLD_STAGE_PROMPTS: dict[str, str] = {
-    "TRIAGE.md": "prompts/triage.md",
-    "SPEC.md": "prompts/spec.md",
-    "BUILD.md": "prompts/build.md",
-    "REVIEW.md": "prompts/review.md",
-    "SECURITY.md": "prompts/security.md",
-    "RETRO.md": "prompts/retro.md",
-}
-
 
 @app.command("run")
 def run_cmd(
@@ -1017,7 +998,7 @@ def init_cmd(
         bool,
         typer.Option(
             "--multi-stage",
-            help="Scaffold .factory/config.toml with stage personas, prompts, and apm.yml.",
+            help="Scaffold .factory/config.toml and apm.yml using bundled core resources.",
         ),
     ] = False,
     force: Annotated[
@@ -1044,20 +1025,13 @@ def init_cmd(
             )
             raise typer.Exit(code=1)
 
-        # Load every bundled file up front so a broken package fails before any
-        # scaffolded file (or directory) is written.
+        # Load the bundled templates up front so a broken package fails before any
+        # scaffolded file (or directory) is written. Core personas, prompts, and
+        # skills stay bundled; local .factory/ overrides are opt-in.
         try:
             template_contents = {
-                name: load_bundled_text(source)
-                for name, source in _SCAFFOLD_TEMPLATE_FILES.items()
-            }
-            persona_contents = {
-                name: load_bundled_text(source)
-                for name, source in _SCAFFOLD_PERSONAS.items()
-            }
-            prompt_contents = {
-                name: load_bundled_text(source)
-                for name, source in _SCAFFOLD_STAGE_PROMPTS.items()
+                name: load_bundled_text(_SCAFFOLD_TEMPLATE_FILES[name])
+                for name in ("config.toml", "apm.yml")
             }
         except (OSError, ValueError) as exc:
             console.print(
@@ -1065,24 +1039,9 @@ def init_cmd(
             )
             raise typer.Exit(code=1) from exc
 
-        (factory_dir / "personas").mkdir(parents=True, exist_ok=True)
-        (factory_dir / "prompts").mkdir(parents=True, exist_ok=True)
-        (factory_dir / "skills").mkdir(parents=True, exist_ok=True)
-
+        factory_dir.mkdir(parents=True, exist_ok=True)
         config_toml.write_text(template_contents["config.toml"], encoding="utf-8")
         console.print(f"[bold green]✓ Created[/bold green] {config_toml}")
-
-        for name, content in persona_contents.items():
-            p_file = factory_dir / "personas" / name
-            if not p_file.exists() or force:
-                p_file.write_text(content.rstrip("\n") + "\n", encoding="utf-8")
-                console.print(f"[bold green]✓ Created[/bold green] {p_file}")
-
-        for name, content in prompt_contents.items():
-            pr_file = factory_dir / "prompts" / name
-            if not pr_file.exists() or force:
-                pr_file.write_text(content.rstrip("\n") + "\n", encoding="utf-8")
-                console.print(f"[bold green]✓ Created[/bold green] {pr_file}")
 
         apm_file = base_dir / "apm.yml"
         if not apm_file.exists() or force:
