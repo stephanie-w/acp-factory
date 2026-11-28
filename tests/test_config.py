@@ -260,27 +260,56 @@ def test_builtin_skills_and_nested_apm_resolution(tmp_path: Path) -> None:
     assert custom_resolved == [agents_skill.resolve(), nested_apm_skill.resolve()]
 
 
-def test_scaffolded_multi_stage_writes_only_config_and_apm_manifest(
+def test_scaffolded_default_writes_only_config_and_apm_manifest(
     tmp_path: Path,
 ) -> None:
-    """Multi-stage scaffolding relies on bundled resources instead of local copies."""
+    """Plain init defaults to the multi-stage layout using bundled resources."""
     from typer.testing import CliRunner
 
     from acp_factory import cli
 
     runner = CliRunner()
-    result = runner.invoke(cli.app, ["init", "--multi-stage", "--path", str(tmp_path)])
+    result = runner.invoke(cli.app, ["init", "--path", str(tmp_path)])
     assert result.exit_code == 0
 
     factory_dir = tmp_path / ".factory"
     assert (factory_dir / "config.toml").is_file()
     assert (tmp_path / "apm.yml").is_file()
+    assert not (tmp_path / "factory.yaml").exists()
     assert not (factory_dir / "personas").exists()
     assert not (factory_dir / "prompts").exists()
     assert not (factory_dir / "skills").exists()
 
     assert not hasattr(cli, "_SCAFFOLD_PERSONAS")
     assert not hasattr(cli, "_SCAFFOLD_STAGE_PROMPTS")
+
+
+def test_scaffolded_multi_stage_flag_matches_plain_init(tmp_path: Path) -> None:
+    """The --multi-stage flag stays a compatible no-op for existing callers."""
+    from typer.testing import CliRunner
+
+    from acp_factory import cli
+
+    runner = CliRunner()
+    default_dir = tmp_path / "default"
+    default_dir.mkdir()
+    result = runner.invoke(cli.app, ["init", "--path", str(default_dir)])
+    assert result.exit_code == 0
+
+    legacy_dir = tmp_path / "legacy"
+    legacy_dir.mkdir()
+    result = runner.invoke(
+        cli.app, ["init", "--multi-stage", "--path", str(legacy_dir)]
+    )
+    assert result.exit_code == 0
+
+    assert (default_dir / ".factory" / "config.toml").read_bytes() == (
+        legacy_dir / ".factory" / "config.toml"
+    ).read_bytes()
+    assert (default_dir / "apm.yml").read_bytes() == (
+        legacy_dir / "apm.yml"
+    ).read_bytes()
+    assert not (legacy_dir / "factory.yaml").exists()
 
 
 def test_scaffolded_config_files_come_from_bundled_templates(tmp_path: Path) -> None:
@@ -293,13 +322,15 @@ def test_scaffolded_config_files_come_from_bundled_templates(tmp_path: Path) -> 
     runner = CliRunner()
 
     single_file = tmp_path / "factory.yaml"
-    result = runner.invoke(cli.app, ["init", "--path", str(single_file)])
+    result = runner.invoke(
+        cli.app, ["init", "--single-stage", "--path", str(single_file)]
+    )
     assert result.exit_code == 0
     assert single_file.read_text(encoding="utf-8") == load_bundled_text(
         "templates/factory.yaml"
     )
 
-    result = runner.invoke(cli.app, ["init", "--multi-stage", "--path", str(tmp_path)])
+    result = runner.invoke(cli.app, ["init", "--path", str(tmp_path)])
     assert result.exit_code == 0
     assert (tmp_path / ".factory" / "config.toml").read_text(
         encoding="utf-8"
@@ -328,9 +359,9 @@ def test_scaffolded_config_files_come_from_bundled_templates(tmp_path: Path) -> 
 @pytest.mark.parametrize(
     ("template_name", "extra_args", "scaffolded_file"),
     [
-        ("config.toml", ["--multi-stage"], ".factory/config.toml"),
-        ("apm.yml", ["--multi-stage"], "apm.yml"),
-        ("factory.yaml", [], "factory.yaml"),
+        ("config.toml", [], ".factory/config.toml"),
+        ("apm.yml", [], "apm.yml"),
+        ("factory.yaml", ["--single-stage"], "factory.yaml"),
     ],
 )
 def test_scaffolded_init_writes_nothing_when_template_is_missing(
@@ -355,6 +386,46 @@ def test_scaffolded_init_writes_nothing_when_template_is_missing(
     assert "Failed to load bundled scaffold resources" in result.output
     assert not (tmp_path / scaffolded_file).exists()
     assert not (tmp_path / "apm.yml").exists()
+
+
+def test_scaffolded_init_rejects_conflicting_stage_flags(tmp_path: Path) -> None:
+    """--multi-stage and --single-stage cannot be combined."""
+    from typer.testing import CliRunner
+
+    from acp_factory import cli
+
+    result = CliRunner().invoke(
+        cli.app,
+        ["init", "--multi-stage", "--single-stage", "--path", str(tmp_path)],
+    )
+
+    assert result.exit_code == 1
+    assert "mutually exclusive" in result.output
+    assert not (tmp_path / ".factory").exists()
+    assert not (tmp_path / "factory.yaml").exists()
+    assert not (tmp_path / "apm.yml").exists()
+
+
+def test_scaffolded_init_respects_existing_config_unless_forced(tmp_path: Path) -> None:
+    """Existing .factory/config.toml blocks plain init until --force is passed."""
+    from typer.testing import CliRunner
+
+    from acp_factory import cli
+
+    runner = CliRunner()
+    first = runner.invoke(cli.app, ["init", "--path", str(tmp_path)])
+    assert first.exit_code == 0
+    config_toml = tmp_path / ".factory" / "config.toml"
+    original = config_toml.read_bytes()
+
+    second = runner.invoke(cli.app, ["init", "--path", str(tmp_path)])
+    assert second.exit_code == 1
+    assert "File already exists" in second.output
+    assert config_toml.read_bytes() == original
+
+    forced = runner.invoke(cli.app, ["init", "--force", "--path", str(tmp_path)])
+    assert forced.exit_code == 0
+    assert config_toml.read_bytes() == original
 
 
 def test_copied_template_resolves_bundled_resources_without_local_overrides(
@@ -411,7 +482,7 @@ def test_copied_template_resolves_bundled_resources_without_local_overrides(
         assert not (factory_dir / local_dir).exists(), local_dir
 
 
-def test_scaffolded_multi_stage_config_resolves_all_stages_and_skills(
+def test_scaffolded_default_config_resolves_all_stages_and_skills(
     tmp_path: Path,
 ) -> None:
     from typer.testing import CliRunner
@@ -419,7 +490,7 @@ def test_scaffolded_multi_stage_config_resolves_all_stages_and_skills(
     from acp_factory.cli import app
 
     runner = CliRunner()
-    result = runner.invoke(app, ["init", "--multi-stage", "--path", str(tmp_path)])
+    result = runner.invoke(app, ["init", "--path", str(tmp_path)])
     assert result.exit_code == 0
 
     cfg = FactoryConfig.discover(tmp_path)

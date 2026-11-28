@@ -26,7 +26,7 @@ Instead of maintaining a local database that can drift out of sync with GitHub, 
 
 #### Problems Solved
 1. **Configuration Drift**: Copying `.factory/config.toml`, `.factory/personas/`, and `.factory/prompts/` into every repository creates maintenance drift whenever prompts or rubrics improve.
-2. **Onboarding Friction**: Requiring `acp-factory init --multi-stage` commits inside every target repository before the factory can triage or build an issue slows adoption.
+2. **Onboarding Friction**: Requiring `acp-factory init` commits inside every target repository before the factory can triage or build an issue slows adoption.
 
 #### Design
 - **Central Prompts, Personas & Skills**: A single fleet `.factory/config.toml` provides `[agent]`, `[stages.*]`, role personas, stage prompts, and orchestration skills (resolved from `.factory/`, optional `resource_dirs`, or `acp-factory`'s package-bundled defaults). When a stage is absent, `acp-factory` falls back to built-in read-only/agent defaults but applies **no** bundled persona/prompt/skills automatically. Target repos can optionally append domain `skills`/`instructions` in their local `.factory/config.toml`, and `apm`-installed skills/instructions are auto-discovered from `apm.lock.yaml` / `.agents/` / `apm_modules/`.
