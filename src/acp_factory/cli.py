@@ -998,7 +998,14 @@ def init_cmd(
         bool,
         typer.Option(
             "--multi-stage",
-            help="Scaffold .factory/config.toml and apm.yml using bundled core resources.",
+            help="Compatible no-op; .factory/config.toml is scaffolded by default.",
+        ),
+    ] = False,
+    single_stage: Annotated[
+        bool,
+        typer.Option(
+            "--single-stage",
+            help="Scaffold the legacy single-file factory.yaml instead.",
         ),
     ] = False,
     force: Annotated[
@@ -1010,8 +1017,14 @@ def init_cmd(
         ),
     ] = False,
 ) -> None:
-    """Create starter acp-factory configuration (single factory.yaml or .factory/ multi-stage layout)."""
-    if multi_stage:
+    """Create starter acp-factory configuration (.factory/ multi-stage by default)."""
+    if multi_stage and single_stage:
+        console.print(
+            "[bold red]--multi-stage and --single-stage are mutually exclusive.[/bold red]"
+        )
+        raise typer.Exit(code=1)
+
+    if not single_stage:
         base_dir = (
             path.resolve()
             if path.is_dir() or not path.suffix

@@ -99,15 +99,15 @@ Place agent personas and skills alongside the config file (e.g. `~/.acp-factory/
 ### 1. Scaffold a Multi-Stage `.factory/` Workspace
 
 ```bash
-acp-factory init --multi-stage
+acp-factory init
 ```
 
 This creates:
-- `.factory/config.toml` — Stage definitions (`triage`, `spec`, `build`, `review`) and reusable checks (`lint`, `test`, `review`)
+- `.factory/config.toml` — Stage definitions (`triage`, `spec`, `build`, `review`, `retro`) and reusable checks (`lint`, `test`, `review`)
 - Core orchestration personas (`agents/*.agent.md`), prompts (`prompts/*.md`), and skills are bundled in `acp-factory`; optional local `.factory/agents/`, `.factory/prompts/`, and `.factory/skills/` overrides are not scaffolded
 - `apm.yml` — Agent Package Manager manifest for domain skills, instructions, and MCP dependencies (auto-discovered via `apm.lock.yaml` / `.agents/`)
 
-*(For a simple single-file config, run `acp-factory init` to generate `factory.yaml`.)*
+Plain `init` now defaults to this multi-stage layout. For backward compatibility, `--multi-stage` remains accepted as a no-op, and `acp-factory init --single-stage` still scaffolds a simple single-file `factory.yaml`.
 
 ### 2. Run a GitHub Issue Workflow (or Dry-Run)
 
