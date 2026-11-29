@@ -20,7 +20,12 @@ from ..config import AgentConfig, CheckConfig, FactoryConfig, StageBranchConfig
 from ..github import DryRunPlan
 from ..ui.display import FactoryDisplay
 from ..verdict import BranchReport, StageVerdict, aggregate_branch_responses
-from .artifacts import RunArtifactStore, RunMetadata
+from .artifacts import (
+    BranchArtifacts,
+    PrimeArtifacts,
+    RunArtifactStore,
+    RunMetadata,
+)
 from .checks import CheckResult, run_checks_sequential, run_shell_command
 from .prompts import (
     EMPTY_OUTPUT_FAILURE_REASON,
@@ -484,6 +489,8 @@ async def run_factory(
     turn_transcripts: list[str] = []
     turn_summaries: list[dict[str, Any]] = []
     turn_condensed: list[dict[str, Any]] = []
+    prime_artifacts: PrimeArtifacts | None = None
+    branch_artifacts: list[BranchArtifacts] = []
     preserved_wt: Path | None = None
     session_id: str | None = None
     session_title: str | None = None
@@ -635,9 +642,18 @@ async def run_factory(
                 session_id = _clean_session_id(prime.session_id)
                 base_session_id = session_id
                 session_title = prime.session_title
-                turn_transcripts.extend(prime.turn_transcripts)
-                turn_summaries.extend(prime.turn_summaries)
-                turn_condensed.extend(prime.turn_condensed)
+                prime_artifacts = PrimeArtifacts(
+                    session_id=session_id,
+                    session_title=prime.session_title,
+                    agent=prime_agent.name,
+                    succeeded=prime.succeeded,
+                    attempts_used=prime.attempts_used,
+                    failure_reason=prime.failure_reason,
+                    turn_transcripts=prime.turn_transcripts,
+                    turn_summaries=prime.turn_summaries,
+                    turn_condensed=prime.turn_condensed,
+                    usage=prime.usage,
+                )
 
                 if prime.budget_breached:
                     failure_reason = prime.failure_reason
@@ -694,10 +710,27 @@ async def run_factory(
                         spawner=spawner,
                     )
                     run_turns_used = branch_session.turns_used
-                    turn_transcripts.extend(branch_session.turn_transcripts)
-                    turn_summaries.extend(branch_session.turn_summaries)
-                    turn_condensed.extend(branch_session.turn_condensed)
                     check_history.extend(branch_session.check_history)
+                    branch_artifacts.append(
+                        BranchArtifacts(
+                            name=stage_branch.name,
+                            agent=branch_agent.name,
+                            succeeded=branch_session.succeeded,
+                            attempts_used=branch_session.attempts_used,
+                            title=stage_branch.title,
+                            session_id=branch_session.session_id,
+                            parent_session_id=(
+                                base_session_id if branch_session.forked else None
+                            ),
+                            forked=branch_session.forked,
+                            failure_reason=branch_session.failure_reason,
+                            turn_transcripts=branch_session.turn_transcripts,
+                            turn_summaries=branch_session.turn_summaries,
+                            turn_condensed=branch_session.turn_condensed,
+                            check_history=branch_session.check_history,
+                            usage=branch_session.usage,
+                        )
+                    )
                     branch_outcomes.append(
                         BranchRunOutcome(
                             name=stage_branch.name,
@@ -781,6 +814,8 @@ async def run_factory(
         turn_summaries=turn_summaries,
         turn_condensed=turn_condensed,
         last_response_text=last_response_text,
+        prime=prime_artifacts,
+        branches=branch_artifacts,
         metadata=RunMetadata(
             flow=flow,
             issue_number=issue_number,

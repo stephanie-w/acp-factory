@@ -5,7 +5,8 @@ from __future__ import annotations
 import json
 import logging
 import re
-from dataclasses import dataclass
+from collections.abc import Sequence
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -33,8 +34,101 @@ class RunMetadata:
     head_sha: str | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class PrimeArtifacts:
+    """Artifacts produced by the read-only prime session of a branched run."""
+
+    session_id: str | None = None
+    session_title: str | None = None
+    agent: str | None = None
+    succeeded: bool = False
+    attempts_used: int = 0
+    failure_reason: str | None = None
+    turn_transcripts: list[str] = field(default_factory=list)
+    turn_summaries: list[dict[str, Any]] = field(default_factory=list)
+    turn_condensed: list[dict[str, Any]] = field(default_factory=list)
+    usage: UsageTotals = field(default_factory=UsageTotals)
+
+
+@dataclass(frozen=True, slots=True)
+class BranchArtifacts:
+    """Artifacts and fork lineage produced by one configured stage branch."""
+
+    name: str
+    agent: str
+    succeeded: bool
+    attempts_used: int
+    title: str | None = None
+    session_id: str | None = None
+    parent_session_id: str | None = None
+    forked: bool = False
+    failure_reason: str | None = None
+    turn_transcripts: list[str] = field(default_factory=list)
+    turn_summaries: list[dict[str, Any]] = field(default_factory=list)
+    turn_condensed: list[dict[str, Any]] = field(default_factory=list)
+    check_history: list[list[CheckResult]] = field(default_factory=list)
+    usage: UsageTotals = field(default_factory=UsageTotals)
+
+
 def _slugify(name: str) -> str:
     return re.sub(r"[^a-zA-Z0-9_-]+", "-", name.strip().lower()).strip("-") or "check"
+
+
+def _branch_slug(name: str, used_slugs: set[str]) -> str:
+    """Return a unique, path-safe directory slug for a branch name."""
+    base = re.sub(r"[^a-zA-Z0-9_-]+", "-", name.strip().lower()).strip("-") or "branch"
+    slug = base
+    suffix = 2
+    while slug in used_slugs:
+        slug = f"{base}-{suffix}"
+        suffix += 1
+    used_slugs.add(slug)
+    return slug
+
+
+def _usage_dict(usage: UsageTotals) -> dict[str, Any]:
+    """Return the JSON shape shared by top-level, prime, and branch usage."""
+    return {
+        "total_tokens": usage.tokens,
+        "total_cost_usd": round(usage.cost_usd, 6),
+        "total_turns": usage.turns,
+        "telemetry_available": bool(usage.tokens > 0 or usage.cost_usd > 0),
+    }
+
+
+def _write_session_attempts(
+    session_dir: Path,
+    *,
+    turn_transcripts: list[str],
+    turn_summaries: list[dict[str, Any]],
+    turn_condensed: list[dict[str, Any]],
+    check_history: list[list[CheckResult]] | None = None,
+) -> None:
+    """Write one session's per-attempt transcripts and check logs under ``session_dir``."""
+    max_turns = max(len(turn_transcripts), len(turn_summaries), len(turn_condensed))
+    for idx in range(1, max_turns + 1):
+        attempt_dir = session_dir / f"attempt-{idx}"
+        attempt_dir.mkdir(parents=True, exist_ok=True)
+        if idx - 1 < len(turn_transcripts):
+            (attempt_dir / "transcript.md").write_text(
+                turn_transcripts[idx - 1], encoding="utf-8"
+            )
+        if turn_summaries and idx - 1 < len(turn_summaries):
+            (attempt_dir / "transcript.json").write_text(
+                json.dumps(turn_summaries[idx - 1], indent=2), encoding="utf-8"
+            )
+        if turn_condensed and idx - 1 < len(turn_condensed):
+            (attempt_dir / "transcript.summary.json").write_text(
+                json.dumps(turn_condensed[idx - 1], indent=2), encoding="utf-8"
+            )
+
+    for idx, attempt_checks in enumerate(check_history or [], start=1):
+        attempt_dir = session_dir / f"attempt-{idx}"
+        attempt_dir.mkdir(parents=True, exist_ok=True)
+        for chk_idx, chk_res in enumerate(attempt_checks, start=1):
+            slug = _slugify(chk_res.name)
+            log_file = attempt_dir / f"check-{chk_idx}-{slug}.log"
+            log_file.write_text(chk_res.raw_output, encoding="utf-8")
 
 
 def _build_review_report(response_text: str) -> str:
@@ -221,11 +315,12 @@ class RunArtifactStore:
         turn_condensed: list[dict[str, Any]] | None = None,
         last_response_text: str = "",
         metadata: RunMetadata | None = None,
+        prime: PrimeArtifacts | None = None,
+        branches: Sequence[BranchArtifacts] | None = None,
     ) -> Path:
         """Write structured run logs into `<runs_dir>/<run-id>/` and return that dir."""
         runs_dir = self._runs_dir
         config = self._config
-        usage = usage or UsageTotals()
         meta = metadata or RunMetadata()
         run_dir = runs_dir / run_id
         run_dir.mkdir(parents=True, exist_ok=True)
@@ -235,34 +330,51 @@ class RunArtifactStore:
                 "\n\n".join(setup_logs), encoding="utf-8"
             )
 
-        max_turns = max(
-            len(turn_transcripts),
-            len(turn_summaries or []),
-            len(turn_condensed or []),
-        )
-        for idx in range(1, max_turns + 1):
-            attempt_dir = run_dir / f"attempt-{idx}"
-            attempt_dir.mkdir(parents=True, exist_ok=True)
-            if idx - 1 < len(turn_transcripts):
-                (attempt_dir / "transcript.md").write_text(
-                    turn_transcripts[idx - 1], encoding="utf-8"
+        branch_list = list(branches or [])
+        branched = prime is not None or bool(branch_list)
+        branch_dirs: list[tuple[BranchArtifacts, str]] = []
+        if branched:
+            used_slugs: set[str] = {"prime"}
+            branch_dirs = [
+                (branch, _branch_slug(branch.name, used_slugs))
+                for branch in branch_list
+            ]
+            if prime is not None:
+                _write_session_attempts(
+                    run_dir / "prime",
+                    turn_transcripts=prime.turn_transcripts,
+                    turn_summaries=prime.turn_summaries,
+                    turn_condensed=prime.turn_condensed,
                 )
-            if turn_summaries and idx - 1 < len(turn_summaries):
-                (attempt_dir / "transcript.json").write_text(
-                    json.dumps(turn_summaries[idx - 1], indent=2), encoding="utf-8"
+            for branch, slug in branch_dirs:
+                _write_session_attempts(
+                    run_dir / slug,
+                    turn_transcripts=branch.turn_transcripts,
+                    turn_summaries=branch.turn_summaries,
+                    turn_condensed=branch.turn_condensed,
+                    check_history=branch.check_history,
                 )
-            if turn_condensed and idx - 1 < len(turn_condensed):
-                (attempt_dir / "transcript.summary.json").write_text(
-                    json.dumps(turn_condensed[idx - 1], indent=2), encoding="utf-8"
-                )
+        else:
+            _write_session_attempts(
+                run_dir,
+                turn_transcripts=turn_transcripts,
+                turn_summaries=turn_summaries or [],
+                turn_condensed=turn_condensed or [],
+                check_history=check_history,
+            )
 
-        for idx, attempt_checks in enumerate(check_history, start=1):
-            attempt_dir = run_dir / f"attempt-{idx}"
-            attempt_dir.mkdir(parents=True, exist_ok=True)
-            for chk_idx, chk_res in enumerate(attempt_checks, start=1):
-                slug = _slugify(chk_res.name)
-                log_file = attempt_dir / f"check-{chk_idx}-{slug}.log"
-                log_file.write_text(chk_res.raw_output, encoding="utf-8")
+        if usage is None and branched:
+            sessions: list[PrimeArtifacts | BranchArtifacts] = [
+                *([prime] if prime is not None else []),
+                *branch_list,
+            ]
+            aggregated = UsageTotals()
+            for session in sessions:
+                aggregated.tokens += session.usage.tokens
+                aggregated.cost_usd += session.usage.cost_usd
+                aggregated.turns += session.usage.turns
+            usage = aggregated
+        effective_usage = usage or UsageTotals()
 
         run_meta: dict[str, Any] = {
             "run_id": run_id,
@@ -280,7 +392,8 @@ class RunArtifactStore:
             "repo_slug": meta.repo_slug,
             "branch": meta.branch,
             "base_ref": meta.base_ref,
-            "session_id": meta.session_id,
+            "session_id": meta.session_id
+            or (prime.session_id if prime is not None else None),
             "session_title": meta.session_title,
             "head_sha": meta.head_sha,
             "succeeded": succeeded,
@@ -293,13 +406,36 @@ class RunArtifactStore:
                 "max_cost_usd": config.budget.max_cost_usd,
                 "max_turns": config.budget.max_turns,
             },
-            "usage": {
-                "total_tokens": usage.tokens,
-                "total_cost_usd": round(usage.cost_usd, 6),
-                "total_turns": usage.turns,
-                "telemetry_available": bool(usage.tokens > 0 or usage.cost_usd > 0),
-            },
+            "usage": _usage_dict(effective_usage),
         }
+        if prime is not None:
+            run_meta["prime"] = {
+                "dir": "prime",
+                "session_id": prime.session_id,
+                "session_title": prime.session_title,
+                "agent": prime.agent,
+                "succeeded": prime.succeeded,
+                "attempts_used": prime.attempts_used,
+                "failure_reason": prime.failure_reason,
+                "usage": _usage_dict(prime.usage),
+            }
+        if branched:
+            prime_session_id = prime.session_id if prime is not None else None
+            run_meta["branches"] = [
+                {
+                    "name": branch.name,
+                    "dir": slug,
+                    "agent": branch.agent,
+                    "session_id": branch.session_id,
+                    "parent_session_id": prime_session_id if branch.forked else None,
+                    "forked": branch.forked,
+                    "succeeded": branch.succeeded,
+                    "attempts_used": branch.attempts_used,
+                    "failure_reason": branch.failure_reason,
+                    "usage": _usage_dict(branch.usage),
+                }
+                for branch, slug in branch_dirs
+            ]
         if meta.flow is not None:
             run_meta["flow"] = meta.flow
         (run_dir / "run.json").write_text(
@@ -307,6 +443,16 @@ class RunArtifactStore:
         )
 
         has_transcripts = bool(turn_transcripts or turn_summaries or turn_condensed)
+        if prime is not None:
+            has_transcripts = has_transcripts or bool(
+                prime.turn_transcripts or prime.turn_summaries or prime.turn_condensed
+            )
+        for branch in branch_list:
+            has_transcripts = has_transcripts or bool(
+                branch.turn_transcripts
+                or branch.turn_summaries
+                or branch.turn_condensed
+            )
         if not config.dry_run and has_transcripts:
             _update_latest_run_symlink(runs_dir, run_id)
 

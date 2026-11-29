@@ -1751,11 +1751,11 @@ async def test_branch_run_persists_ordered_transcripts_and_usage(
 
     summaries = [
         json.loads(
-            (outcome.run_dir / f"attempt-{index}" / "transcript.json").read_text(
+            (outcome.run_dir / slug / "attempt-1" / "transcript.json").read_text(
                 encoding="utf-8"
             )
         )
-        for index in range(1, 4)
+        for slug in ("prime", "code-reviewer", "security-auditor")
     ]
     assert "Inspect current HEAD." in summaries[0]["prompt"]
     assert "Review code quality." in summaries[1]["prompt"]
