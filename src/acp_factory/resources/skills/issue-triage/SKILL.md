@@ -30,6 +30,7 @@ Use this skill during the `triage` stage to ensure the builder never starts from
    - **`TRIVIAL`**: If the ticket is small (single file or single cohesive subsystem), completely unambiguous, requires no architectural or contract decisions, and you can state exact `AC-n` acceptance criteria + verification command right away, report `STATUS: TRIVIAL` and include `### Acceptance Criteria` (with `AC-1`, ...) so it can fast-track past `spec` directly to Human Gate 1 (`factory:spec-ready`).
    - **`TOO_BIG`**: If the ticket spans multiple independent subsystems or exceeds a single reviewable PR, report `STATUS: TOO_BIG` and provide a **Suggested Split**:
      - A numbered list of smaller ticket titles in **build order**, with one line of concrete scope each.
+     - Keep every split PR **break-safe (green-`main` invariant)**: each ticket must leave `main` working and passing on its own — land new schemas, models, or plumbing first without flipping default configs, templates, or user-facing callers until the runtime that consumes them has landed.
      - Never create the split issues yourself; let the human review the split first.
 
 4. **Check Project Infrastructure**:
