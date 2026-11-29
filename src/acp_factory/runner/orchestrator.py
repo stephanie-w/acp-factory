@@ -19,7 +19,7 @@ from ..acp.spawn import ProcessSpawner
 from ..config import AgentConfig, CheckConfig, FactoryConfig, StageBranchConfig
 from ..github import DryRunPlan
 from ..ui.display import FactoryDisplay
-from ..verdict import StageVerdict
+from ..verdict import BranchReport, StageVerdict, aggregate_branch_responses
 from .artifacts import RunArtifactStore, RunMetadata
 from .checks import CheckResult, run_checks_sequential, run_shell_command
 from .prompts import (
@@ -65,6 +65,7 @@ class BranchRunOutcome:
     agent: str
     succeeded: bool
     attempts_used: int
+    title: str | None = None
     last_response_text: str = ""
     check_history: list[list[CheckResult]] = field(default_factory=list)
     failure_reason: str | None = None
@@ -703,6 +704,7 @@ async def run_factory(
                             agent=branch_agent.name,
                             succeeded=branch_session.succeeded,
                             attempts_used=branch_session.attempts_used,
+                            title=stage_branch.title,
                             last_response_text=branch_session.last_response_text,
                             check_history=branch_session.check_history,
                             failure_reason=branch_session.failure_reason,
@@ -725,14 +727,19 @@ async def run_factory(
             attempts_used = sum(
                 branch_outcome.attempts_used for branch_outcome in branch_outcomes
             )
-            branch_responses = [
-                branch_outcome.last_response_text
-                for branch_outcome in branch_outcomes
-                if branch_outcome.last_response_text.strip()
-            ]
-            last_response_text = (
-                branch_responses[-1] if branch_responses else prime_response_text
-            )
+            if branch_outcomes:
+                last_response_text = aggregate_branch_responses(
+                    [
+                        BranchReport(
+                            name=branch_outcome.name,
+                            title=branch_outcome.title,
+                            response_text=branch_outcome.last_response_text,
+                        )
+                        for branch_outcome in branch_outcomes
+                    ]
+                ).combined_response
+            else:
+                last_response_text = prime_response_text
             if not succeeded:
                 failed_branches = [
                     branch_outcome

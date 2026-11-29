@@ -39,8 +39,10 @@ from ..task import (
 )
 from ..ui.display import FactoryDisplay
 from ..verdict import (
+    BranchReport,
     StageVerdict,
     _clean_markdown_stage_body,
+    aggregate_branch_responses,
     parse_stage_verdict,
 )
 from .artifacts import RunArtifactStore
@@ -69,6 +71,22 @@ from .worktree import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _stage_response_text(outcome: FactoryRunOutcome) -> str:
+    """Return the aggregated branch response, or the single response for unbranched runs."""
+    if outcome.branch_outcomes:
+        return aggregate_branch_responses(
+            [
+                BranchReport(
+                    name=branch.name,
+                    title=branch.title,
+                    response_text=branch.last_response_text,
+                )
+                for branch in outcome.branch_outcomes
+            ]
+        ).combined_response
+    return outcome.last_response_text
 
 
 def _dirty_worktree_bounce_label(flow: FlowConfig, stage: str) -> str:
@@ -423,7 +441,7 @@ async def run_issue_stage(
 
     verdict = parse_stage_verdict(
         stage,
-        outcome.last_response_text,
+        _stage_response_text(outcome),
         current_factory_block=task.factory_block,
         reviewed_sha=pre_review_sha,
         max_review_rounds=(
@@ -669,11 +687,9 @@ async def run_branch_review(
     if not outcome.succeeded:
         return outcome
 
-    verdict = parse_stage_verdict("review", outcome.last_response_text)
-    review_report = (
-        _clean_markdown_stage_body(outcome.last_response_text)
-        or outcome.last_response_text.strip()
-    )
+    stage_response = _stage_response_text(outcome)
+    verdict = parse_stage_verdict("review", stage_response)
+    review_report = _clean_markdown_stage_body(stage_response) or stage_response.strip()
     verdict.updated_factory_block = review_report
     if verdict.status == "accepted":
         verdict.summary = "Review accepted — ready to open Pull Request"
