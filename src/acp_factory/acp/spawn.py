@@ -25,6 +25,12 @@ from acpterm.config import Config as AcptermConfig
 
 from ..config import AgentConfig
 
+_FORK_UNSUPPORTED_MESSAGE = "does not support session/fork"
+
+
+class ForkUnsupportedError(RuntimeError):
+    """Raised when an ACP agent does not advertise ``session/fork`` support."""
+
 
 @dataclass(frozen=True)
 class SpawnSpec:
@@ -37,6 +43,7 @@ class SpawnSpec:
     strip_env: list[str] | set[str] | tuple[str, ...] | None = None
     keep_env: list[str] | set[str] | tuple[str, ...] | None = None
     load_existing: bool = False
+    fork_from: str | None = None
     model_override: str | None = None
     mode_override: str | None = None
     timeout: int = 600
@@ -104,6 +111,8 @@ def _validate_spec(spec: SpawnSpec) -> None:
         raise ValueError("SpawnSpec.command must contain at least one token.")
     if any(not isinstance(part, str) or not part for part in spec.command):
         raise ValueError("SpawnSpec.command must not contain empty tokens.")
+    if spec.fork_from is not None and not spec.fork_from.strip():
+        raise ValueError("SpawnSpec.fork_from must be a non-empty session ID.")
 
 
 @contextmanager
@@ -232,19 +241,29 @@ class AcptermProcessSpawner:
                 commands=commands,
             )
 
-        with _installed_spawn_globals(
-            resolve_command=lambda _name: list(spec.command),
-            spawn=_spawn_in_workspace,
-            store=_capture_store,
-        ):
-            await asyncio.wait_for(
-                agent.start(
-                    load_existing=spec.load_existing,
-                    model_override=spec.model_override,
-                    mode_override=spec.mode_override,
-                ),
-                timeout=spec.timeout,
-            )
+        try:
+            with _installed_spawn_globals(
+                resolve_command=lambda _name: list(spec.command),
+                spawn=_spawn_in_workspace,
+                store=_capture_store,
+            ):
+                await asyncio.wait_for(
+                    agent.start(
+                        load_existing=spec.load_existing,
+                        fork_from=spec.fork_from,
+                        model_override=spec.model_override,
+                        mode_override=spec.mode_override,
+                    ),
+                    timeout=spec.timeout,
+                )
+        except RuntimeError as exc:
+            # The acpterm handshake reports an agent without the fork capability
+            # as a plain RuntimeError. Translate only that case so callers can
+            # fall back to a fresh session, while genuine fork RPC failures
+            # (which acpterm prefixes differently) still surface unchanged.
+            if spec.fork_from is not None and _FORK_UNSUPPORTED_MESSAGE in str(exc):
+                raise ForkUnsupportedError(str(exc)) from exc
+            raise
 
         return SpawnHandshake(
             observed=bool(handshake["observed"]),

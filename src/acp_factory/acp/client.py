@@ -10,7 +10,7 @@ import logging
 import sys
 import uuid
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from types import TracebackType
 from typing import Any
@@ -35,7 +35,12 @@ from ..resources import (
     resolve_skill_paths as resolve_skill_paths,
 )
 from .events import TurnEventTracker, TurnSummary
-from .spawn import AcptermProcessSpawner, ProcessSpawner, SpawnSpec
+from .spawn import (
+    AcptermProcessSpawner,
+    ForkUnsupportedError,
+    ProcessSpawner,
+    SpawnSpec,
+)
 
 logger = logging.getLogger(__name__)
 console = Console(highlight=False)
@@ -82,6 +87,7 @@ class FactoryACPClient:
         runs_dir: Path | None = None,
         allow_runs: bool = False,
         thought_max_chars: int | None = None,
+        fork_from: str | None = None,
         spawner: ProcessSpawner | None = None,
     ) -> None:
         self.workspace = workspace.resolve()
@@ -112,6 +118,8 @@ class FactoryACPClient:
         self.runs_dir = runs_dir.resolve() if runs_dir is not None else None
         self.allow_runs = allow_runs
         self.thought_max_chars = thought_max_chars
+        self.fork_from: str | None = fork_from
+        self.forked: bool = False
         self.spawner = spawner or AcptermProcessSpawner()
         self.applied_thought_level: str | None = None
 
@@ -213,9 +221,13 @@ class FactoryACPClient:
             return None
         return None
 
-    async def start(self, *, load_existing: bool = False) -> None:
+    async def start(
+        self, *, load_existing: bool = False, fork_from: str | None = None
+    ) -> None:
         """Spawn the ACP agent process in the target workspace and initialize a session."""
         acpterm_cfg = AcptermConfig.load()
+        effective_fork_from = fork_from if fork_from is not None else self.fork_from
+        self.forked = False
 
         hooks: list[Any] = []
         if self.guardrails and self.guardrails.enabled:
@@ -268,13 +280,27 @@ class FactoryACPClient:
             strip_env=self.strip_env,
             keep_env=self.keep_env,
             load_existing=load_existing,
+            fork_from=effective_fork_from,
             model_override=self.agent_config.model,
             mode_override=self.agent_config.mode,
             timeout=self.agent_config.timeout,
         )
 
         try:
-            handshake = await self.spawner.start(self._agent, spec)
+            try:
+                handshake = await self.spawner.start(self._agent, spec)
+            except ForkUnsupportedError:
+                self._warn(
+                    f"Agent '{self.agent_config.name}' does not support "
+                    f"session/fork (requested fork_from='{effective_fork_from}'); "
+                    "starting a fresh session instead."
+                )
+                handshake = await self.spawner.start(
+                    self._agent, replace(spec, fork_from=None)
+                )
+            else:
+                self.forked = effective_fork_from is not None
+
             if self.agent_config.thought_level is not None:
                 await self._apply_thought_level(
                     self.agent_config.thought_level,

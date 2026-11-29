@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import logging
 import os
 from io import StringIO
 from pathlib import Path
@@ -13,7 +14,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from acp_factory.acp.client import FactoryACPClient
-from acp_factory.acp.spawn import SpawnHandshake, SpawnSpec
+from acp_factory.acp.spawn import ForkUnsupportedError, SpawnHandshake, SpawnSpec
 from acp_factory.config import AgentConfig, CheckConfig, FactoryConfig
 from acp_factory.resources import (
     get_bundled_resources_dir,
@@ -51,6 +52,7 @@ class _FakeSpawner:
         self.specs.append(spec)
         await agent.start(
             load_existing=spec.load_existing,
+            fork_from=spec.fork_from,
             model_override=spec.model_override,
             mode_override=spec.mode_override,
         )
@@ -962,3 +964,124 @@ async def test_client_forwards_bundled_dir_without_external_resource_dirs(
     expected = [get_bundled_resources_dir().resolve()]
     assert client.additional_directories == expected
     assert spawner.create_agent_kwargs[0]["additional_directories"] == expected
+
+
+def _fork_test_client(
+    tmp_path: Path,
+    *,
+    fork_from: str | None = None,
+    agent_config: AgentConfig | None = None,
+    handshake: SpawnHandshake | None = None,
+    spawner_cls: type[_FakeSpawner] = _FakeSpawner,
+) -> tuple[FactoryACPClient, MagicMock, _FakeSpawner]:
+    """Build a client wired to a fake spawner for fork plumbing tests."""
+    agent = MagicMock()
+    agent.session_id = "sess-child"
+    agent.start = AsyncMock()
+    agent.stop = AsyncMock()
+    agent.close_session = AsyncMock()
+    agent.set_config_option = AsyncMock()
+    spawner = spawner_cls(agent, handshake)
+    client = FactoryACPClient(
+        workspace=tmp_path,
+        agent_config=agent_config or AgentConfig(name="opencode"),
+        resource_dirs=[],
+        discover_apm_resources=False,
+        silent=True,
+        fork_from=fork_from,
+        spawner=spawner,
+    )
+    return client, agent, spawner
+
+
+@pytest.mark.parametrize(
+    ("init_fork", "start_fork", "expected"),
+    [
+        (None, None, None),
+        ("sess-1", None, "sess-1"),
+        (None, "sess-2", "sess-2"),
+        ("sess-1", "sess-2", "sess-2"),
+    ],
+    ids=["fresh", "constructor", "start-arg", "start-overrides"],
+)
+async def test_client_forwards_fork_from_and_tracks_forked(
+    tmp_path: Path,
+    init_fork: str | None,
+    start_fork: str | None,
+    expected: str | None,
+) -> None:
+    """AC-5: ``fork_from`` reaches the spawn spec, with the ``start()`` argument winning."""
+    client, agent, spawner = _fork_test_client(tmp_path, fork_from=init_fork)
+
+    await client.start(fork_from=start_fork)
+
+    assert spawner.specs[0].fork_from == expected
+    assert agent.start.await_args.kwargs["fork_from"] == expected
+    assert client.forked is (expected is not None)
+
+
+class _UnsupportedForkSpawner(_FakeSpawner):
+    """Spawner whose agent rejects ``session/fork`` like ``kiro`` does."""
+
+    async def start(self, agent: Any, spec: SpawnSpec) -> SpawnHandshake:
+        if spec.fork_from is not None:
+            self.specs.append(spec)
+            raise ForkUnsupportedError(
+                f"Agent 'kiro' does not support session/fork (fork_from="
+                f"{spec.fork_from!r})."
+            )
+        return await super().start(agent, spec)
+
+
+async def test_client_fork_fallback_retries_fresh_session(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """AC-6: unsupported fork falls back to a fresh session and still applies thought_level."""
+    option = _thought_level_option()
+    client, agent, spawner = _fork_test_client(
+        tmp_path,
+        fork_from="sess-1",
+        agent_config=AgentConfig(name="kiro", thought_level="high"),
+        handshake=SpawnHandshake(observed=True, config_options=[option]),
+        spawner_cls=_UnsupportedForkSpawner,
+    )
+
+    with caplog.at_level(logging.WARNING, logger="acp_factory.acp.client"):
+        await client.start()
+
+    assert [spec.fork_from for spec in spawner.specs] == ["sess-1", None]
+    assert client.forked is False
+    assert "kiro" in caplog.text
+    assert "sess-1" in caplog.text
+    agent.set_config_option.assert_awaited_once_with(
+        config_id="thought_level", value="high"
+    )
+    assert client.applied_thought_level == "high"
+
+
+async def test_client_fork_fallback_failure_cleans_up_and_reraises(
+    tmp_path: Path,
+) -> None:
+    """AC-6: a failed fresh-session retry re-raises after stopping the agent."""
+
+    class _FailedRetrySpawner(_FakeSpawner):
+        async def start(self, agent: Any, spec: SpawnSpec) -> SpawnHandshake:
+            self.specs.append(spec)
+            if spec.fork_from is not None:
+                raise ForkUnsupportedError(
+                    "Agent 'kiro' does not support session/fork."
+                )
+            raise RuntimeError("fresh session failed")
+
+    client, agent, spawner = _fork_test_client(
+        tmp_path,
+        fork_from="sess-1",
+        spawner_cls=_FailedRetrySpawner,
+    )
+
+    with pytest.raises(RuntimeError, match="fresh session failed"):
+        await client.start()
+
+    assert [spec.fork_from for spec in spawner.specs] == ["sess-1", None]
+    assert client.forked is False
+    agent.stop.assert_awaited_once()

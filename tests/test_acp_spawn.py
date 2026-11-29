@@ -12,7 +12,11 @@ import acpterm.acp_agent as acpterm_agent_mod
 import pytest
 from acpterm import agent_cache as acpterm_agent_cache
 
-from acp_factory.acp.spawn import AcptermProcessSpawner, SpawnSpec
+from acp_factory.acp.spawn import (
+    AcptermProcessSpawner,
+    ForkUnsupportedError,
+    SpawnSpec,
+)
 from acp_factory.config import AgentConfig
 
 
@@ -124,6 +128,7 @@ async def test_start_installs_seam_and_restores_acpterm_globals(
         command=["fake-agent", "--acp"],
         workspace=tmp_path,
         load_existing=True,
+        fork_from="sess-parent",
         model_override="review-model",
         mode_override="plan",
         timeout=5,
@@ -133,6 +138,7 @@ async def test_start_installs_seam_and_restores_acpterm_globals(
 
     assert observed["kwargs"] == {
         "load_existing": True,
+        "fork_from": "sess-parent",
         "model_override": "review-model",
         "mode_override": "plan",
     }
@@ -169,6 +175,117 @@ async def test_start_restores_acpterm_globals_after_failure(tmp_path: Path) -> N
         acpterm_agent_mod.spawn_stdio_transport,
         acpterm_agent_cache.store,
     ) == originals
+
+
+@pytest.mark.parametrize(
+    "fork_from",
+    ["", "   ", "\t\n"],
+    ids=["empty", "spaces", "mixed-whitespace"],
+)
+async def test_start_rejects_blank_fork_from(tmp_path: Path, fork_from: str) -> None:
+    originals = (
+        acpterm_agent_mod.resolve_agent_command,
+        acpterm_agent_mod.spawn_stdio_transport,
+        acpterm_agent_cache.store,
+    )
+    spec = SpawnSpec(
+        command=["fake-agent"],
+        workspace=tmp_path,
+        fork_from=fork_from,
+        timeout=5,
+    )
+
+    with pytest.raises(ValueError, match="fork_from"):
+        await AcptermProcessSpawner().start(cast(Any, object()), spec)
+
+    assert (
+        acpterm_agent_mod.resolve_agent_command,
+        acpterm_agent_mod.spawn_stdio_transport,
+        acpterm_agent_cache.store,
+    ) == originals
+
+
+@pytest.mark.parametrize(
+    "fork_from", [None, "sess-parent"], ids=["fresh-session", "fork-session"]
+)
+async def test_start_forwards_fork_from(tmp_path: Path, fork_from: str | None) -> None:
+    observed: dict[str, Any] = {}
+
+    class ProbeAgent:
+        async def start(self, **kwargs: Any) -> None:
+            observed.update(kwargs)
+
+    spec = SpawnSpec(
+        command=["fake-agent"],
+        workspace=tmp_path,
+        fork_from=fork_from,
+        timeout=5,
+    )
+
+    await AcptermProcessSpawner().start(cast(Any, ProbeAgent()), spec)
+
+    assert observed["fork_from"] == fork_from
+
+
+async def test_start_translates_unsupported_fork_error(tmp_path: Path) -> None:
+    originals = (
+        acpterm_agent_mod.resolve_agent_command,
+        acpterm_agent_mod.spawn_stdio_transport,
+        acpterm_agent_cache.store,
+    )
+
+    class KiroAgent:
+        async def start(self, **_kwargs: Any) -> None:
+            raise RuntimeError("Agent 'kiro' does not support session/fork.")
+
+    spec = SpawnSpec(
+        command=["kiro-cli", "acp"],
+        workspace=tmp_path,
+        fork_from="sess-parent",
+        timeout=5,
+    )
+
+    with pytest.raises(
+        ForkUnsupportedError, match="does not support session/fork"
+    ) as excinfo:
+        await AcptermProcessSpawner().start(cast(Any, KiroAgent()), spec)
+
+    # Callers that only know about RuntimeError keep working.
+    assert isinstance(excinfo.value, RuntimeError)
+    assert isinstance(excinfo.value.__cause__, RuntimeError)
+    assert (
+        acpterm_agent_mod.resolve_agent_command,
+        acpterm_agent_mod.spawn_stdio_transport,
+        acpterm_agent_cache.store,
+    ) == originals
+
+
+@pytest.mark.parametrize(
+    ("fork_from", "message"),
+    [
+        ("bad-session", "Failed to fork session 'bad-session': not found"),
+        (None, "Agent 'kiro' does not support session/fork."),
+    ],
+    ids=["fork-rpc-failure", "no-fork-requested"],
+)
+async def test_start_propagates_other_runtime_errors_unchanged(
+    tmp_path: Path, fork_from: str | None, message: str
+) -> None:
+    class FailingAgent:
+        async def start(self, **_kwargs: Any) -> None:
+            raise RuntimeError(message)
+
+    spec = SpawnSpec(
+        command=["fake-agent"],
+        workspace=tmp_path,
+        fork_from=fork_from,
+        timeout=5,
+    )
+
+    with pytest.raises(RuntimeError, match=message) as excinfo:
+        await AcptermProcessSpawner().start(cast(Any, FailingAgent()), spec)
+
+    assert type(excinfo.value) is RuntimeError
 
 
 async def test_spawn_override_uses_workspace_env_and_cwd(tmp_path: Path) -> None:
@@ -321,3 +438,109 @@ async def test_additional_directories_handshake_handles_supported_and_unsupporte
         assert call_kwargs["additional_directories"] == [str(res_dir.resolve())]
     else:
         assert "additional_directories" not in call_kwargs
+
+
+@pytest.mark.parametrize(
+    "supports_fork", [True, False], ids=["fork-capable", "fork-unsupported"]
+)
+async def test_fork_handshake_forks_or_reports_unsupported(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    supports_fork: bool,
+) -> None:
+    """Pinned acpterm forks the requested session only when ``session_capabilities.fork`` is advertised."""
+    from unittest.mock import AsyncMock
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+
+    agent = AcptermProcessSpawner().create_agent(
+        workspace=ws,
+        agent_binary="kiro",
+        session_name="test-session",
+        auto_approve=True,
+        verbose=False,
+        read_only=True,
+        silent=True,
+        transcript_recorder=None,
+        permission_hooks=[],
+    )
+
+    session_caps = SimpleNamespace(
+        additional_directories=None,
+        fork=SimpleNamespace() if supports_fork else None,
+        resume=None,
+    )
+    init_resp = SimpleNamespace(
+        agent_capabilities=SimpleNamespace(
+            session_capabilities=session_caps,
+            load_session=False,
+        )
+    )
+    forked_resp = SimpleNamespace(
+        session_id="sess-child",
+        config_options=None,
+        modes=None,
+    )
+    fake_conn = SimpleNamespace(
+        initialize=AsyncMock(return_value=init_resp),
+        fork_session=AsyncMock(return_value=forked_resp),
+        new_session=AsyncMock(),
+    )
+
+    from acpterm import config as acpterm_config
+    from acpterm import session_store as acpterm_session_store
+
+    monkeypatch.setattr(
+        acpterm_agent_mod,
+        "ClientSideConnection",
+        lambda _client, _writer, _reader: fake_conn,
+    )
+    monkeypatch.setattr(acpterm_agent_cache, "store", lambda *_a, **_kw: None)
+    monkeypatch.setattr(acpterm_session_store, "remove", lambda *_a, **_kw: None)
+    monkeypatch.setattr(
+        acpterm_config.Config,
+        "load",
+        classmethod(
+            lambda _cls: SimpleNamespace(
+                get_default_model=lambda _name: None,
+                get_default_mode=lambda _name: None,
+            )
+        ),
+    )
+
+    init_kwargs: dict[str, Any] = {
+        "target": None,
+        "load_existing": False,
+        "fork_from": "sess-parent",
+        "model_override": None,
+        "mode_override": None,
+    }
+
+    if supports_fork:
+        await agent._initialize_session(
+            cast(Any, object()),
+            None,
+            None,
+            cast(Any, object()),
+            **init_kwargs,
+        )
+
+        assert agent.session_id == "sess-child"
+        fake_conn.fork_session.assert_awaited_once()
+        fork_kwargs = fake_conn.fork_session.call_args.kwargs
+        assert fork_kwargs["session_id"] == "sess-parent"
+        assert fork_kwargs["cwd"] == str(ws.resolve())
+        fake_conn.new_session.assert_not_called()
+    else:
+        with pytest.raises(RuntimeError, match="does not support session/fork"):
+            await agent._initialize_session(
+                cast(Any, object()),
+                None,
+                None,
+                cast(Any, object()),
+                **init_kwargs,
+            )
+
+        fake_conn.fork_session.assert_not_called()
+        fake_conn.new_session.assert_not_called()
