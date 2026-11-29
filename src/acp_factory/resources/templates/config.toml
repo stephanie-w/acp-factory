@@ -45,9 +45,22 @@ checks = ["lint", "test"]
 agent = "opencode"
 read_only = true
 persona = "agents/reviewer.agent.md"
-skills = ["code-reviewer", "security-auditor"]
+prompt = "prompts/review-prime.md"
+checks = []
+
+[[stages.review.branches]]
+name = "code-reviewer"
+persona = "agents/reviewer.agent.md"
+skills = ["code-reviewer"]
 prompt = "prompts/review.md"
 checks = ["validate-review"]
+
+[[stages.review.branches]]
+name = "security-auditor"
+persona = "agents/security.agent.md"
+skills = ["security-auditor"]
+prompt = "prompts/security.md"
+checks = ["validate-security"]
 
 [stages.retro]
 agent = "opencode"

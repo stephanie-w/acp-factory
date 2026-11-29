@@ -88,6 +88,7 @@ def test_bundled_orchestration_resources_exist_and_resolve(
         "triage.md",
         "spec.md",
         "build.md",
+        "review-prime.md",
         "review.md",
         "security.md",
         "retro.md",
@@ -123,6 +124,7 @@ def test_bundled_orchestration_resources_exist_and_resolve(
         "agents/triage.agent.md",
         "agents/reviewer.agent.md",
         "prompts/triage.md",
+        "prompts/review-prime.md",
         "prompts/review.md",
         "templates/factory.yaml",
         "templates/config.toml",
@@ -155,6 +157,29 @@ def test_load_bundled_text_rejects_bad_paths(
     """Empty, absolute, escaping, and missing paths are rejected explicitly."""
     with pytest.raises(expected_error):
         load_bundled_text(bad_path)
+
+
+def test_review_prime_prompt_is_read_only_diff_primer() -> None:
+    """AC-1: the prime prompt primes on the diff without emitting a verdict."""
+    text = load_bundled_text("prompts/review-prime.md")
+
+    assert "git diff" in text
+    assert "read-only" in text.lower()
+    assert "STATUS:" not in text
+    assert ".factory/runs/" in text
+    assert "prior stage transcripts" in text
+
+
+def test_review_prompt_owns_code_reviewer_only() -> None:
+    """AC-2: review.md drops the duplicated security report and skill instructions."""
+    text = load_bundled_text("prompts/review.md")
+
+    assert "code-reviewer" in text
+    assert "skills/code-reviewer/templates/review-report.md" in text
+    assert "Security Audit Summary" not in text
+    assert "Security Findings" not in text
+    assert "security-auditor" not in text
+    assert "STATUS:" in text
 
 
 def test_layered_resource_dirs_precedence(tmp_path: Path) -> None:

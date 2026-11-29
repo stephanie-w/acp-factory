@@ -48,10 +48,23 @@ agent = "opencode"
 model = "deepseek/deepseek-v4-pro"
 read_only = true
 persona = "agents/reviewer.agent.md"
-skills = ["code-reviewer", "security-auditor"]
-prompt = "prompts/review.md"
-checks = ["validate-review", "validate-security"]
+prompt = "prompts/review-prime.md"
+checks = []
 thought_max_chars = 100
+
+[[stages.review.branches]]
+name = "code-reviewer"
+persona = "agents/reviewer.agent.md"
+skills = ["code-reviewer"]
+prompt = "prompts/review.md"
+checks = ["validate-review"]
+
+[[stages.review.branches]]
+name = "security-auditor"
+persona = "agents/security.agent.md"
+skills = ["security-auditor"]
+prompt = "prompts/security.md"
+checks = ["validate-security"]
 
 [stages.retro]
 agent = "opencode"
@@ -137,4 +150,4 @@ prompt = "prompts/security.md"
 [budget]
 max_tokens_per_run = 200000
 max_cost_usd = 2.00
-max_turns = 3
+max_turns = 7

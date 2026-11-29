@@ -494,3 +494,138 @@ async def test_run_branch_review_uses_aggregated_report_and_verdict(
     assert "## Security Audit" in pr_body
     assert "STATUS:" not in pr_body
     mock_pr.assert_not_awaited()
+
+
+async def test_standalone_branch_review_end_to_end(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """AC-5: standalone review primes, forks both branches, runs checks, and merges."""
+    from acp_factory.acp.spawn import SpawnHandshake, SpawnSpec
+    from acp_factory.config import AgentConfig
+    from acp_factory.resources import get_bundled_resources_dir
+
+    monkeypatch.setenv("FACTORY_RUNS_DIR", str(tmp_path / "runs"))
+    monkeypatch.setenv("FACTORY_SKILLS_DIR", str(get_bundled_resources_dir()))
+
+    prompts: list[str] = []
+    forks: list[str | None] = []
+
+    class Agent:
+        def __init__(self, recorder: Any) -> None:
+            self._recorder = recorder
+            self.session_id = "fake-session"
+
+        async def start(
+            self, *, fork_from: str | None = None, **_kwargs: object
+        ) -> None:
+            forks.append(fork_from)
+
+        async def send_prompt(self, prompt: str, *, resources: object = None) -> str:
+            _ = resources
+            prompts.append(prompt)
+            if "security-auditor" in prompt:
+                body = (
+                    "### Security Audit Summary\n"
+                    "- **Untrusted Inputs Traced**: `query.term`\n"
+                    "- **Findings Count**: 0\n\n"
+                    "### Security Findings\n- None.\n\n"
+                    "STATUS: ACCEPTED"
+                )
+            elif "code-reviewer" in prompt:
+                body = (
+                    "### Risk Classification: HIGH\n"
+                    "- **Reason**: Missing authorization guard.\n\n"
+                    "### Acceptance Criteria Verification\n"
+                    "| ID | Status |\n| --- | --- |\n| AC-1 | Fail |\n\n"
+                    "### Findings\n- [major] Missing guard in handler.\n\n"
+                    "STATUS: REVISION_NEEDED"
+                )
+            else:
+                body = "Changed files: `src/app.py`; scope: one handler."
+            self._recorder.add_message(body)
+            return "end_turn"
+
+        async def close_session(self) -> None:
+            pass
+
+        async def stop(self) -> None:
+            pass
+
+    class Spawner:
+        def resolve_command(self, agent_cfg: AgentConfig) -> list[str]:
+            _ = agent_cfg
+            return ["fake-agent"]
+
+        def create_agent(self, **kwargs: Any) -> Any:
+            return Agent(kwargs["transcript_recorder"])
+
+        def build_env(self, spec: SpawnSpec) -> dict[str, str]:
+            _ = spec
+            return {}
+
+        async def start(self, agent: Any, spec: SpawnSpec) -> SpawnHandshake:
+            await agent.start(fork_from=spec.fork_from)
+            return SpawnHandshake()
+
+    async def fake_git(cwd: Path, *args: str) -> tuple[int, str, str]:
+        _ = cwd
+        if args == ("rev-parse", "--show-toplevel"):
+            return (0, str(tmp_path), "")
+        if args == ("remote",):
+            return (0, "", "")
+        if args[:2] == ("rev-parse", "HEAD"):
+            return (0, "abc123def", "")
+        if args == ("rev-parse", "--abbrev-ref", "HEAD"):
+            return (0, "feat/branched-review", "")
+        if args[:2] == ("log", "-1"):
+            return (0, "Harden review pipeline", "")
+        if args[:2] == ("status", "--porcelain"):
+            return (0, "", "")
+        return (0, "", "")
+
+    with (
+        patch(
+            "acp_factory.runner.worktree._run_git", new=AsyncMock(side_effect=fake_git)
+        ),
+        patch("acp_factory.acp.client.AcptermProcessSpawner", new=Spawner),
+        patch(
+            "acp_factory.runner.loop.push_and_create_or_update_standalone_pr",
+            new=AsyncMock(),
+        ) as mock_pr,
+    ):
+        res = await run_branch_review(
+            tmp_path,
+            description="Verify branched review pipeline",
+            create_pr=True,
+            dry_run=True,
+        )
+
+    assert len(prompts) == 3
+    assert "git diff" in prompts[0]
+    assert "code-reviewer" in prompts[1]
+    assert "security-auditor" in prompts[2]
+    assert forks == [None, "fake-session", "fake-session"]
+
+    assert [branch.name for branch in res.branch_outcomes] == [
+        "code-reviewer",
+        "security-auditor",
+    ]
+    assert [branch.forked for branch in res.branch_outcomes] == [True, True]
+    review_checks = res.branch_outcomes[0].check_history[0]
+    security_checks = res.branch_outcomes[1].check_history[0]
+    assert [check.name for check in review_checks] == ["validate-review"]
+    assert all(check.passed for check in review_checks)
+    assert [check.name for check in security_checks] == ["validate-security"]
+    assert all(check.passed for check in security_checks)
+
+    assert res.stage_verdict is not None
+    assert res.stage_verdict.status == "revision_needed"
+    assert res.last_response_text.startswith("## Code Review\n\n")
+    assert "## Security Audit" in res.last_response_text
+    assert res.last_response_text.endswith("\n\nSTATUS: REVISION_NEEDED")
+    assert res.dry_run_plan is not None
+    assert res.dry_run_plan.pr_body_file is not None
+    pr_body = res.dry_run_plan.pr_body_file.read_text(encoding="utf-8")
+    assert "## Code Review" in pr_body
+    assert "## Security Audit" in pr_body
+    mock_pr.assert_not_awaited()

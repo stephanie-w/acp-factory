@@ -211,7 +211,7 @@ acp-factory history --fleet-config /path/to/custom-fleet.toml
 
 ### 3. Review a Standalone Working Branch (With Optional PR Creation)
 
-Review any checked-out branch in a target repository (even without a GitHub Issue or `.factory/` setup) using the bundled `code-reviewer` and `security-auditor` skills:
+Review any checked-out branch in a target repository (even without a GitHub Issue or `.factory/` setup) using the bundled branched review pipeline: a read-only diff-prime turn followed sequentially by the `code-reviewer` and `security-auditor` branches, with their validator checks and a single combined report:
 
 ```bash
 acp-factory review "Short description of what this branch changes" \
