@@ -2,5 +2,11 @@
 
 from .client import FactoryACPClient, TurnResult
 from .events import TurnEventTracker
+from .spawn import ForkUnsupportedError
 
-__all__ = ["FactoryACPClient", "TurnEventTracker", "TurnResult"]
+__all__ = [
+    "FactoryACPClient",
+    "ForkUnsupportedError",
+    "TurnEventTracker",
+    "TurnResult",
+]
