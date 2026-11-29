@@ -1393,3 +1393,375 @@ def test_config_import_does_not_trigger_runner_cycle() -> None:
     )
 
     assert result.returncode == 0, result.stderr
+
+
+def _resolved_branch_checks(branch: Any) -> list[CheckConfig]:
+    """Narrow resolved branch checks to CheckConfig, asserting none remain raw strings."""
+    checks = [check for check in branch.checks if isinstance(check, CheckConfig)]
+    assert len(checks) == len(branch.checks), (
+        "resolved branch checks must be CheckConfig"
+    )
+    return checks
+
+
+def test_stage_branch_config_toml_and_yaml_parsing(tmp_path: Path) -> None:
+    """AC-1: branch declarations parse from TOML and YAML with every supported key."""
+    toml_file = tmp_path / "factory.toml"
+    toml_file.write_text(
+        """\
+version = "1"
+
+[stages.review]
+model = "sonnet"
+
+[[stages.review.branches]]
+name = "code-reviewer"
+persona = "agents/code-reviewer.agent.md"
+skills = ["code-reviewer"]
+instructions = ["quality.md"]
+prompt = "Review code quality."
+checks = ["validate-review"]
+agent = "opencode"
+model = "opus"
+thought_level = "high"
+timeout = 120
+""",
+        encoding="utf-8",
+    )
+    cfg = FactoryConfig.from_file(toml_file)
+    branches = cfg.stages["review"].branches
+    assert len(branches) == 1
+    branch = branches[0]
+    assert branch.name == "code-reviewer"
+    assert branch.persona == "agents/code-reviewer.agent.md"
+    assert branch.skills == ["code-reviewer"]
+    assert branch.instructions == ["quality.md"]
+    assert branch.prompt == "Review code quality."
+    assert branch.checks == ["validate-review"]
+    assert branch.agent == "opencode"
+    assert branch.model == "opus"
+    assert branch.thought_level == "high"
+    assert branch.timeout == 120
+
+    yaml_file = tmp_path / "factory.yaml"
+    yaml_file.write_text(
+        """\
+version: "1"
+stages:
+  review:
+    model: sonnet
+    branches:
+      - name: security-auditor
+        persona: agents/security-auditor.agent.md
+        skills: [security-auditor]
+        instructions: [security.md]
+        prompt: Audit security boundaries.
+        checks:
+          - name: audit
+            prompt: Confirm authz checks.
+        agent: opencode
+        model: opus
+        thought_level: medium
+        timeout: 240
+""",
+        encoding="utf-8",
+    )
+    cfg = FactoryConfig.from_file(yaml_file)
+    branches = cfg.stages["review"].branches
+    assert len(branches) == 1
+    branch = branches[0]
+    assert branch.name == "security-auditor"
+    assert branch.skills == ["security-auditor"]
+    assert branch.instructions == ["security.md"]
+    assert branch.prompt == "Audit security boundaries."
+    assert isinstance(branch.checks[0], CheckConfig)
+    assert branch.checks[0].name == "audit"
+    assert branch.checks[0].prompt == "Confirm authz checks."
+    assert branch.agent == "opencode"
+    assert branch.model == "opus"
+    assert branch.thought_level == "medium"
+    assert branch.timeout == 240
+
+    # A stage without branch declarations remains valid and defaults to none.
+    assert StageConfig().branches == []
+    assert FactoryConfig().branches == []
+
+
+@pytest.mark.parametrize(
+    "stage_payload",
+    [
+        {"branches": [{"name": ""}]},
+        {"branches": [{"name": "   "}]},
+        {"branches": [{"name": "dup"}, {"name": " dup "}]},
+        {"branches": [{"name": "ok", "thought_level": "   "}]},
+        {"branches": [{"name": "ok", "thought_level": 3}]},
+        {"branches": [{"name": "ok", "timeout": 0}]},
+        {"branches": [{"name": "ok", "timeout": -5}]},
+    ],
+)
+def test_stage_branch_config_validation(stage_payload: dict[str, Any]) -> None:
+    """AC-2: blank names, duplicates, bad thought levels, and bad timeouts are rejected."""
+    with pytest.raises(ValidationError):
+        StageConfig.model_validate(stage_payload)
+
+
+def test_stage_branch_config_name_normalization() -> None:
+    """AC-2: branch names are stripped, and distinct stripped names are allowed."""
+    stage = StageConfig.model_validate(
+        {"branches": [{"name": "  code-reviewer  "}, {"name": "security-auditor"}]}
+    )
+    assert [branch.name for branch in stage.branches] == [
+        "code-reviewer",
+        "security-auditor",
+    ]
+
+
+def test_resolve_stage_branch_inheritance_and_resolution(tmp_path: Path) -> None:
+    """AC-3: resolve_stage inherits stage defaults and resolves prompts/checks per branch."""
+    (tmp_path / "prompts").mkdir()
+    (tmp_path / "prompts" / "security.md").write_text(
+        "Audit security boundaries.", encoding="utf-8"
+    )
+    (tmp_path / "prompts" / "check.md").write_text(
+        "Confirm authz checks.", encoding="utf-8"
+    )
+    cfg_file = tmp_path / "factory.toml"
+    cfg_file.write_text(
+        """\
+version = "1"
+
+[checks.validate-review]
+cmd = "echo ok"
+
+[stages.review]
+model = "sonnet"
+thought_level = "medium"
+timeout = 300
+skills = ["base-skill"]
+instructions = ["base.md"]
+prompt = "Review the change."
+
+[[stages.review.branches]]
+name = "code-reviewer"
+prompt = "Review code quality."
+checks = ["validate-review", "echo inline"]
+
+[[stages.review.branches]]
+name = "security-auditor"
+skills = ["security-skill"]
+instructions = ["security.md"]
+prompt = "prompts/security.md"
+thought_level = "high"
+timeout = 450
+checks = [{ name = "audit", prompt = "prompts/check.md" }]
+
+[[stages.review.branches]]
+name = "policy-auditor"
+""",
+        encoding="utf-8",
+    )
+    cfg = FactoryConfig.from_file(cfg_file)
+    resolved = cfg.resolve_stage("review", workspace=tmp_path)
+
+    assert [branch.name for branch in resolved.branches] == [
+        "code-reviewer",
+        "security-auditor",
+        "policy-auditor",
+    ]
+
+    reviewer = resolved.branches[0]
+    assert reviewer.agent == "opencode"
+    assert reviewer.model == "sonnet"
+    assert reviewer.thought_level == "medium"
+    assert reviewer.timeout == 300
+    assert reviewer.persona is None
+    assert reviewer.skills == ["base-skill"]
+    assert reviewer.instructions == ["base.md"]
+    assert reviewer.prompt == "Review code quality."
+    reviewer_checks = _resolved_branch_checks(reviewer)
+    assert [check.name for check in reviewer_checks] == [
+        "validate-review",
+        "echo inline",
+    ]
+    assert reviewer_checks[0].cmd == "echo ok"
+    assert reviewer_checks[1].cmd == "echo inline"
+
+    auditor = resolved.branches[1]
+    assert auditor.model == "sonnet"
+    assert auditor.thought_level == "high"
+    assert auditor.timeout == 450
+    assert auditor.skills == ["security-skill"]
+    assert auditor.instructions == ["base.md", "security.md"]
+    assert auditor.prompt == "Audit security boundaries."
+    auditor_checks = _resolved_branch_checks(auditor)
+    assert len(auditor_checks) == 1
+    assert auditor_checks[0].name == "audit"
+    assert auditor_checks[0].prompt == "Confirm authz checks."
+
+    policy = resolved.branches[2]
+    assert policy.skills == ["base-skill"]
+    assert policy.instructions == ["base.md"]
+    # An omitted branch prompt inherits the resolved stage prompt, not the task context.
+    assert policy.prompt == "Review the change."
+    assert policy.checks == []
+
+    # The raw declaration stays untouched for later re-resolution.
+    raw = cfg.stages["review"].branches[2]
+    assert raw.prompt is None
+    assert raw.skills == []
+    assert raw.instructions == []
+
+
+def test_resolve_repo_stage_branch_merge(tmp_path: Path) -> None:
+    """AC-4: repo stage branches overlay central branches by name and add new ones."""
+    central_file = tmp_path / "factory.toml"
+    central_file.write_text(
+        """\
+version = "1"
+
+[checks.central-check]
+cmd = "echo central"
+
+[stages.review]
+model = "sonnet"
+thought_level = "medium"
+timeout = 300
+prompt = "Central review prompt."
+
+[[stages.review.branches]]
+name = "code-reviewer"
+prompt = "Central code review."
+skills = ["central-skill"]
+instructions = ["central.md"]
+checks = ["central-check"]
+model = "opus"
+
+[[stages.review.branches]]
+name = "security-auditor"
+prompt = "Central security review."
+""",
+        encoding="utf-8",
+    )
+    repo = tmp_path / "repo"
+    (repo / ".factory").mkdir(parents=True)
+    (repo / "prompts").mkdir()
+    (repo / "prompts" / "repo-check.md").write_text(
+        "Repo policy check.", encoding="utf-8"
+    )
+    (repo / ".factory" / "config.toml").write_text(
+        """\
+version = "1"
+instructions = ["org.md"]
+
+[checks.repo-prompt]
+prompt = "prompts/repo-check.md"
+
+[stages.review]
+instructions = ["repo-stage.md"]
+
+[[stages.review.branches]]
+name = "code-reviewer"
+skills = ["repo-skill"]
+instructions = ["repo-branch.md"]
+checks = ["central-check"]
+
+[[stages.review.branches]]
+name = "accessibility-reviewer"
+persona = "agents/a11y.agent.md"
+instructions = ["a11y.md"]
+checks = ["central-check", "repo-prompt"]
+""",
+        encoding="utf-8",
+    )
+
+    cfg = FactoryConfig.from_file(central_file)
+    resolved = cfg.resolve_repo_stage("review", repo, workspace=tmp_path)
+
+    assert [branch.name for branch in resolved.branches] == [
+        "code-reviewer",
+        "security-auditor",
+        "accessibility-reviewer",
+    ]
+
+    reviewer = resolved.branches[0]
+    # Central governance survives the repo overlay.
+    assert reviewer.agent == "opencode"
+    assert reviewer.model == "opus"
+    assert reviewer.thought_level == "medium"
+    assert reviewer.timeout == 300
+    assert reviewer.persona is None
+    assert reviewer.prompt == "Central code review."
+    assert reviewer.skills == ["central-skill", "repo-skill"]
+    assert reviewer.instructions == [
+        "central.md",
+        "org.md",
+        "repo-stage.md",
+        "repo-branch.md",
+    ]
+    # Repo checks replace the central check list and resolve against central names.
+    reviewer_checks = _resolved_branch_checks(reviewer)
+    assert [check.name for check in reviewer_checks] == ["central-check"]
+    assert reviewer_checks[0].cmd == "echo central"
+
+    auditor = resolved.branches[1]
+    # Central branches without a repo overlay are preserved untouched.
+    assert auditor.prompt == "Central security review."
+    assert auditor.instructions == []
+
+    a11y = resolved.branches[2]
+    assert a11y.persona == "agents/a11y.agent.md"
+    assert a11y.model == "sonnet"
+    assert a11y.thought_level == "medium"
+    assert a11y.timeout == 300
+    assert a11y.prompt == "Central review prompt."
+    assert a11y.instructions == ["org.md", "repo-stage.md", "a11y.md"]
+    a11y_checks = _resolved_branch_checks(a11y)
+    assert [check.name for check in a11y_checks] == ["central-check", "repo-prompt"]
+    assert a11y_checks[1].prompt == "Repo policy check."
+
+
+def test_resolve_repo_stage_without_branch_declarations(tmp_path: Path) -> None:
+    """AC-4: central branches are preserved and repo instructions appended when no branches."""
+    central_file = tmp_path / "factory.toml"
+    central_file.write_text(
+        """\
+version = "1"
+
+[stages.review]
+prompt = "Central review prompt."
+
+[[stages.review.branches]]
+name = "code-reviewer"
+prompt = "Central code review."
+instructions = ["central.md"]
+""",
+        encoding="utf-8",
+    )
+    repo = tmp_path / "repo"
+    (repo / ".factory").mkdir(parents=True)
+    (repo / ".factory" / "config.toml").write_text(
+        """\
+version = "1"
+instructions = ["org.md"]
+
+[stages.review]
+instructions = ["repo-stage.md"]
+""",
+        encoding="utf-8",
+    )
+
+    cfg = FactoryConfig.from_file(central_file)
+    resolved = cfg.resolve_repo_stage("review", repo, workspace=tmp_path)
+    assert [branch.name for branch in resolved.branches] == ["code-reviewer"]
+    branch = resolved.branches[0]
+    assert branch.prompt == "Central code review."
+    assert branch.instructions == ["central.md", "org.md", "repo-stage.md"]
+
+    # A repo with only top-level instructions (no stage section) still layers them in.
+    repo_without_stage = tmp_path / "repo-no-stage"
+    (repo_without_stage / ".factory").mkdir(parents=True)
+    (repo_without_stage / ".factory" / "config.toml").write_text(
+        'version = "1"\ninstructions = ["org.md"]\n', encoding="utf-8"
+    )
+    resolved = cfg.resolve_repo_stage("review", repo_without_stage, workspace=tmp_path)
+    assert resolved.branches[0].instructions == ["central.md", "org.md"]

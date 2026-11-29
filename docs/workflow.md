@@ -181,6 +181,38 @@ Each `[stages.<name>]` section accepts the following stage-specific overrides:
 | `inject_prior_notes_from` | string or null | built-in default | Attach the latest scoped `implementation-notes.md` produced by the named prior stage (e.g. `"build"` or `"refactor-apply"`). |
 | `revision_brief` | bool or null | built-in default | Inject an incremental revision brief when updating an existing factory block with new human comments. |
 | `orchestrator_only` | bool or null | built-in default | Execute the stage's transition action directly without spawning an ACP agent (e.g. `done` → `cleanup_worktree`). |
+| `branches` | list | `[]` | Declarative forked sub-branches (e.g. `code-reviewer`, `security-auditor`, `policy-auditor`) declared as `[[stages.<name>.branches]]` (TOML) or `stages.<name>.branches` (YAML). See below. |
+
+#### Stage Branches (`StageBranchConfig`)
+
+A stage may declare any number of named branches. Each branch inherits the resolved stage agent and prompt, then applies its own overrides:
+
+```toml
+[[stages.review.branches]]
+name = "security-auditor"
+persona = "agents/security-auditor.agent.md"
+skills = ["security-auditor"]
+instructions = ["security.md"]
+prompt = "Audit security boundaries."
+checks = ["validate-review"]
+thought_level = "high"
+timeout = 450
+```
+
+| Key | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `name` | string | required | Unique branch name within the stage. Surrounding whitespace is stripped; blank or duplicate names are rejected. |
+| `persona` | string | inherited | Persona Markdown path or inline text; inherits the resolved stage persona. |
+| `skills` | list | inherited | Replaces the inherited stage skills when non-empty. |
+| `instructions` | list | appended | Appended (deduplicated, order-preserving) to the inherited stage instructions. |
+| `prompt` | string | inherited | Prompt Markdown path or inline text; inherits the resolved stage prompt when omitted. |
+| `checks` | list | `[]` | Check names, inline definitions, or shell shorthands resolved per branch (including prompt files). |
+| `agent` | string | inherited | Agent alias override; inherits the resolved stage agent name. |
+| `model` | string | inherited | Model override; inherits the resolved stage model. |
+| `thought_level` | string | inherited | ACP reasoning/thinking level override; inherits the resolved stage level. |
+| `timeout` | int ≥ 1 | inherited | Per-turn timeout override; inherits the resolved stage timeout. |
+
+In fleet runs (`resolve_repo_stage`), a target repository may overlay branches by `name`: central governance (`persona`, `prompt`, `agent`, `model`, `thought_level`, `timeout`) is preserved while repo `skills`/`instructions` are appended and repo `checks` replace the branch check list. Repo-only branch names are appended as new branches. The schema and resolution layer are available now; runner execution and verdict aggregation of branches land in a later part of #102, so bundled stage templates do not declare branches yet.
 
 ### C. Configurable Flows & Built-in Refactoring Flow (`flow:refactor`)
 

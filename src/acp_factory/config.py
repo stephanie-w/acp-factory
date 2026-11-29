@@ -191,6 +191,134 @@ class CheckConfig(BaseModel):
         return self
 
 
+class StageBranchConfig(BaseModel):
+    """A forked sub-branch of a stage (e.g. code-reviewer, security-auditor).
+
+    Unset agent-level overrides inherit from the resolved stage agent; unset
+    ``skills`` inherit the stage skills while ``instructions`` always append.
+    """
+
+    name: str = Field(description="Unique branch name within the declaring stage")
+    persona: str | None = Field(
+        default=None, description="Branch persona Markdown path or inline role text"
+    )
+    skills: list[str] = Field(
+        default_factory=list,
+        description="Branch skill paths or APM skill names; replaces inherited stage skills when set",
+    )
+    instructions: list[str] = Field(
+        default_factory=list,
+        description="Branch instruction Markdown paths appended to inherited stage instructions",
+    )
+    prompt: str | None = Field(
+        default=None, description="Branch prompt Markdown path or inline text"
+    )
+    checks: list[str | CheckConfig] = Field(
+        default_factory=list,
+        description="Check names (referencing [checks.<name>]) or inline CheckConfig definitions",
+    )
+    agent: str | None = Field(
+        default=None, description="Optional branch agent override"
+    )
+    model: str | None = Field(
+        default=None, description="Optional branch model override"
+    )
+    thought_level: ThoughtLevel = Field(
+        default=None, description="Optional branch ACP reasoning/thinking level"
+    )
+    timeout: int | None = Field(
+        default=None, ge=1, description="Optional branch per-turn timeout in seconds"
+    )
+
+    @model_validator(mode="after")
+    def _validate_name(self) -> StageBranchConfig:
+        stripped = self.name.strip()
+        if not stripped:
+            raise ValueError("branch name must be a non-empty string")
+        self.name = stripped
+        return self
+
+
+def _resolve_checks(
+    items: list[str | CheckConfig],
+    *,
+    named_checks: dict[str, CheckConfig],
+    config_dir: Path | None,
+    workspace: Path | None,
+    resource_dirs: list[Path],
+) -> list[CheckConfig]:
+    """Resolve named, inline, or shorthand checks and inline their prompt files."""
+    resolved_checks: list[CheckConfig] = []
+    for item in items:
+        if isinstance(item, CheckConfig):
+            chk = item.model_copy(deep=True)
+        elif item in named_checks:
+            chk = named_checks[item].model_copy(deep=True)
+        else:
+            # Treat unknown strings as shell command shorthands.
+            chk = CheckConfig(name=item, cmd=item)
+
+        if chk.prompt:
+            chk.prompt = _load_markdown_or_inline(
+                chk.prompt,
+                config_dir=config_dir,
+                workspace=workspace,
+                resource_dirs=resource_dirs,
+            )
+        resolved_checks.append(chk)
+    return resolved_checks
+
+
+def _resolve_branch(
+    branch: StageBranchConfig,
+    *,
+    base_agent: AgentConfig,
+    stage_prompt: str | None,
+    config_dir: Path | None,
+    workspace: Path | None,
+    resource_dirs: list[Path],
+    named_checks: dict[str, CheckConfig],
+) -> StageBranchConfig:
+    """Return a copy of ``branch`` with stage defaults inherited and files loaded."""
+    updates: dict[str, Any] = {
+        "agent": branch.agent if branch.agent is not None else base_agent.name,
+        "model": branch.model if branch.model is not None else base_agent.model,
+        "thought_level": (
+            branch.thought_level
+            if branch.thought_level is not None
+            else base_agent.thought_level
+        ),
+        "timeout": (
+            branch.timeout if branch.timeout is not None else base_agent.timeout
+        ),
+        "persona": (
+            branch.persona if branch.persona is not None else base_agent.persona
+        ),
+        "skills": list(branch.skills) or list(base_agent.skills),
+        "instructions": list(
+            dict.fromkeys([*base_agent.instructions, *branch.instructions])
+        ),
+        "prompt": (
+            _load_markdown_or_inline(
+                branch.prompt,
+                config_dir=config_dir,
+                workspace=workspace,
+                resource_dirs=resource_dirs,
+            )
+            if branch.prompt is not None
+            else stage_prompt
+        ),
+        "checks": _resolve_checks(
+            branch.checks,
+            named_checks=named_checks,
+            config_dir=config_dir,
+            workspace=workspace,
+            resource_dirs=resource_dirs,
+        ),
+    }
+    return branch.model_copy(update=updates, deep=True)
+
+
 class StageConfig(BaseModel):
     """Configuration for a named workflow stage (e.g. triage, spec, build, review, done)."""
 
@@ -291,6 +419,10 @@ class StageConfig(BaseModel):
         default=None,
         description="Execute the stage's transition action directly without spawning an ACP agent.",
     )
+    branches: list[StageBranchConfig] = Field(
+        default_factory=list,
+        description="Optional forked sub-branches (e.g. code-reviewer, security-auditor) for this stage",
+    )
 
     @model_validator(mode="before")
     @classmethod
@@ -303,6 +435,20 @@ class StageConfig(BaseModel):
                 data = dict(data)
                 data["command"] = shlex.split(cmd)
         return data
+
+    @model_validator(mode="after")
+    def _validate_branch_names(self) -> StageConfig:
+        seen: set[str] = set()
+        duplicates: list[str] = []
+        for branch in self.branches:
+            if branch.name in seen and branch.name not in duplicates:
+                duplicates.append(branch.name)
+            seen.add(branch.name)
+        if duplicates:
+            raise ValueError(
+                f"Duplicate stage branch name(s): {', '.join(sorted(duplicates))}"
+            )
+        return self
 
 
 @dataclass(frozen=True, slots=True)
@@ -930,6 +1076,10 @@ class FactoryConfig(BaseModel):
     task: str = Field(default="")
     checks: list[CheckConfig] = Field(default_factory=list)
     named_checks: dict[str, CheckConfig] = Field(default_factory=dict)
+    branches: list[StageBranchConfig] = Field(
+        default_factory=list,
+        description="Resolved stage branches populated by resolve_stage/resolve_repo_stage",
+    )
     stages: dict[str, StageConfig] = Field(default_factory=dict)
     flows: dict[str, FlowConfig] = Field(
         default_factory=dict,
@@ -1329,39 +1479,41 @@ class FactoryConfig(BaseModel):
 
         # 3. Resolve stage prompt file (if specified) + combine with task
         res_dirs = self.resolved_resource_dirs
+        stage_prompt_text: str | None = None
         if stage.prompt:
-            prompt_text = _load_markdown_or_inline(
+            stage_prompt_text = _load_markdown_or_inline(
                 stage.prompt,
                 config_dir=self._config_dir,
                 workspace=workspace,
                 resource_dirs=res_dirs,
             )
             if resolved.task.strip():
-                resolved.task = (
-                    f"{prompt_text.strip()}\n\n## Task Context\n{resolved.task.strip()}"
-                )
+                resolved.task = f"{stage_prompt_text.strip()}\n\n## Task Context\n{resolved.task.strip()}"
             else:
-                resolved.task = prompt_text.strip()
+                resolved.task = stage_prompt_text.strip()
 
         # 4. Resolve stage checks (referencing named_checks or inline CheckConfig)
-        resolved_checks: list[CheckConfig] = []
-        for item in stage.checks:
-            if isinstance(item, CheckConfig):
-                chk = item.model_copy(deep=True)
-            elif item in self.named_checks:
-                chk = self.named_checks[item].model_copy(deep=True)
-            else:
-                # Treat unknown string as a shell command shorthand
-                chk = CheckConfig(name=item, cmd=item)
+        resolved.checks = _resolve_checks(
+            stage.checks,
+            named_checks=self.named_checks,
+            config_dir=self._config_dir,
+            workspace=workspace,
+            resource_dirs=res_dirs,
+        )
 
-            if chk.prompt:
-                chk.prompt = _load_markdown_or_inline(
-                    chk.prompt,
-                    config_dir=self._config_dir,
-                    workspace=workspace,
-                    resource_dirs=res_dirs,
-                )
-            resolved_checks.append(chk)
+        # 5. Resolve declared branches against the resolved stage agent/prompt.
+        resolved.branches = [
+            _resolve_branch(
+                branch,
+                base_agent=resolved.agent,
+                stage_prompt=stage_prompt_text,
+                config_dir=self._config_dir,
+                workspace=workspace,
+                resource_dirs=res_dirs,
+                named_checks=self.named_checks,
+            )
+            for branch in stage.branches
+        ]
 
         if stage.env:
             merged_env = dict(resolved.env)
@@ -1374,7 +1526,6 @@ class FactoryConfig(BaseModel):
         if stage.keep_env:
             resolved.keep_env = list(dict.fromkeys(resolved.keep_env + stage.keep_env))
 
-        resolved.checks = resolved_checks
         return resolved
 
     def resolve_repo_stage(
@@ -1414,6 +1565,11 @@ class FactoryConfig(BaseModel):
         repo_cfg = FactoryConfig.discover(repo_checkout, allow_user_defaults=False)
         repo_stage = repo_cfg.stages.get(stage_name)
         if repo_stage is None:
+            if repo_cfg.instructions:
+                for branch in resolved.branches:
+                    branch.instructions = list(
+                        dict.fromkeys([*branch.instructions, *repo_cfg.instructions])
+                    )
             return resolved
 
         # Overlay repo-local pre setup, checks, and optional domain skills/instructions;
@@ -1439,29 +1595,21 @@ class FactoryConfig(BaseModel):
             resolved.discover_apm_resources = repo_stage.discover_apm_resources
             resolved.agent.discover_apm_resources = repo_stage.discover_apm_resources
 
-        if repo_stage.checks:
-            resolved_checks: list[CheckConfig] = []
-            merged_res_dirs = list(
-                dict.fromkeys(
-                    [*repo_cfg.resolved_resource_dirs, *self.resolved_resource_dirs]
-                )
+        merged_res_dirs = list(
+            dict.fromkeys(
+                [*repo_cfg.resolved_resource_dirs, *self.resolved_resource_dirs]
             )
-            for item in repo_stage.checks:
-                if isinstance(item, CheckConfig):
-                    chk = item.model_copy(deep=True)
-                elif item in repo_cfg.named_checks:
-                    chk = repo_cfg.named_checks[item].model_copy(deep=True)
-                else:
-                    chk = CheckConfig(name=item, cmd=item)
-                if chk.prompt:
-                    chk.prompt = _load_markdown_or_inline(
-                        chk.prompt,
-                        config_dir=repo_cfg.config_dir,
-                        workspace=repo_checkout,
-                        resource_dirs=merged_res_dirs,
-                    )
-                resolved_checks.append(chk)
-            resolved.checks = resolved_checks
+        )
+        merged_named_checks = {**self.named_checks, **repo_cfg.named_checks}
+
+        if repo_stage.checks:
+            resolved.checks = _resolve_checks(
+                repo_stage.checks,
+                named_checks=repo_cfg.named_checks,
+                config_dir=repo_cfg.config_dir,
+                workspace=repo_checkout,
+                resource_dirs=merged_res_dirs,
+            )
 
         if repo_stage.env:
             merged_env = dict(resolved.env)
@@ -1474,6 +1622,89 @@ class FactoryConfig(BaseModel):
         if repo_stage.keep_env:
             resolved.keep_env = list(
                 dict.fromkeys(resolved.keep_env + repo_stage.keep_env)
+            )
+
+        repo_instructions = [*repo_cfg.instructions, *repo_stage.instructions]
+        if not repo_stage.branches:
+            if repo_instructions:
+                for branch in resolved.branches:
+                    branch.instructions = list(
+                        dict.fromkeys([*branch.instructions, *repo_instructions])
+                    )
+            return resolved
+
+        # Repo-only branches still inherit the central stage prompt when they omit one.
+        central_stage = self.stages.get(stage_name)
+        central_stage_prompt = (
+            _load_markdown_or_inline(
+                central_stage.prompt,
+                config_dir=self._config_dir,
+                workspace=workspace,
+                resource_dirs=self.resolved_resource_dirs,
+            )
+            if central_stage is not None and central_stage.prompt
+            else None
+        )
+
+        branches_by_name = {
+            branch.name: index for index, branch in enumerate(resolved.branches)
+        }
+        for repo_branch in repo_stage.branches:
+            index = branches_by_name.get(repo_branch.name)
+            if index is None:
+                new_branch = _resolve_branch(
+                    repo_branch,
+                    base_agent=resolved.agent,
+                    stage_prompt=central_stage_prompt,
+                    config_dir=repo_cfg.config_dir,
+                    workspace=repo_checkout,
+                    resource_dirs=merged_res_dirs,
+                    named_checks=merged_named_checks,
+                )
+                new_branch = new_branch.model_copy(
+                    update={
+                        "instructions": list(
+                            dict.fromkeys(
+                                [
+                                    *resolved.agent.instructions,
+                                    *repo_instructions,
+                                    *repo_branch.instructions,
+                                ]
+                            )
+                        )
+                    }
+                )
+                resolved.branches.append(new_branch)
+                branches_by_name[new_branch.name] = len(resolved.branches) - 1
+                continue
+
+            # Central governance (persona/prompt/agent/model/level/timeout) wins;
+            # the repo may append skills/instructions and replace checks.
+            central_branch = resolved.branches[index]
+            updates: dict[str, Any] = {
+                "skills": list(
+                    dict.fromkeys([*central_branch.skills, *repo_branch.skills])
+                ),
+                "instructions": list(
+                    dict.fromkeys(
+                        [
+                            *central_branch.instructions,
+                            *repo_instructions,
+                            *repo_branch.instructions,
+                        ]
+                    )
+                ),
+            }
+            if repo_branch.checks:
+                updates["checks"] = _resolve_checks(
+                    repo_branch.checks,
+                    named_checks=merged_named_checks,
+                    config_dir=repo_cfg.config_dir,
+                    workspace=repo_checkout,
+                    resource_dirs=merged_res_dirs,
+                )
+            resolved.branches[index] = central_branch.model_copy(
+                update=updates, deep=True
             )
 
         return resolved
