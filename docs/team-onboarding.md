@@ -181,7 +181,7 @@ acp-factory issue <id> --stage review
 | **View pipeline status** | `acp-factory status` |
 | **Run next pending task automatically** | `acp-factory next` |
 | **Run a specific issue through its current stage** | `acp-factory issue <id>` |
-| **Force a specific stage** | `acp-factory issue <id> --stage <triage\|spec\|build\|review\|done>` |
+| **Force a specific stage** | `acp-factory issue <id> --stage <triage\|spec\|build\|review\|done> --force` (bypasses the stage/state sanity check) |
 | **Preview without mutating GitHub or git** | `acp-factory issue <id> --dry-run` |
 | **Review any local branch against main** | `acp-factory review` |
 | **Inspect past run logs & transcripts** | Check `.factory/runs/<run-id>/` |

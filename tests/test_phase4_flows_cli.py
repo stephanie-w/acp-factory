@@ -66,6 +66,49 @@ def test_issue_cli_exposes_flow_option() -> None:
     assert "--flow" in res.output
 
 
+def test_issue_cli_exposes_force_option_without_conflicting_with_flow() -> None:
+    """`acp-factory issue --help` exposes long-only `--force` alongside `--flow` / `-f`."""
+    runner = CliRunner()
+    res = runner.invoke(app, ["issue", "--help"])
+    assert res.exit_code == 0
+    assert "--force" in res.output
+    assert "--flow" in res.output
+    assert "-f" in res.output
+
+
+def test_issue_cli_forwards_force_to_run_issue_stage(tmp_path: Path) -> None:
+    """`acp-factory issue --stage <S> --force` forwards `force=True` to the runner."""
+    outcome = FactoryRunOutcome(
+        succeeded=True,
+        exit_code=0,
+        attempts_used=0,
+        total_duration_seconds=0.0,
+    )
+    runner = CliRunner()
+    with patch(
+        "acp_factory.cli.run_issue_stage",
+        new=AsyncMock(return_value=outcome),
+    ) as mock_run_issue:
+        res = runner.invoke(
+            app,
+            [
+                "issue",
+                "42",
+                "--stage",
+                "spec",
+                "--force",
+                "--workspace",
+                str(tmp_path),
+            ],
+        )
+
+    assert res.exit_code == 0
+    mock_run_issue.assert_awaited_once()
+    assert mock_run_issue.await_args is not None
+    assert mock_run_issue.await_args.kwargs["stage_override"] == "spec"
+    assert mock_run_issue.await_args.kwargs["force"] is True
+
+
 async def test_run_issue_stage_honors_flow_override(tmp_path: Path) -> None:
     """`flow_override` selects the requested flow explicitly and rejects stage mismatches."""
     cfg = FactoryConfig()

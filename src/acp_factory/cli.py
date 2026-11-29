@@ -428,6 +428,13 @@ def issue_cmd(
             help="Explicit flow override (e.g. 'pr', 'refactor'; defaults to `flow:<name>` label or unique stage inference).",
         ),
     ] = None,
+    force: Annotated[
+        bool,
+        typer.Option(
+            "--force",
+            help="Allow --stage to override a mismatched or CLOSED issue's current state.",
+        ),
+    ] = False,
     workspace: Annotated[
         Path,
         typer.Option("--workspace", "-w", help="Target workspace directory."),
@@ -493,6 +500,7 @@ def issue_cmd(
                 issue_number,
                 stage_override=stage,
                 flow_override=flow,
+                force=force,
                 config_file=config_file,
                 dry_run=dry_run,
                 display=_quiet_display(ctx),
