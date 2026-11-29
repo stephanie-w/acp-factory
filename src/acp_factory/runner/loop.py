@@ -108,6 +108,7 @@ async def run_issue_stage(
     *,
     stage_override: str | None = None,
     flow_override: str | None = None,
+    force: bool = False,
     config_file: Path | None = None,
     dry_run: bool | None = None,
     display: FactoryDisplay | None = None,
@@ -143,7 +144,23 @@ async def run_issue_stage(
     if not effective_repo_slug:
         effective_repo_slug = resolved_workspace.name
 
-    stage = stage_override or task.stage_for_config(base_cfg)
+    current_stage = task.stage_for_config(base_cfg)
+    requested_stage = (stage_override or "").strip() or None
+    if requested_stage is not None and not force:
+        if task.state.upper() == "CLOSED" and requested_stage != "done":
+            raise ValueError(
+                f"Issue #{issue_number} is CLOSED (current labels: {task.labels}); "
+                f"requested stage '{requested_stage}' cannot run. Only 'done' is "
+                "permitted on a closed issue. Pass --force to override."
+            )
+        if requested_stage != current_stage:
+            current_label = current_stage or "none"
+            raise ValueError(
+                f"Issue #{issue_number} is at stage '{current_label}' "
+                f"(current labels: {task.labels}); requested stage "
+                f"'{requested_stage}' does not match. Pass --force to override."
+            )
+    stage = requested_stage or current_stage
     if not stage:
         expected = ", ".join(sorted(base_cfg.actionable_stage_labels().keys()))
         raise ValueError(

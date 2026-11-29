@@ -342,6 +342,13 @@ While tuning personas, stage prompts, and `apm` skills, you can run in **Dry-Run
 2. **Human-Only GitHub Writes (`--dry-run`)**:
    - `acp-factory issue 42 --dry-run` fetches Issue `#42` and runs the full ACP stage live in your terminal.
    - Instead of mutating GitHub, it saves the proposed Issue Body to `<runs-dir>/dry-run/issue-42-body.md` (and PR body if applicable) and prints a **Manual GitHub Commands** panel with the exact `gh issue edit` / `gh pr create` commands for you to execute manually. `<runs-dir>` is the resolved `runs_dir` (`FACTORY_RUNS_DIR` > `runs_dir` config > repo-scoped XDG data directory), so repositories without a `.factory/` directory still stage dry-run plans.
+3. **Stage Sanity Check & `--force`**:
+   - `acp-factory issue <id> --stage <name>` verifies that `<name>` matches the issue's current `factory:*` stage (closed issues without `factory:completed` may also run `done`).
+   - If the issue is at a different stage, paused at a human gate (`factory:spec-ready`, `factory:plan-ready`, `factory:pr-ready`, `factory:needs-human`), or `CLOSED`, the command exits with `Issue Stage Error: ...` before spawning an agent.
+   - Pass `--force` (long-only; `-f` remains bound to `--flow`) to bypass the sanity check intentionally:
+     ```bash
+     acp-factory issue 42 --stage triage --dry-run --force
+     ```
 
 ---
 

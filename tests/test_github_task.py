@@ -588,6 +588,250 @@ async def test_run_issue_stage_spec_and_done(tmp_path: Path) -> None:
         assert done_args.args[1] == LABEL_COMPLETED
 
 
+@pytest.mark.parametrize("requested_stage", ["triage", "spec", "build", "review"])
+async def test_run_issue_stage_rejects_non_done_stage_on_closed_issue(
+    tmp_path: Path, requested_stage: str
+) -> None:
+    closed_task = TaskContext(
+        issue_number=40,
+        title="Already closed",
+        state="CLOSED",
+        labels=[LABEL_BUILD],
+    )
+
+    with (
+        patch(
+            "acp_factory.runner.loop.fetch_issue",
+            new=AsyncMock(return_value=closed_task),
+        ),
+        patch(
+            "acp_factory.runner.loop.run_factory",
+            new=AsyncMock(),
+        ) as mock_run,
+    ):
+        with pytest.raises(ValueError) as excinfo:
+            await run_issue_stage(
+                tmp_path, 40, stage_override=requested_stage, offline=True
+            )
+
+    message = str(excinfo.value)
+    assert "CLOSED" in message
+    assert requested_stage in message
+    assert "--force" in message
+    mock_run.assert_not_awaited()
+
+
+async def test_run_issue_stage_allows_done_stage_on_closed_issue_without_completed(
+    tmp_path: Path,
+) -> None:
+    closed_task = TaskContext(
+        issue_number=41,
+        title="Needs cleanup",
+        state="CLOSED",
+        labels=[LABEL_BUILD],
+    )
+
+    with (
+        patch(
+            "acp_factory.runner.loop.fetch_issue",
+            new=AsyncMock(return_value=closed_task),
+        ),
+        patch(
+            "acp_factory.runner.loop.WorktreeManager.remove_issue_worktree",
+            new=AsyncMock(return_value=True),
+        ) as mock_rm_wt,
+        patch(
+            "acp_factory.runner.loop.transition_issue_label", new=AsyncMock()
+        ) as mock_transition,
+    ):
+        outcome = await run_issue_stage(
+            tmp_path, 41, stage_override="done", offline=True
+        )
+
+    assert outcome.succeeded is True
+    assert outcome.stage_verdict is not None
+    assert outcome.stage_verdict.target_label == LABEL_COMPLETED
+    mock_rm_wt.assert_awaited_once_with(tmp_path.resolve(), 41)
+    mock_transition.assert_awaited_once()
+
+
+@pytest.mark.parametrize(
+    ("state", "labels", "requested_stage", "expected_current"),
+    [
+        ("OPEN", [LABEL_BUILD], "spec", "build"),
+        ("OPEN", [LABEL_SPEC_READY], "spec", "none"),
+        ("OPEN", [LABEL_PR_READY], "review", "none"),
+        ("OPEN", [LABEL_NEEDS_HUMAN], "build", "none"),
+        ("CLOSED", [LABEL_COMPLETED], "done", "none"),
+        ("OPEN", [], "spec", "none"),
+    ],
+)
+async def test_run_issue_stage_rejects_stage_mismatch(
+    tmp_path: Path,
+    state: str,
+    labels: list[str],
+    requested_stage: str,
+    expected_current: str,
+) -> None:
+    task = TaskContext(
+        issue_number=42,
+        title="Mismatched stage",
+        state=state,
+        labels=labels,
+    )
+
+    with (
+        patch("acp_factory.runner.loop.fetch_issue", new=AsyncMock(return_value=task)),
+        patch(
+            "acp_factory.runner.loop.run_factory",
+            new=AsyncMock(),
+        ) as mock_run,
+    ):
+        with pytest.raises(ValueError) as excinfo:
+            await run_issue_stage(
+                tmp_path, 42, stage_override=requested_stage, offline=True
+            )
+
+    message = str(excinfo.value)
+    assert requested_stage in message
+    assert f"'{expected_current}'" in message
+    assert "--force" in message
+    for label in labels:
+        assert label in message
+    mock_run.assert_not_awaited()
+
+
+async def test_run_issue_stage_dry_run_still_rejects_stage_mismatch(
+    tmp_path: Path,
+) -> None:
+    task = TaskContext(
+        issue_number=43,
+        title="Dry-run mismatch",
+        labels=[LABEL_BUILD],
+    )
+
+    with (
+        patch("acp_factory.runner.loop.fetch_issue", new=AsyncMock(return_value=task)),
+        patch(
+            "acp_factory.runner.loop.run_factory",
+            new=AsyncMock(),
+        ) as mock_run,
+    ):
+        with pytest.raises(ValueError, match="--force"):
+            await run_issue_stage(
+                tmp_path, 43, stage_override="spec", dry_run=True, offline=True
+            )
+
+    mock_run.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ("state", "labels", "requested_stage"),
+    [
+        ("OPEN", [LABEL_BUILD], "spec"),
+        ("CLOSED", [LABEL_BUILD], "spec"),
+    ],
+)
+async def test_run_issue_stage_force_bypasses_sanity_guards(
+    tmp_path: Path,
+    state: str,
+    labels: list[str],
+    requested_stage: str,
+) -> None:
+    task = TaskContext(
+        issue_number=44,
+        title="Forced stage",
+        state=state,
+        labels=labels,
+    )
+    fake_outcome = FactoryRunOutcome(
+        succeeded=True,
+        exit_code=0,
+        attempts_used=1,
+        total_duration_seconds=0.1,
+        last_response_text="## Behavior\nForced.\nSTATUS: SPEC_READY",
+    )
+
+    with (
+        patch("acp_factory.runner.loop.fetch_issue", new=AsyncMock(return_value=task)),
+        patch(
+            "acp_factory.runner.loop.run_factory",
+            new=AsyncMock(return_value=fake_outcome),
+        ) as mock_run,
+        patch("acp_factory.runner.loop.update_issue_factory_block", new=AsyncMock()),
+        patch("acp_factory.runner.loop.transition_issue_label", new=AsyncMock()),
+    ):
+        outcome = await run_issue_stage(
+            tmp_path,
+            44,
+            stage_override=requested_stage,
+            force=True,
+            dry_run=True,
+            offline=True,
+        )
+
+    assert outcome.succeeded is True
+    mock_run.assert_awaited_once()
+    assert mock_run.await_args is not None
+    forced_cfg = mock_run.await_args.args[0]
+    assert forced_cfg.active_stage == requested_stage
+
+
+@pytest.mark.parametrize("stage_override", [None, "", "   "])
+async def test_run_issue_stage_without_stage_override_uses_current_stage(
+    tmp_path: Path, stage_override: str | None
+) -> None:
+    task = TaskContext(
+        issue_number=45,
+        title="Current stage",
+        labels=[LABEL_SPEC],
+    )
+    fake_outcome = FactoryRunOutcome(
+        succeeded=True,
+        exit_code=0,
+        attempts_used=1,
+        total_duration_seconds=0.1,
+        last_response_text="## Behavior\nDefault.\nSTATUS: SPEC_READY",
+    )
+
+    with (
+        patch("acp_factory.runner.loop.fetch_issue", new=AsyncMock(return_value=task)),
+        patch(
+            "acp_factory.runner.loop.run_factory",
+            new=AsyncMock(return_value=fake_outcome),
+        ) as mock_run,
+        patch("acp_factory.runner.loop.update_issue_factory_block", new=AsyncMock()),
+        patch("acp_factory.runner.loop.transition_issue_label", new=AsyncMock()),
+    ):
+        await run_issue_stage(tmp_path, 45, stage_override=stage_override, offline=True)
+
+    assert mock_run.await_args is not None
+    default_cfg = mock_run.await_args.args[0]
+    assert default_cfg.active_stage == "spec"
+
+
+async def test_run_issue_stage_without_override_still_rejects_gate_label(
+    tmp_path: Path,
+) -> None:
+    task = TaskContext(
+        issue_number=46,
+        title="Human gate",
+        labels=[LABEL_SPEC_READY],
+    )
+
+    with (
+        patch("acp_factory.runner.loop.fetch_issue", new=AsyncMock(return_value=task)),
+        patch(
+            "acp_factory.runner.loop.run_factory",
+            new=AsyncMock(),
+        ) as mock_run,
+    ):
+        with pytest.raises(ValueError, match="actionable factory stage label"):
+            await run_issue_stage(tmp_path, 46, offline=True)
+
+    mock_run.assert_not_awaited()
+
+
 async def test_run_issue_stage_empty_response_needs_human(tmp_path: Path) -> None:
     task = TaskContext(
         issue_number=13,
