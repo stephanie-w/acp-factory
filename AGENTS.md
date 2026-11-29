@@ -98,6 +98,7 @@ Before signaling completion, verify:
 - **Widget ID Rules**: Textual widget IDs must contain only letters, numbers, underscores, or hyphens, and must not begin with a number. Sanitize dynamic IDs (replace `/`, `.`, `:` with hyphens).
 - **Keyboard Navigation**: Use `ListView` with `ListItem` widgets instead of `Static` widgets for selectable lists. `Static` widgets don't support keyboard navigation.
 - **Search & Filtering Tool Preference**: Always prefer `rg` over `grep`, `fd` over `find`, and `jq` over ad-hoc `sed`/`awk`/Python for JSON parsing. These tools respect `.gitignore`, avoid vendor noise, and are faster and more precise.
+- **Hygiene & Minor Findings Tracker (`#118`)**: GitHub issue `#118` (*Periodic test & codebase hygiene*) is kept open to collect minor reviewer findings (e.g., test adaptations, deduplication, small follow-ups) instead of opening separate one-off issues.
 
 ## 7. Breaking Loops & Isolation
 

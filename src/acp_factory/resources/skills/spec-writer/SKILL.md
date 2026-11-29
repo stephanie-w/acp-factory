@@ -22,11 +22,12 @@ Use this skill during the `spec` stage to turn a triaged ticket into a self-cont
 3. **Read Economically (Bounded Slices)**:
    - Locate targets first with `rg -n` (or `rg -n "^(def |async def |class )" <file>` for an outline), then read only bounded line ranges (`<=150` lines).
    - Never read full files over ~200 lines or re-read lines you already read in the same turn.
-3. **Challenge the Proposed Solution Against Runtime Contracts**:
+4. **Challenge the Proposed Solution Against Runtime Contracts & Repo Invariants**:
    - Treat any `Solution` in the ticket and scope notes from `triage` as hypotheses, not binding designs.
    - Before introducing a new wrapper, adapter, or normalization layer, inspect the **actual runtime types and capabilities of installed dependencies/SDKs** (not just local source files and test mocks/doubles) to check whether the problem is already solved upstream or is an artifact of legacy code or synthetic tests.
+   - **Check stale premises & architectural invariants**: Verify whether core claims in the ticket are already implemented, and whether the proposal weakens, bypasses, or contradicts an existing guardrail, security boundary, or documented design invariant (e.g., stage isolation, restricted directories, statelessness).
    - **Internal test doubles are not immutable contracts**: synthetic unit-test mocks/stubs (e.g. `SimpleNamespace`) may be migrated to real SDK/domain models when that removes unnecessary production plumbing. Do not invent or retain a production abstraction solely to avoid updating internal test fixtures.
-   - **Escalate premise contradictions**: if runtime inspection reveals a cleaner root-cause approach that materially contradicts the ticket's explicit `Solution`, do **not** silently defer to the ticket or record an unapproved choice under `## Decisions` (`## Decisions` is only for choices already settled by a human or parent issue). Instead, escalate under `## Open Questions` (`STATUS: NEEDS_HUMAN`) with 2 concrete options and your recommended option.
+   - **Escalate premise & invariant contradictions early**: if inspection reveals that the ticket's premise is mostly stale, conflicts with an existing guardrail/invariant, or has a simpler root-cause alternative that materially contradicts the ticket's explicit `Solution`, do **not** silently defer to the ticket, do **not** record an unapproved choice under `## Decisions` (`## Decisions` is only for choices already settled by a human or parent issue), and do **not** author a full specification for a disputed premise. Emit a **concise escalation** (`# Specification`, `## Problem`, `## Open Questions` with 2–3 concrete options and your recommendation, and `STATUS: NEEDS_HUMAN`).
 
 ## 2. Two-Tier Ambiguity & Risk Filter (`## Assumptions` vs. `## Open Questions`)
 
@@ -35,6 +36,7 @@ Evaluate every architectural decision through the **Door** and **Blast Radius** 
 - **Two-way door** (reversible, code-local, internal refactor, zero migration cost):
   - Record as `## Assumptions` (`STATUS: SPEC_READY`).
   - Do not block the factory for routine, low-blast-radius choices.
+  - **Not a free pass**: Adding an opt-in config flag defaulting to `false` does **not** make a change a two-way door if it introduces multi-module plumbing across core subsystems or tensions an existing isolation, security, or statelessness invariant.
 - **One-way door** (costly to undo, permanent, or high blast radius):
   - Escalate in `## Open Questions` (`STATUS: NEEDS_HUMAN`).
   - Must include:
@@ -42,9 +44,9 @@ Evaluate every architectural decision through the **Door** and **Blast Radius** 
     - Bumping a core/shared dependency across a major version or introducing a breaking public change without deciding whether to bump the package's own `version` (and release tag/changelog) for downstream consumers.
     - Choosing missing project-wide test, build, or validation tooling.
     - Breaking public API/CLI/event/model payload contracts.
-    - Materially contradicting or replacing a ticket's explicit proposed `Solution` when runtime/SDK inspection reveals a simpler root-cause alternative.
+    - Materially contradicting or replacing a ticket's explicit proposed `Solution` when runtime/SDK inspection reveals a simpler root-cause alternative, when core claims in the ticket are already implemented, or when the proposal conflicts with an existing guardrail or architectural invariant.
     - Cloud/MLOps cost, compute, or security decisions (GPU/instance types, scaling bounds, IAM permissions, network exposure, data retention/deletion policies).
-  - For every open question, provide **2–3 concrete options** and state your **recommended option** with a one-line rationale under a `## Open Questions` heading.
+  - For every open question, provide **2–3 concrete options** and state your **recommended option** with a one-line rationale under a `## Open Questions` heading. When the premise itself is in doubt, stop after `## Problem` + `## Open Questions` + `STATUS: NEEDS_HUMAN` instead of writing a full spec.
 - **Fold Answered Questions into `## Decisions`**:
   - When human comments answer prior open questions, record the chosen option and rationale under `## Decisions` and remove the resolved `## Open Questions` section.
 

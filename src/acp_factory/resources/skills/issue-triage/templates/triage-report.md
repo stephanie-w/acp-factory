@@ -13,4 +13,7 @@
 1. **<Ticket Title 1>**: <one line of concrete scope>
 2. **<Ticket Title 2>**: <one line of concrete scope>
 
+### Questions for Human (Only when NEEDS_HUMAN)
+1. <Stale premise, invariant conflict, or blocking ambiguity — list 2–3 concrete options and a recommended option>
+
 STATUS: <OK | TRIVIAL | DUPLICATE | TOO_BIG | NEEDS_HUMAN>
