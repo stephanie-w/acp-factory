@@ -757,8 +757,9 @@ async def run_factory(
             )
             if budget_breached:
                 succeeded = False
-            attempts_used = sum(
-                branch_outcome.attempts_used for branch_outcome in branch_outcomes
+            attempts_used = max(
+                (branch_outcome.attempts_used for branch_outcome in branch_outcomes),
+                default=0,
             )
             if branch_outcomes:
                 last_response_text = aggregate_branch_responses(

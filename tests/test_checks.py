@@ -1465,6 +1465,7 @@ async def test_branched_stage_two_branch_forks_and_accumulates_usage(
     ]
     assert all(branch.forked for branch in outcome.branch_outcomes)
     assert [branch.attempts_used for branch in outcome.branch_outcomes] == [1, 1]
+    assert outcome.attempts_used == 1
     assert outcome.run_usage.tokens == 30
     assert outcome.run_usage.turns == 3
     assert outcome.usage.tokens == 30
@@ -1576,6 +1577,7 @@ async def test_branched_stage_isolated_branch_retries(tmp_path: Path) -> None:
 
     assert outcome.succeeded is True
     assert [branch.attempts_used for branch in outcome.branch_outcomes] == [2, 1]
+    assert outcome.attempts_used == 2
     assert [len(branch.check_history) for branch in outcome.branch_outcomes] == [2, 1]
     assert len(spawner.agents[1].prompts) == 2
     assert len(spawner.agents[2].prompts) == 1

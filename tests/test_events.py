@@ -1743,7 +1743,7 @@ async def test_branch_run_persists_ordered_transcripts_and_usage(
     assert outcome.run_dir is not None
     data = json.loads((outcome.run_dir / "run.json").read_text(encoding="utf-8"))
     assert data["session_id"] == "prime-session"
-    assert data["attempts_used"] == 2
+    assert data["attempts_used"] == 1
     assert data["usage"]["total_tokens"] == 30
     assert data["usage"]["total_turns"] == 3
     assert outcome.run_usage.tokens == 30
