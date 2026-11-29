@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import time
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 from acpterm.output import _state as acpterm_output_state
@@ -268,13 +269,69 @@ class TurnSummary:
         }
 
 
+class _TurnTranscriptRecorder(TranscriptRecorder):
+    """TranscriptRecorder that also tracks message chunks emitted after the last tool call."""
+
+    def __init__(self, prompt: str, resources: list[Path] | None = None) -> None:
+        super().__init__(prompt=prompt, resources=resources)
+        self.final_messages: list[str] = []
+
+    def add_message(self, text: str) -> None:
+        """Record a message chunk in both the full transcript and the post-tool buffer."""
+        super().add_message(text)
+        self.final_messages.append(text)
+
+    def add_tool_call(
+        self,
+        tool_call_id: str,
+        title: str,
+        kind: str,
+        raw_input: Any | None = None,
+        name: str | None = None,
+        content: str | None = None,
+    ) -> None:
+        """Reset post-tool message buffer when a new tool call begins."""
+        self.final_messages.clear()
+        super().add_tool_call(
+            tool_call_id,
+            title,
+            kind,
+            raw_input=raw_input,
+            name=name,
+            content=content,
+        )
+
+    def update_tool_call(
+        self,
+        tool_call_id: str,
+        status: str | None = None,
+        title: str | None = None,
+        content: str | None = None,
+        raw_output: Any | None = None,
+        raw_input: Any | None = None,
+        name: str | None = None,
+    ) -> None:
+        """Reset post-tool message buffer if an unseen tool call starts via update."""
+        if tool_call_id not in self.tool_calls:
+            self.final_messages.clear()
+        super().update_tool_call(
+            tool_call_id,
+            status=status,
+            title=title,
+            content=content,
+            raw_output=raw_output,
+            raw_input=raw_input,
+            name=name,
+        )
+
+
 class TurnEventTracker:
     """Wraps acpterm's TranscriptRecorder to track per-turn metrics and reset state between retries."""
 
     def __init__(
         self, initial_prompt: str = "", thought_max_chars: int | None = None
     ) -> None:
-        self.recorder = TranscriptRecorder(prompt=initial_prompt)
+        self.recorder = _TurnTranscriptRecorder(prompt=initial_prompt)
         self.thought_max_chars = thought_max_chars
         self._turn_start: float = 0.0
         self.history: list[TurnSummary] = []
@@ -285,6 +342,7 @@ class TurnEventTracker:
         self.recorder.prompt = prompt
         self.recorder.thoughts.clear()
         self.recorder.messages.clear()
+        self.recorder.final_messages.clear()
         self.recorder.tool_calls.clear()
         self.recorder.file_operations.clear()
         self.recorder.permissions.clear()
@@ -342,9 +400,10 @@ class TurnEventTracker:
                 rec_entry["duration_seconds"] = tc["duration_seconds"]
             recorded_tools.append(rec_entry)
 
+        final_text = "".join(self.recorder.final_messages).strip()
         summary = TurnSummary(
             prompt=self.recorder.prompt,
-            response_text="".join(self.recorder.messages).strip(),
+            response_text=final_text or "".join(self.recorder.messages).strip(),
             thought_text="".join(self.recorder.thoughts).strip(),
             stop_reason=stop_reason,
             duration_seconds=duration,

@@ -234,6 +234,69 @@ def test_turn_event_tracker_lifecycle() -> None:
     assert tracker.cumulative_cost_usd() == 0.001
 
 
+def test_turn_event_tracker_excludes_pre_tool_narration_from_response_text() -> None:
+    """Pre-tool-call narration is omitted from response_text while preserved in transcript."""
+    tracker = TurnEventTracker(initial_prompt="Triage issue")
+    tracker.begin_turn("Triage issue")
+
+    tracker.recorder.add_message(
+        "I'll start by reading the skill template and validator, then inspect the code."
+    )
+    tracker.recorder.add_tool_call("tc-1", "read_file", "read")
+    tracker.recorder.update_tool_call("tc-1", status="completed", content="template")
+    tracker.recorder.add_message("Now checking the spawn module.")
+    tracker.recorder.update_tool_call(
+        "tc-2", status="in_progress", title="rg", content=""
+    )
+    tracker.recorder.update_tool_call("tc-2", status="completed", content="matches")
+    tracker.recorder.add_message("### Codebase Inspection\n")
+    tracker.recorder.add_message("- Touched Area: `src/acp_factory/acp/events.py`")
+
+    summary = tracker.end_turn("end_turn")
+
+    assert summary.response_text == (
+        "### Codebase Inspection\n- Touched Area: `src/acp_factory/acp/events.py`"
+    )
+    assert "I'll start by reading" not in summary.response_text
+    assert "Now checking the spawn module." not in summary.response_text
+    assert "I'll start by reading" in summary.transcript_markdown
+
+
+def test_turn_event_tracker_falls_back_to_all_messages_when_no_post_tool_text() -> None:
+    """If no non-whitespace message follows the last tool call, fall back to all messages."""
+    tracker = TurnEventTracker(initial_prompt="Check status")
+    tracker.begin_turn("Check status")
+
+    tracker.recorder.add_message("Only pre-tool message.")
+    tracker.recorder.add_tool_call("tc-1", "run_command", "execute")
+    tracker.recorder.update_tool_call("tc-1", status="completed", content="ok")
+    tracker.recorder.add_message("   \n  ")
+
+    summary = tracker.end_turn("end_turn")
+
+    assert summary.response_text == "Only pre-tool message."
+
+
+def test_turn_event_tracker_begin_turn_resets_final_messages() -> None:
+    """begin_turn clears final_messages so prior turn text never leaks into a tool-less next turn."""
+    tracker = TurnEventTracker(initial_prompt="Attempt 1")
+    tracker.begin_turn("Attempt 1")
+    tracker.recorder.add_message("Attempt 1 report")
+    first = tracker.end_turn("end_turn")
+    assert first.response_text == "Attempt 1 report"
+
+    # Follow-up turn with no tool calls: would retain Attempt 1 text if begin_turn forgot to clear.
+    tracker.begin_turn("Attempt 2")
+    tracker.recorder.add_message("Attempt 2 report")
+    second = tracker.end_turn("end_turn")
+    assert second.response_text == "Attempt 2 report"
+
+    # Follow-up turn with no messages at all: must stay empty rather than leaking Attempt 2.
+    tracker.begin_turn("Attempt 3")
+    third = tracker.end_turn("end_turn")
+    assert third.response_text == ""
+
+
 def test_turn_event_tracker_preserves_tool_name() -> None:
     """AC-1: a stable ACP tool name recorded by acpterm survives `end_turn`."""
     tracker = TurnEventTracker(initial_prompt="Initial prompt")
