@@ -426,6 +426,7 @@ async def test_additional_directories_handshake_handles_supported_and_unsupporte
         cast(Any, object()),
         target=None,
         load_existing=False,
+        create_if_missing=True,
         fork_from=None,
         model_override=None,
         mode_override=None,
@@ -512,6 +513,7 @@ async def test_fork_handshake_forks_or_reports_unsupported(
     init_kwargs: dict[str, Any] = {
         "target": None,
         "load_existing": False,
+        "create_if_missing": True,
         "fork_from": "sess-parent",
         "model_override": None,
         "mode_override": None,
