@@ -344,7 +344,7 @@ def test_scaffolded_config_files_come_from_bundled_templates(tmp_path: Path) -> 
     # template content drift that would silently change `init` output.
     expected_sha256 = {
         "factory.yaml": "e8aac907dbc7b310bb9bad1562021e439bda21712c5b266686328a07da576c3f",
-        ".factory/config.toml": "0b7d402236a9ae9c1c58f7116d2455cafbe03b9081ee4a73518ac00d79065779",
+        ".factory/config.toml": "91af5b051ed21df9ccff2dd9751c7f6112b45ec7b4ad08fb83e39ce44c94be59",
         "apm.yml": "95140312db2d7109299f321c36662e74b322085d784d549b60d251b673b6f1ce",
     }
     for relative_path, expected_digest in expected_sha256.items():
@@ -464,8 +464,15 @@ def test_copied_template_resolves_bundled_resources_without_local_overrides(
             config_dir=stage_cfg.config_dir,
         )
         assert client.persona_text, stage_name
-        assert client.skill_paths, stage_name
+        if stage_name != "review":
+            assert client.skill_paths, stage_name
         assert "## Task Context" in stage_cfg.task, stage_name
+
+    review_cfg = cfg.with_overrides(stage="review", workspace=tmp_path, task="smoke")
+    assert [branch.name for branch in review_cfg.branches] == [
+        "code-reviewer",
+        "security-auditor",
+    ]
 
     for check_name in ("review", "security"):
         check = cfg.named_checks[check_name]
@@ -480,6 +487,58 @@ def test_copied_template_resolves_bundled_resources_without_local_overrides(
 
     for local_dir in ("personas", "agents", "prompts"):
         assert not (factory_dir / local_dir).exists(), local_dir
+
+
+@pytest.mark.parametrize("config_source", ["bundled", "workspace"])
+def test_review_stage_declares_prime_and_sequential_branches(
+    config_source: str, tmp_path: Path
+) -> None:
+    """AC-3: bundled and workspace review configs share the prime + branch layout."""
+    from acp_factory.resources import get_bundled_resources_dir, load_bundled_text
+
+    config_path = (
+        get_bundled_resources_dir() / "templates" / "config.toml"
+        if config_source == "bundled"
+        else Path(__file__).resolve().parents[1] / ".factory" / "config.toml"
+    )
+    cfg = FactoryConfig.from_file(config_path)
+
+    resolved = cfg.with_overrides(stage="review", workspace=tmp_path, task="Review")
+
+    assert resolved.agent.skills == []
+    assert resolved.task.startswith(
+        load_bundled_text("prompts/review-prime.md").strip()
+    )
+    assert resolved.checks == []
+    assert [branch.name for branch in resolved.branches] == [
+        "code-reviewer",
+        "security-auditor",
+    ]
+
+    code_reviewer, security_auditor = resolved.branches
+    assert code_reviewer.persona == "agents/reviewer.agent.md"
+    assert code_reviewer.skills == ["code-reviewer"]
+    assert code_reviewer.prompt is not None
+    assert code_reviewer.prompt.startswith(
+        load_bundled_text("prompts/review.md").strip()
+    )
+    assert [check.name for check in _resolved_branch_checks(code_reviewer)] == [
+        "validate-review"
+    ]
+
+    assert security_auditor.persona == "agents/security.agent.md"
+    assert security_auditor.skills == ["security-auditor"]
+    assert security_auditor.prompt is not None
+    assert security_auditor.prompt.startswith(
+        load_bundled_text("prompts/security.md").strip()
+    )
+    assert [check.name for check in _resolved_branch_checks(security_auditor)] == [
+        "validate-security"
+    ]
+
+    if config_source == "workspace":
+        assert cfg.budget.max_turns is not None
+        assert cfg.budget.max_turns >= 7
 
 
 def test_scaffolded_default_config_resolves_all_stages_and_skills(
@@ -498,7 +557,7 @@ def test_scaffolded_default_config_resolves_all_stages_and_skills(
         ("triage", ["issue-triage"]),
         ("spec", ["spec-writer"]),
         ("build", ["tdd-builder"]),
-        ("review", ["code-reviewer", "security-auditor"]),
+        ("review", []),
         ("retro", ["retro"]),
     ):
         stage_cfg = cfg.with_overrides(
@@ -513,7 +572,8 @@ def test_scaffolded_default_config_resolves_all_stages_and_skills(
         assert len(client.skill_paths) == len(expected_skills)
         assert client.persona_text is not None
         decorated = client._decorate_first_turn_prompt("Run task", client.skill_paths)
-        assert "# Active Skills" in decorated
+        if expected_skills:
+            assert "# Active Skills" in decorated
         # Non-retro skills inject their templates and validation scripts by path.
         for sp in client.skill_paths:
             templates_dir = sp.parent / "templates"

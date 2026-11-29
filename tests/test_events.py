@@ -24,8 +24,10 @@ from acp_factory.acp.events import (
 from acp_factory.acp.spawn import SpawnHandshake, SpawnSpec
 from acp_factory.config import (
     AgentConfig,
+    CheckConfig,
     FactoryConfig,
     StageBranchConfig,
+    StageConfig,
     resolve_runs_dir,
 )
 from acp_factory.runner import RunArtifactStore, RunMetadata
@@ -1423,11 +1425,88 @@ async def test_branch_review_fallback_uses_bundled_reviewer_resources(
 
     assert captured
     cfg = captured[0]
-    reviewer_persona = load_bundled_text("agents/reviewer.agent.md").strip()
+    prime_prompt = load_bundled_text("prompts/review-prime.md").strip()
     review_prompt = load_bundled_text("prompts/review.md").strip()
-    assert cfg.agent.persona == reviewer_persona
-    assert cfg.task.startswith(review_prompt)
+    security_prompt = load_bundled_text("prompts/security.md").strip()
+    assert cfg.agent.persona == "agents/reviewer.agent.md"
+    assert cfg.agent.skills == []
+    assert cfg.task.startswith(prime_prompt)
     assert "## Task Context" in cfg.task
+    assert [branch.name for branch in cfg.branches] == [
+        "code-reviewer",
+        "security-auditor",
+    ]
+    code_reviewer, security_auditor = cfg.branches
+    assert code_reviewer.prompt is not None
+    assert code_reviewer.prompt.startswith(review_prompt)
+    assert [
+        check.name for check in code_reviewer.checks if isinstance(check, CheckConfig)
+    ] == ["validate-review"]
+    assert security_auditor.persona == "agents/security.agent.md"
+    assert security_auditor.prompt is not None
+    assert security_auditor.prompt.startswith(security_prompt)
+    assert [
+        check.name
+        for check in security_auditor.checks
+        if isinstance(check, CheckConfig)
+    ] == ["validate-security"]
+
+
+async def test_branch_review_preserves_prime_skills_when_stage_declares_branches(
+    tmp_path: Path,
+) -> None:
+    """AC-4: configured branches keep the prime turn free of combined review skills."""
+    _runs_dir(tmp_path)
+    captured: list[FactoryConfig] = []
+
+    async def fake_run_factory(
+        config: FactoryConfig, workspace: Path, **kwargs: object
+    ) -> FactoryRunOutcome:
+        captured.append(config)
+        return FactoryRunOutcome(
+            succeeded=False,
+            exit_code=1,
+            attempts_used=1,
+            total_duration_seconds=0.0,
+        )
+
+    base = FactoryConfig(
+        task="base",
+        stages={
+            "review": StageConfig(
+                prompt="Prime the review.",
+                branches=[
+                    StageBranchConfig(name="code-reviewer", prompt="Review code.")
+                ],
+            )
+        },
+    )
+
+    with (
+        patch(
+            "acp_factory.runner.loop.FactoryConfig.discover",
+            return_value=base,
+        ),
+        patch("acp_factory.runner.loop.run_factory", new=fake_run_factory),
+        patch(
+            "acp_factory.runner.loop.get_head_sha",
+            new=AsyncMock(return_value="abc1234"),
+        ),
+        patch(
+            "acp_factory.runner.loop.is_worktree_clean",
+            new=AsyncMock(return_value=True),
+        ),
+        patch(
+            "acp_factory.runner.worktree._run_git",
+            new=AsyncMock(return_value=(0, "subject", "")),
+        ),
+    ):
+        await run_branch_review(tmp_path, branch="feature", description="fix")
+
+    assert captured
+    cfg = captured[0]
+    assert cfg.agent.skills == []
+    assert [branch.name for branch in cfg.branches] == ["code-reviewer"]
 
 
 async def test_review_stage_skips_notes_owned_by_another_issue(

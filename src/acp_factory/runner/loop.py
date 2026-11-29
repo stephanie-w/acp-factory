@@ -570,7 +570,7 @@ async def run_branch_review(
     offline: bool = False,
 ) -> FactoryRunOutcome:
     """Review a local working branch against a base branch and optionally open a standalone PR."""
-    from ..resources import load_bundled_text
+    from ..resources import get_bundled_resources_dir
     from .worktree import _run_git
 
     ui = display or FactoryDisplay()
@@ -658,22 +658,35 @@ async def run_branch_review(
             read_only=True,
             dry_run=effective_dry_run,
         )
-        if not cfg.agent.skills:
+        # Branch skills must not leak onto the prime turn, while legacy
+        # unbranched configs that omit skills keep their combined review skills.
+        if not cfg.branches and not cfg.agent.skills:
             cfg.agent.skills = ["code-reviewer", "security-auditor"]
     else:
-        prompt_text = (
-            f"{load_bundled_text('prompts/review.md').strip()}\n\n"
-            f"## Task Context\n{review_context_md}"
+        bundled = FactoryConfig.from_file(
+            get_bundled_resources_dir() / "templates" / "config.toml"
         )
-        cfg = base_cfg.with_overrides(
+        review_stage = bundled.stages.get("review")
+        if review_stage is None:
+            raise ValueError("Bundled template does not define [stages.review]")
+        # Inherit the target repo's agent settings; only stage defaults come from
+        # the bundled template.
+        review_stage = review_stage.model_copy(update={"agent": None}, deep=True)
+        staged = base_cfg.model_copy(deep=True)
+        staged.stages = {**staged.stages, "review": review_stage}
+        for check_name in ("validate-review", "validate-security"):
+            if (
+                check_name not in staged.named_checks
+                and check_name in bundled.named_checks
+            ):
+                staged.named_checks[check_name] = bundled.named_checks[check_name]
+        cfg = staged.with_overrides(
+            stage="review",
             workspace=resolved_workspace,
-            task=prompt_text,
+            task=review_context_md,
             read_only=True,
-            persona=load_bundled_text("agents/reviewer.agent.md").strip(),
-            skills=["code-reviewer", "security-auditor"],
             dry_run=effective_dry_run,
         )
-        cfg.active_stage = "review"
 
     outcome = await run_factory(
         cfg,

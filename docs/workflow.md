@@ -185,19 +185,40 @@ Each `[stages.<name>]` section accepts the following stage-specific overrides:
 
 #### Stage Branches (`StageBranchConfig`)
 
-A stage may declare any number of named branches. Each branch inherits the resolved stage agent and prompt, then applies its own overrides:
+A stage may declare any number of named branches. Each branch inherits the resolved stage agent and prompt, then applies its own overrides. The bundled `[stages.review]` uses a short read-only prime turn followed by two sequential branches:
+
+```toml
+[stages.review]
+read_only = true
+persona = "agents/reviewer.agent.md"
+prompt = "prompts/review-prime.md"
+checks = []
+
+[[stages.review.branches]]
+name = "code-reviewer"
+persona = "agents/reviewer.agent.md"
+skills = ["code-reviewer"]
+prompt = "prompts/review.md"
+checks = ["validate-review"]
+
+[[stages.review.branches]]
+name = "security-auditor"
+persona = "agents/security.agent.md"
+skills = ["security-auditor"]
+prompt = "prompts/security.md"
+checks = ["validate-security"]
+```
+
+To add a custom review branch, append another block to your workspace `.factory/config.toml`:
 
 ```toml
 [[stages.review.branches]]
-name = "security-auditor"
-title = "Security Audit"
-persona = "agents/security-auditor.agent.md"
-skills = ["security-auditor"]
-instructions = ["security.md"]
-prompt = "Audit security boundaries."
+name = "policy-auditor"
+title = "Policy Audit"
+persona = "agents/reviewer.agent.md"
+skills = ["policy-auditor"]
+prompt = "Audit compliance with repository policies and emit STATUS: ACCEPTED or STATUS: REVISION_NEEDED."
 checks = ["validate-review"]
-thought_level = "high"
-timeout = 450
 ```
 
 | Key | Type | Default | Description |
@@ -216,7 +237,7 @@ timeout = 450
 
 In fleet runs (`resolve_repo_stage`), a target repository may overlay branches by `name`: central governance (`persona`, `prompt`, `agent`, `model`, `thought_level`, `timeout`) is preserved while repo `skills`/`instructions` are appended and repo `checks` replace the branch check list. Repo-only branch names are appended as new branches.
 
-When `branches` is configured, the runner now executes a single read-only **prime** turn to establish shared task context, captures its session ID, and then runs each branch **sequentially** via `session/fork` (using each branch's own persona, skills, instructions, prompt, checks, retries, and `FACTORY_BRANCH` check environment). If the agent does not advertise `session/fork`, or a branch overrides `agent` to a different binary, the runner logs a warning and falls back to a fresh session while preserving the `## Task Context` section. Bundled stage templates still do not declare branches by default; the default review switchover remains a later part of #102.
+When `branches` is configured, the runner now executes a single read-only **prime** turn to establish shared task context, captures its session ID, and then runs each branch **sequentially** via `session/fork` (using each branch's own persona, skills, instructions, prompt, checks, retries, and `FACTORY_BRANCH` check environment). If the agent does not advertise `session/fork`, or a branch overrides `agent` to a different binary, the runner logs a warning and falls back to a fresh session while preserving the `## Task Context` section. The bundled review stage, standalone `acp-factory review`, and the workspace `.factory/config.toml` all use this prime + `code-reviewer` + `security-auditor` layout by default.
 
 #### Multi-Branch Verdict Aggregation & Headed Reports
 
