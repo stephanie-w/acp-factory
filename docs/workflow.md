@@ -190,6 +190,7 @@ A stage may declare any number of named branches. Each branch inherits the resol
 ```toml
 [[stages.review.branches]]
 name = "security-auditor"
+title = "Security Audit"
 persona = "agents/security-auditor.agent.md"
 skills = ["security-auditor"]
 instructions = ["security.md"]
@@ -202,6 +203,7 @@ timeout = 450
 | Key | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
 | `name` | string | required | Unique branch name within the stage. Surrounding whitespace is stripped; blank or duplicate names are rejected. |
+| `title` | string | humanized `name` | Optional report heading override used by combined branch reports (e.g. `"Policy Audit"`). Surrounding whitespace is stripped and blank values fall back to the default heading. |
 | `persona` | string | inherited | Persona Markdown path or inline text; inherits the resolved stage persona. |
 | `skills` | list | inherited | Replaces the inherited stage skills when non-empty. |
 | `instructions` | list | appended | Appended (deduplicated, order-preserving) to the inherited stage instructions. |
@@ -214,7 +216,18 @@ timeout = 450
 
 In fleet runs (`resolve_repo_stage`), a target repository may overlay branches by `name`: central governance (`persona`, `prompt`, `agent`, `model`, `thought_level`, `timeout`) is preserved while repo `skills`/`instructions` are appended and repo `checks` replace the branch check list. Repo-only branch names are appended as new branches.
 
-When `branches` is configured, the runner now executes a single read-only **prime** turn to establish shared task context, captures its session ID, and then runs each branch **sequentially** via `session/fork` (using each branch's own persona, skills, instructions, prompt, checks, retries, and `FACTORY_BRANCH` check environment). If the agent does not advertise `session/fork`, or a branch overrides `agent` to a different binary, the runner logs a warning and falls back to a fresh session while preserving the `## Task Context` section. Verdict aggregation and the bundled/`.factory` default review switchover remain in a later part of #102, so bundled stage templates do not declare branches yet.
+When `branches` is configured, the runner now executes a single read-only **prime** turn to establish shared task context, captures its session ID, and then runs each branch **sequentially** via `session/fork` (using each branch's own persona, skills, instructions, prompt, checks, retries, and `FACTORY_BRANCH` check environment). If the agent does not advertise `session/fork`, or a branch overrides `agent` to a different binary, the runner logs a warning and falls back to a fresh session while preserving the `## Task Context` section. Bundled stage templates still do not declare branches by default; the default review switchover remains a later part of #102.
+
+#### Multi-Branch Verdict Aggregation & Headed Reports
+
+Branched stages aggregate every branch's terminal token instead of trusting only the last branch. Precedence is order-independent:
+
+1. **Escalation (highest):** `NEEDS_HUMAN`, `HUMAN_DECISION_NEEDED`, `STOP`, `NEEDS_INPUT`, `OPEN_QUESTIONS`, `SPLIT_NEEDED`, `TOO_BIG` → merged `NEEDS_HUMAN`.
+2. **Revision / fail-closed:** `REVISION_NEEDED`, `REJECTED`, `FAIL`, `FAILED`, `CHANGES_REQUESTED`, a missing token, or any unrecognized token → merged `REVISION_NEEDED`.
+3. **Acceptance (lowest):** `ACCEPTED`, `PASS`, `APPROVED`, `OK`, `READY`, `SPEC_READY`. Acceptance wins only when every branch is in this tier; an identical non-`PASS` token is preserved (e.g. all `SPEC_READY`), otherwise the merged token is `ACCEPTED`.
+
+The combined response ends with exactly one terminal `STATUS:` line so issue label transitions, standalone PR bodies, `report.md`, and `latest-report-*.md` all consume the same deterministic verdict. Each branch report renders under `## <Heading>` in declaration order: `title` when configured, else built-in defaults (`code-reviewer` → `Code Review`, `security-auditor` → `Security Audit`), else a humanized branch name (`policy-auditor` → `Policy Auditor`). Branch preambles and non-fenced `STATUS:`/`VERDICT:` lines are stripped, ATX headings are demoted to nest under the branch heading (`H1`/`H2` → `H3`+), fenced code blocks are preserved verbatim, and empty branches render `_No report output._`.
+
 
 ### C. Configurable Flows & Built-in Refactoring Flow (`flow:refactor`)
 

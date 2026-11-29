@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Sequence
 
-from pydantic import BaseModel
+from pydantic import BaseModel, field_validator
 
 from .config import DEFAULT_PR_FLOW, FlowConfig, TransitionAction
 from .task import (
@@ -32,12 +33,72 @@ class StageVerdict(BaseModel):
     review_report: str = ""
 
 
+class BranchReport(BaseModel):
+    """A single executed branch's response, labeled for combined report rendering."""
+
+    name: str
+    response_text: str
+    title: str | None = None
+
+    @field_validator("name")
+    @classmethod
+    def _validate_name(cls, value: str) -> str:
+        stripped = value.strip()
+        if not stripped:
+            raise ValueError("branch name must be a non-empty string")
+        return stripped
+
+    @field_validator("title")
+    @classmethod
+    def _normalize_title(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        stripped = value.strip()
+        return stripped or None
+
+
+class AggregatedBranchVerdict(BaseModel):
+    """Merged verdict and combined headed report for a multi-branch stage run."""
+
+    status: str
+    branch_statuses: dict[str, str]
+    report_body: str
+    combined_response: str
+
+
+_ESCALATION_TOKENS = frozenset(
+    {
+        "NEEDS_HUMAN",
+        "HUMAN_DECISION_NEEDED",
+        "STOP",
+        "NEEDS_INPUT",
+        "OPEN_QUESTIONS",
+        "SPLIT_NEEDED",
+        "TOO_BIG",
+    }
+)
+_ACCEPTANCE_TOKENS = frozenset(
+    {"ACCEPTED", "PASS", "APPROVED", "OK", "READY", "SPEC_READY"}
+)
+_BRANCH_HEADING_DEFAULTS = {
+    "code-reviewer": "Code Review",
+    "security-auditor": "Security Audit",
+}
+_ATX_HEADING_RE = re.compile(r"^( {0,3})(#{1,6})(?!#)[ \t]+\S", re.MULTILINE)
+_BRANCH_STATUS_LINE_RE = re.compile(
+    r"^[ \t]*(?:\*\*?)?(?:STATUS|VERDICT)(?:\*\*?)?\s*:\s*[A-Z_]+[ \t]*$",
+    re.IGNORECASE | re.MULTILINE,
+)
+
+
+# Horizontal-only leading whitespace keeps a masked code fence (spaces preserving
+# offsets) from being absorbed into the STATUS/VERDICT span when it precedes one.
 _STATUS_LINE_RE = re.compile(
-    r"^\s*(?:\*\*?)?STATUS(?:\*\*?)?\s*:\s*([A-Z_]+)\s*$",
+    r"^[ \t]*(?:\*\*?)?STATUS(?:\*\*?)?\s*:\s*([A-Z_]+)\s*$",
     re.IGNORECASE | re.MULTILINE,
 )
 _VERDICT_LINE_RE = re.compile(
-    r"^\s*(?:\*\*?)?VERDICT(?:\*\*?)?\s*:\s*([A-Z_]+)\s*$",
+    r"^[ \t]*(?:\*\*?)?VERDICT(?:\*\*?)?\s*:\s*([A-Z_]+)\s*$",
     re.IGNORECASE | re.MULTILINE,
 )
 _OPEN_QUESTIONS_RE = re.compile(
@@ -87,6 +148,123 @@ def _clean_markdown_stage_body(text: str) -> str:
 def _stage_slug_from_label(label: str) -> str:
     """Derive the metadata stage name from a `factory:<stage>` label."""
     return label.removeprefix("factory:")
+
+
+def format_branch_heading(name: str, title: str | None = None) -> str:
+    """Return the `##` heading text for one branch report section."""
+    stripped_name = name.strip()
+    if not stripped_name:
+        raise ValueError("branch name must be a non-empty string")
+
+    if title and title.strip():
+        return title.strip()
+
+    default_heading = _BRANCH_HEADING_DEFAULTS.get(stripped_name)
+    if default_heading is not None:
+        return default_heading
+
+    humanized = re.sub(r"[-_]+", " ", stripped_name)
+    return " ".join(humanized.split()).title()
+
+
+def _branch_tier(token: str) -> int:
+    """Classify a branch token into escalation (3), revision/fail-closed (2), or acceptance (1)."""
+    if token in _ESCALATION_TOKENS:
+        return 3
+    if token in _ACCEPTANCE_TOKENS:
+        return 1
+    return 2
+
+
+def _merge_branch_statuses(tokens: Sequence[str]) -> str:
+    """Pick the strictest tier; only an all-acceptance run can emit an acceptance token."""
+    tiers = [_branch_tier(token) for token in tokens]
+    if 3 in tiers:
+        return "NEEDS_HUMAN"
+    if 2 in tiers:
+        return "REVISION_NEEDED"
+
+    if len(set(tokens)) == 1 and tokens[0] != "PASS":
+        return tokens[0]
+    return "ACCEPTED"
+
+
+def _strip_branch_status_lines(text: str) -> str:
+    """Remove standalone non-fenced STATUS/VERDICT lines left after preamble trimming."""
+    spans = [
+        _line_span(text, match.start(), match.end())
+        for match in _BRANCH_STATUS_LINE_RE.finditer(_mask_code_blocks(text))
+    ]
+    for start, end in reversed(spans):
+        text = text[:start] + text[end:]
+    return text
+
+
+def _line_span(text: str, start: int, end: int) -> tuple[int, int]:
+    """Expand a match span to the whole line, including its trailing newline."""
+    line_start = text.rfind("\n", 0, start) + 1
+    line_end = text.find("\n", end)
+    return (line_start, len(text) if line_end == -1 else line_end + 1)
+
+
+def _demote_atx_headings(text: str) -> str:
+    """Shift non-fenced ATX headings under `##` while preserving fenced code verbatim."""
+    masked = _mask_code_blocks(text)
+    matches = list(_ATX_HEADING_RE.finditer(masked))
+    if not matches:
+        return text
+
+    min_level = min(len(match.group(2)) for match in matches)
+    if min_level > 2:
+        return text
+
+    shift = 3 - min_level
+    for match in reversed(matches):
+        level = len(match.group(2))
+        new_level = min(level + shift, 6)
+        marker_start = match.start(2)
+        marker_end = match.end(2)
+        text = text[:marker_start] + "#" * new_level + text[marker_end:]
+    return text
+
+
+def _render_branch_section(report: BranchReport) -> str:
+    """Render one cleaned branch body under its level-2 heading."""
+    body = _clean_markdown_stage_body(report.response_text)
+    body = _strip_branch_status_lines(body).strip()
+    body = _demote_atx_headings(body).strip()
+    if not body:
+        body = "_No report output._"
+    heading = format_branch_heading(report.name, report.title)
+    return f"## {heading}\n\n{body}"
+
+
+def aggregate_branch_responses(
+    branches: Sequence[BranchReport],
+) -> AggregatedBranchVerdict:
+    """Merge branch verdicts and compose a combined headed report with one STATUS line."""
+    reports = list(branches)
+    if not reports:
+        raise ValueError(
+            "aggregate_branch_responses requires at least one branch report"
+        )
+
+    names = [report.name for report in reports]
+    if len(set(names)) != len(names):
+        raise ValueError("branch report names must be unique")
+
+    branch_statuses = {
+        report.name: _find_terminal_status_or_verdict(report.response_text)[1]
+        for report in reports
+    }
+    status = _merge_branch_statuses(list(branch_statuses.values()))
+    report_body = "\n\n".join(_render_branch_section(report) for report in reports)
+    return AggregatedBranchVerdict(
+        status=status,
+        branch_statuses=branch_statuses,
+        report_body=report_body,
+        combined_response=f"{report_body}\n\nSTATUS: {status}",
+    )
 
 
 def parse_stage_verdict(

@@ -12,7 +12,14 @@ from pathlib import Path
 from typing import Annotated, Any, Literal
 
 import yaml
-from pydantic import BaseModel, BeforeValidator, Field, PrivateAttr, model_validator
+from pydantic import (
+    BaseModel,
+    BeforeValidator,
+    Field,
+    PrivateAttr,
+    field_validator,
+    model_validator,
+)
 
 from .resources import (
     load_markdown_or_inline as _load_markdown_or_inline,
@@ -199,6 +206,10 @@ class StageBranchConfig(BaseModel):
     """
 
     name: str = Field(description="Unique branch name within the declaring stage")
+    title: str | None = Field(
+        default=None,
+        description="Optional report heading override (defaults to a humanized name)",
+    )
     persona: str | None = Field(
         default=None, description="Branch persona Markdown path or inline role text"
     )
@@ -229,6 +240,14 @@ class StageBranchConfig(BaseModel):
     timeout: int | None = Field(
         default=None, ge=1, description="Optional branch per-turn timeout in seconds"
     )
+
+    @field_validator("title")
+    @classmethod
+    def _normalize_title(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        stripped = value.strip()
+        return stripped or None
 
     @model_validator(mode="after")
     def _validate_name(self) -> StageBranchConfig:
