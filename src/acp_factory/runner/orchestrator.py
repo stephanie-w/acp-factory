@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import logging
+import re
 import tempfile
 import time
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -13,7 +15,8 @@ from typing import Any
 
 from ..acp.client import FactoryACPClient
 from ..acp.events import UsageTotals
-from ..config import FactoryConfig
+from ..acp.spawn import ProcessSpawner
+from ..config import AgentConfig, CheckConfig, FactoryConfig, StageBranchConfig
 from ..github import DryRunPlan
 from ..ui.display import FactoryDisplay
 from ..verdict import StageVerdict
@@ -51,6 +54,372 @@ class FactoryRunOutcome:
     budget_breached: bool = False
     report_path: Path | None = None
     build_notes_path: Path | None = None
+    branch_outcomes: list[BranchRunOutcome] = field(default_factory=list)
+
+
+@dataclass
+class BranchRunOutcome:
+    """Result of one sequentially executed stage branch."""
+
+    name: str
+    agent: str
+    succeeded: bool
+    attempts_used: int
+    last_response_text: str = ""
+    check_history: list[list[CheckResult]] = field(default_factory=list)
+    failure_reason: str | None = None
+    session_id: str | None = None
+    forked: bool = False
+    usage: UsageTotals = field(default_factory=UsageTotals)
+
+
+@dataclass
+class _SessionLoopOutcome:
+    """Result of one ACP session and its isolated attempt/check loop."""
+
+    succeeded: bool = False
+    attempts_used: int = 0
+    last_response_text: str = ""
+    check_history: list[list[CheckResult]] = field(default_factory=list)
+    failure_reason: str | None = None
+    budget_breached: bool = False
+    usage: UsageTotals = field(default_factory=UsageTotals)
+    turns_used: int = 0
+    session_id: str | None = None
+    session_title: str | None = None
+    turn_transcripts: list[str] = field(default_factory=list)
+    turn_summaries: list[dict[str, Any]] = field(default_factory=list)
+    turn_condensed: list[dict[str, Any]] = field(default_factory=list)
+    forked: bool = False
+
+
+def _context_tag(issue_number: int | None, stage: str | None) -> str:
+    """Build the display context label shared by attempt banners and logs."""
+    if issue_number is not None and stage:
+        return f"#{issue_number} · {stage}"
+    if stage:
+        return stage
+    if issue_number is not None:
+        return f"#{issue_number}"
+    return ""
+
+
+def _clean_session_id(value: str | None) -> str | None:
+    """Return a usable session ID, treating blank IDs as absent."""
+    if value is None:
+        return None
+    stripped = value.strip()
+    return stripped or None
+
+
+def _task_context_text(task: str) -> str:
+    """Return the `## Task Context` section of `task`, or the whole task when absent."""
+    match = re.search(r"(?m)^##\s+Task Context\b", task)
+    if match is None:
+        return task.strip()
+    return task[match.start() :].strip()
+
+
+def _branch_task_resolver(
+    branch: StageBranchConfig, base_task: str
+) -> Callable[[bool], str]:
+    """Return the branch prompt for a forked or fresh session.
+
+    A forked branch inherits the prime session's task context, while a fresh
+    session must receive that context explicitly.
+    """
+    if branch.prompt is None:
+        return lambda _forked: base_task
+
+    prompt = branch.prompt.strip()
+    if "## Task Context" in prompt:
+        return lambda _forked: prompt
+
+    context = _task_context_text(base_task)
+
+    def resolve(forked: bool) -> str:
+        if forked or not context:
+            return prompt
+        return f"{prompt}\n\n{context}"
+
+    return resolve
+
+
+def _branch_agent_config(
+    config: FactoryConfig, branch: StageBranchConfig
+) -> AgentConfig:
+    """Apply branch agent overrides without inheriting another binary's command."""
+    name = branch.agent or config.agent.name
+    return config.agent.model_copy(
+        update={
+            "name": name,
+            "command": None if name != config.agent.name else config.agent.command,
+            "model": (branch.model if branch.model is not None else config.agent.model),
+            "thought_level": (
+                branch.thought_level
+                if branch.thought_level is not None
+                else config.agent.thought_level
+            ),
+            "timeout": (
+                branch.timeout if branch.timeout is not None else config.agent.timeout
+            ),
+            "persona": (
+                branch.persona if branch.persona is not None else config.agent.persona
+            ),
+            "skills": list(branch.skills) or list(config.agent.skills),
+            "instructions": list(
+                dict.fromkeys(
+                    [
+                        *config.instructions,
+                        *config.agent.instructions,
+                        *branch.instructions,
+                    ]
+                )
+            ),
+        }
+    )
+
+
+def _branch_checks(branch: StageBranchConfig) -> list[CheckConfig]:
+    """Normalize branch checks, accepting unresolved shell-command shorthand."""
+    return [
+        item if isinstance(item, CheckConfig) else CheckConfig(name=item, cmd=item)
+        for item in branch.checks
+    ]
+
+
+async def _run_session_loop(
+    *,
+    config: FactoryConfig,
+    agent_config: AgentConfig,
+    task: str | Callable[[bool], str],
+    checks: list[CheckConfig],
+    active_cwd: Path,
+    ui: FactoryDisplay,
+    run_id: str,
+    run_usage: UsageTotals,
+    cumulative_usage: UsageTotals,
+    turns_used: int,
+    context_tag: str,
+    verbose: bool = False,
+    max_attempts: int | None = None,
+    fork_from: str | None = None,
+    read_only: bool | None = None,
+    check_env_extra: dict[str, str] | None = None,
+    spill_dir: Path | None = None,
+    spawner: ProcessSpawner | None = None,
+    export_transcript: Path | None = None,
+) -> _SessionLoopOutcome:
+    """Run one ACP session through its isolated attempt/check loop."""
+    outcome = _SessionLoopOutcome(turns_used=turns_used)
+    resolved_res_dirs = config.resolved_resource_dirs
+    resolved_res_dir = resolved_res_dirs[0] if resolved_res_dirs else None
+    effective_discover = (
+        agent_config.discover_apm_resources
+        if agent_config.discover_apm_resources is not None
+        else config.discover_apm_resources
+    )
+    merged_instructions = list(
+        dict.fromkeys([*config.instructions, *agent_config.instructions])
+    )
+    effective_read_only = agent_config.read_only if read_only is None else read_only
+    effective_max_attempts = (
+        config.retry.max_attempts if max_attempts is None else max_attempts
+    )
+    is_retro = config.active_stage == "retro"
+
+    try:
+        async with FactoryACPClient(
+            workspace=active_cwd,
+            agent_config=agent_config,
+            config_dir=config.config_dir,
+            resource_dirs=resolved_res_dirs,
+            instructions=merged_instructions,
+            discover_apm_resources=effective_discover,
+            guardrails=config.guardrails,
+            runs_dir=config.resolve_runs_dir(active_cwd),
+            deny_runs=bool(config.active_stage and not is_retro),
+            allow_runs=is_retro,
+            verbose=verbose,
+            silent=ui.quiet,
+            extra_env=config.env or None,
+            strip_env=config.strip_env or None,
+            keep_env=config.keep_env or None,
+            thought_max_chars=config.thought_max_chars,
+            fork_from=fork_from,
+            read_only=effective_read_only,
+            spawner=spawner,
+        ) as acp_client:
+            outcome.session_id = _clean_session_id(
+                getattr(acp_client, "session_id", None)
+            )
+            outcome.forked = bool(getattr(acp_client, "forked", False))
+            forked = outcome.forked
+            if isinstance(task, str):
+                session_task = task
+            else:
+                session_task = task(forked)
+            prompt = build_initial_prompt(
+                session_task,
+                checks,
+                read_only=effective_read_only,
+                workspace=active_cwd,
+            )
+
+            for attempt in range(1, effective_max_attempts + 1):
+                # Pre-turn budget check: halt before dispatching another turn once the
+                # run's agent turn cap has been reached (no further agent turns run).
+                turn_breach = check_turn_cap(outcome.turns_used, config.budget)
+                if turn_breach is not None:
+                    outcome.failure_reason = turn_breach
+                    outcome.budget_breached = True
+                    break
+
+                outcome.attempts_used = attempt
+                ui.show_attempt_banner(
+                    attempt, effective_max_attempts, context=context_tag
+                )
+
+                with ui.agent_turn_status(enabled=not verbose):
+                    turn_res = await acp_client.send_prompt(
+                        prompt, timeout=agent_config.timeout
+                    )
+                outcome.last_response_text = turn_res.summary.response_text
+                if ui.quiet and outcome.last_response_text.strip():
+                    ui.show_response_preview(outcome.last_response_text)
+
+                # Post-turn accumulation: fold this turn's usage into both the
+                # per-session totals and the shared run/issue totals used for
+                # budget enforcement.
+                outcome.turns_used += 1
+                outcome.usage.turns += 1
+                outcome.usage.tokens += turn_res.summary.tokens
+                outcome.usage.cost_usd += turn_res.summary.cost_usd
+                run_usage.turns += 1
+                run_usage.tokens += turn_res.summary.tokens
+                run_usage.cost_usd += turn_res.summary.cost_usd
+                cumulative_usage.turns += 1
+                cumulative_usage.tokens += turn_res.summary.tokens
+                cumulative_usage.cost_usd += turn_res.summary.cost_usd
+
+                usage_breach = check_usage_cap(
+                    run_usage.tokens, run_usage.cost_usd, config.budget
+                )
+                if usage_breach is not None:
+                    outcome.failure_reason = usage_breach
+                    outcome.budget_breached = True
+                    break
+
+                if not checks:
+                    if not outcome.last_response_text.strip():
+                        outcome.failure_reason = EMPTY_OUTPUT_FAILURE_REASON
+                        logger.error(outcome.failure_reason)
+                        break
+                    outcome.succeeded = True
+                    break
+
+                ui.show_phase_banner(
+                    f"Validation Checks (Attempt {attempt}/{effective_max_attempts})",
+                    style="cyan",
+                )
+                with tempfile.TemporaryDirectory(
+                    prefix=f"acp-factory-{run_id}-attempt-{attempt}-"
+                ) as resp_tmp_dir:
+                    resp_file = Path(resp_tmp_dir) / "response.md"
+                    resp_file.write_text(outcome.last_response_text, encoding="utf-8")
+                    check_env = dict(config.env)
+                    check_env.update(check_env_extra or {})
+                    check_env.update(
+                        {
+                            "FACTORY_RUN_ID": run_id,
+                            "FACTORY_RESPONSE_FILE": str(resp_file),
+                        }
+                    )
+                    if config.active_stage:
+                        check_env["FACTORY_STAGE"] = config.active_stage
+                    if resolved_res_dir is not None:
+                        skills_dir = (
+                            resolved_res_dir / "skills"
+                            if (resolved_res_dir / "skills").is_dir()
+                            else resolved_res_dir
+                        )
+                        check_env["FACTORY_SKILLS_DIR"] = str(skills_dir.resolve())
+                        check_env["FACTORY_BUNDLED_SKILLS_DIR"] = str(
+                            skills_dir.resolve()
+                        )
+
+                    all_passed, results = await run_checks_sequential(
+                        checks,
+                        active_cwd,
+                        acp_client=acp_client,
+                        config_dir=config.config_dir,
+                        resources_dir=resolved_res_dir,
+                        resource_dirs=resolved_res_dirs,
+                        discover_apm_resources=effective_discover,
+                        max_output_lines=config.retry.max_output_lines,
+                        spill_dir=spill_dir,
+                        on_check_complete=ui.show_check_result,
+                        extra_env=check_env,
+                        strip_env=config.strip_env or None,
+                        keep_env=config.keep_env or None,
+                    )
+
+                outcome.check_history.append(results)
+
+                if all_passed:
+                    outcome.succeeded = True
+                    break
+
+                failed = results[-1]
+                if failed.status == "stop":
+                    outcome.failure_reason = (
+                        f"Check '{failed.name}' returned unrecoverable STOP status "
+                        f"(exit {failed.exit_code}) on attempt {attempt}"
+                    )
+                    break
+
+                outcome.failure_reason = (
+                    f"Check '{failed.name}' failed on attempt {attempt}"
+                )
+                if attempt < effective_max_attempts:
+                    prompt = build_retry_prompt(
+                        session_task,
+                        attempt=attempt + 1,
+                        max_attempts=effective_max_attempts,
+                        check_results=results,
+                        captured_response=outcome.last_response_text,
+                    )
+
+            outcome.turn_transcripts = [
+                turn.transcript_markdown for turn in acp_client.tracker.history
+            ]
+            outcome.turn_summaries = [
+                turn.to_dict() for turn in acp_client.tracker.history
+            ]
+            outcome.turn_condensed = [
+                turn.to_condensed_dict() for turn in acp_client.tracker.history
+            ]
+            # Resolve the title before the client context closes and the agent
+            # shuts down; agents may finalize session titles after the last turn.
+            title_getter = getattr(acp_client, "get_session_title", None)
+            if callable(title_getter):
+                outcome.session_title = await title_getter()
+            if export_transcript and outcome.turn_transcripts:
+                export_path = export_transcript.resolve()
+                export_path.parent.mkdir(parents=True, exist_ok=True)
+                sections = [
+                    f"# Factory Run Transcript (Attempt {i})\n\n{md}"
+                    for i, md in enumerate(outcome.turn_transcripts, start=1)
+                ]
+                export_path.write_text("\n\n---\n\n".join(sections), encoding="utf-8")
+    except TimeoutError as exc:
+        outcome.failure_reason = (
+            f"ACP agent turn timed out after {agent_config.timeout}s ({exc})"
+        )
+    except Exception as exc:
+        outcome.failure_reason = f"Unhandled error: {exc}"
+
+    return outcome
 
 
 async def _capture_head_sha(cwd: Path) -> str | None:
@@ -76,6 +445,7 @@ async def run_factory(
     export_transcript: Path | None = None,
     base_ref: str | None = None,
     initial_usage: UsageTotals | None = None,
+    spawner: ProcessSpawner | None = None,
 ) -> FactoryRunOutcome:
     """Execute the full acp-factory workflow asynchronously."""
     ui = display or FactoryDisplay()
@@ -108,6 +478,7 @@ async def run_factory(
         replace(initial_usage) if initial_usage is not None else UsageTotals()
     )
     check_history: list[list[CheckResult]] = []
+    branch_outcomes: list[BranchRunOutcome] = []
     setup_logs: list[str] = []
     turn_transcripts: list[str] = []
     turn_summaries: list[dict[str, Any]] = []
@@ -196,196 +567,192 @@ async def run_factory(
                     )
 
         # 2. Agent Worker & Check Feedback Loop
-        resolved_res_dirs = config.resolved_resource_dirs
-        resolved_res_dir = resolved_res_dirs[0] if resolved_res_dirs else None
-        effective_discover = (
-            config.agent.discover_apm_resources
-            if config.agent.discover_apm_resources is not None
-            else config.discover_apm_resources
-        )
-        merged_instructions = list(
-            dict.fromkeys([*config.instructions, *config.agent.instructions])
-        )
-        is_retro = config.active_stage == "retro"
-        async with FactoryACPClient(
-            workspace=active_cwd,
-            agent_config=config.agent,
-            config_dir=config.config_dir,
-            resource_dirs=resolved_res_dirs,
-            instructions=merged_instructions,
-            discover_apm_resources=effective_discover,
-            guardrails=config.guardrails,
-            runs_dir=config.resolve_runs_dir(workspace),
-            deny_runs=bool(config.active_stage and not is_retro),
-            allow_runs=is_retro,
-            verbose=verbose,
-            silent=ui.quiet,
-            extra_env=config.env or None,
-            strip_env=config.strip_env or None,
-            keep_env=config.keep_env or None,
-            thought_max_chars=config.thought_max_chars,
-        ) as acp_client:
-            session_id = getattr(acp_client, "session_id", None)
-            prompt = build_initial_prompt(
-                config.task,
-                config.checks,
-                read_only=config.agent.read_only,
-                workspace=active_cwd,
+        context_tag = _context_tag(issue_number, config.active_stage)
+
+        if not config.branches:
+            session = await _run_session_loop(
+                config=config,
+                agent_config=config.agent,
+                task=config.task,
+                checks=config.checks,
+                active_cwd=active_cwd,
+                ui=ui,
+                run_id=run_id,
+                run_usage=run_usage,
+                cumulative_usage=cumulative_usage,
+                turns_used=run_turns_used,
+                context_tag=context_tag,
+                verbose=verbose,
+                spill_dir=spill_dir,
+                spawner=spawner,
+                export_transcript=export_transcript,
             )
+            run_turns_used = session.turns_used
+            succeeded = session.succeeded
+            attempts_used = session.attempts_used
+            last_response_text = session.last_response_text
+            check_history = session.check_history
+            failure_reason = session.failure_reason
+            budget_breached = session.budget_breached
+            session_id = session.session_id
+            session_title = session.session_title
+            turn_transcripts = session.turn_transcripts
+            turn_summaries = session.turn_summaries
+            turn_condensed = session.turn_condensed
+        else:
+            base_session_id: str | None = None
+            prime_response_text = ""
+            prime_failure_reason: str | None = None
 
-            context_tag = ""
-            if issue_number is not None and config.active_stage:
-                context_tag = f"#{issue_number} · {config.active_stage}"
-            elif config.active_stage:
-                context_tag = config.active_stage
-            elif issue_number is not None:
-                context_tag = f"#{issue_number}"
-
-            for attempt in range(1, config.retry.max_attempts + 1):
-                # Pre-turn budget check: halt before dispatching another turn once the
-                # run's agent turn cap has been reached (no further agent turns run).
-                turn_breach = check_turn_cap(run_turns_used, config.budget)
-                if turn_breach is not None:
-                    failure_reason = turn_breach
-                    budget_breached = True
-                    break
-
-                attempts_used = attempt
-                ui.show_attempt_banner(
-                    attempt, config.retry.max_attempts, context=context_tag
+            prime_breach = check_turn_cap(run_turns_used, config.budget)
+            if prime_breach is not None:
+                failure_reason = prime_breach
+                budget_breached = True
+            else:
+                prime_agent = config.agent.model_copy(update={"read_only": True})
+                prime = await _run_session_loop(
+                    config=config,
+                    agent_config=prime_agent,
+                    task=config.task,
+                    checks=[],
+                    active_cwd=active_cwd,
+                    ui=ui,
+                    run_id=run_id,
+                    run_usage=run_usage,
+                    cumulative_usage=cumulative_usage,
+                    turns_used=run_turns_used,
+                    context_tag=context_tag,
+                    verbose=verbose,
+                    max_attempts=1,
+                    read_only=True,
+                    spill_dir=spill_dir,
+                    spawner=spawner,
                 )
+                run_turns_used = prime.turns_used
+                prime_response_text = prime.last_response_text
+                prime_failure_reason = prime.failure_reason
+                session_id = _clean_session_id(prime.session_id)
+                base_session_id = session_id
+                session_title = prime.session_title
+                turn_transcripts.extend(prime.turn_transcripts)
+                turn_summaries.extend(prime.turn_summaries)
+                turn_condensed.extend(prime.turn_condensed)
 
-                with ui.agent_turn_status(enabled=not verbose):
-                    turn_res = await acp_client.send_prompt(
-                        prompt, timeout=config.agent.timeout
-                    )
-                last_response_text = turn_res.summary.response_text
-                if ui.quiet and last_response_text.strip():
-                    ui.show_response_preview(last_response_text)
-
-                # Post-turn accumulation: fold this turn's usage into both the
-                # per-run totals (persisted in run.json) and the cumulative issue
-                # totals (budget enforcement + factory meta persistence).
-                run_turns_used += 1
-                run_usage.turns += 1
-                run_usage.tokens += turn_res.summary.tokens
-                run_usage.cost_usd += turn_res.summary.cost_usd
-                cumulative_usage.turns += 1
-                cumulative_usage.tokens += turn_res.summary.tokens
-                cumulative_usage.cost_usd += turn_res.summary.cost_usd
-
-                usage_breach = check_usage_cap(
-                    run_usage.tokens, run_usage.cost_usd, config.budget
-                )
-                if usage_breach is not None:
-                    failure_reason = usage_breach
+                if prime.budget_breached:
+                    failure_reason = prime.failure_reason
                     budget_breached = True
-                    break
+                elif not prime.succeeded:
+                    failure_reason = f"Prime turn failed: {prime.failure_reason}"
 
-                if not config.checks:
-                    if not last_response_text.strip():
-                        failure_reason = EMPTY_OUTPUT_FAILURE_REASON
-                        logger.error(failure_reason)
+            if not budget_breached and prime_failure_reason is None:
+                for stage_branch in config.branches:
+                    branch_breach = check_turn_cap(run_turns_used, config.budget)
+                    if branch_breach is not None:
+                        failure_reason = branch_breach
+                        budget_breached = True
                         break
-                    succeeded = True
-                    break
 
-                ui.show_phase_banner(
-                    f"Validation Checks (Attempt {attempt}/{config.retry.max_attempts})",
-                    style="cyan",
-                )
-                with tempfile.TemporaryDirectory(
-                    prefix=f"acp-factory-{run_id}-attempt-{attempt}-"
-                ) as resp_tmp_dir:
-                    resp_file = Path(resp_tmp_dir) / "response.md"
-                    resp_file.write_text(last_response_text, encoding="utf-8")
-                    check_env = dict(config.env)
-                    check_env.update(
-                        {
-                            "FACTORY_RUN_ID": run_id,
-                            "FACTORY_RESPONSE_FILE": str(resp_file),
-                        }
+                    branch_agent = _branch_agent_config(config, stage_branch)
+                    agent_overridden = branch_agent.name != config.agent.name
+                    requested_fork_from = (
+                        base_session_id
+                        if base_session_id is not None and not agent_overridden
+                        else None
                     )
-                    if config.active_stage:
-                        check_env["FACTORY_STAGE"] = config.active_stage
-                    if resolved_res_dir is not None:
-                        skills_dir = (
-                            resolved_res_dir / "skills"
-                            if (resolved_res_dir / "skills").is_dir()
-                            else resolved_res_dir
-                        )
-                        check_env["FACTORY_SKILLS_DIR"] = str(skills_dir.resolve())
-                        check_env["FACTORY_BUNDLED_SKILLS_DIR"] = str(
-                            skills_dir.resolve()
+                    if agent_overridden and base_session_id is not None:
+                        logger.warning(
+                            "Branch '%s' overrides the agent to '%s'; starting a "
+                            "fresh session instead of forking '%s'.",
+                            stage_branch.name,
+                            branch_agent.name,
+                            base_session_id,
                         )
 
-                    all_passed, results = await run_checks_sequential(
-                        config.checks,
-                        active_cwd,
-                        acp_client=acp_client,
-                        config_dir=config.config_dir,
-                        resources_dir=resolved_res_dir,
-                        resource_dirs=resolved_res_dirs,
-                        discover_apm_resources=effective_discover,
-                        max_output_lines=config.retry.max_output_lines,
+                    branch_context = (
+                        f"{context_tag} · {stage_branch.name}"
+                        if context_tag
+                        else stage_branch.name
+                    )
+                    branch_session = await _run_session_loop(
+                        config=config,
+                        agent_config=branch_agent,
+                        task=_branch_task_resolver(stage_branch, config.task),
+                        checks=_branch_checks(stage_branch),
+                        active_cwd=active_cwd,
+                        ui=ui,
+                        run_id=run_id,
+                        run_usage=run_usage,
+                        cumulative_usage=cumulative_usage,
+                        turns_used=run_turns_used,
+                        context_tag=branch_context,
+                        verbose=verbose,
+                        fork_from=requested_fork_from,
+                        read_only=branch_agent.read_only,
+                        check_env_extra={"FACTORY_BRANCH": stage_branch.name},
                         spill_dir=spill_dir,
-                        on_check_complete=ui.show_check_result,
-                        extra_env=check_env,
-                        strip_env=config.strip_env or None,
-                        keep_env=config.keep_env or None,
+                        spawner=spawner,
+                    )
+                    run_turns_used = branch_session.turns_used
+                    turn_transcripts.extend(branch_session.turn_transcripts)
+                    turn_summaries.extend(branch_session.turn_summaries)
+                    turn_condensed.extend(branch_session.turn_condensed)
+                    check_history.extend(branch_session.check_history)
+                    branch_outcomes.append(
+                        BranchRunOutcome(
+                            name=stage_branch.name,
+                            agent=branch_agent.name,
+                            succeeded=branch_session.succeeded,
+                            attempts_used=branch_session.attempts_used,
+                            last_response_text=branch_session.last_response_text,
+                            check_history=branch_session.check_history,
+                            failure_reason=branch_session.failure_reason,
+                            session_id=branch_session.session_id,
+                            forked=branch_session.forked,
+                            usage=branch_session.usage,
+                        )
                     )
 
-                check_history.append(results)
+                    if branch_session.budget_breached:
+                        failure_reason = branch_session.failure_reason
+                        budget_breached = True
+                        break
 
-                if all_passed:
-                    succeeded = True
-                    break
-
-                failed = results[-1]
-                if failed.status == "stop":
-                    failure_reason = (
-                        f"Check '{failed.name}' returned unrecoverable STOP status "
-                        f"(exit {failed.exit_code}) on attempt {attempt}"
-                    )
-                    break
-
-                failure_reason = f"Check '{failed.name}' failed on attempt {attempt}"
-                if attempt < config.retry.max_attempts:
-                    prompt = build_retry_prompt(
-                        config.task,
-                        attempt=attempt + 1,
-                        max_attempts=config.retry.max_attempts,
-                        check_results=results,
-                        captured_response=last_response_text,
-                    )
-
-            turn_transcripts = [
-                turn.transcript_markdown for turn in acp_client.tracker.history
+            succeeded = bool(branch_outcomes) and all(
+                branch_outcome.succeeded for branch_outcome in branch_outcomes
+            )
+            if budget_breached:
+                succeeded = False
+            attempts_used = sum(
+                branch_outcome.attempts_used for branch_outcome in branch_outcomes
+            )
+            branch_responses = [
+                branch_outcome.last_response_text
+                for branch_outcome in branch_outcomes
+                if branch_outcome.last_response_text.strip()
             ]
-            turn_summaries = [turn.to_dict() for turn in acp_client.tracker.history]
-            turn_condensed = [
-                turn.to_condensed_dict() for turn in acp_client.tracker.history
-            ]
-            # Resolve the title before the client context closes and the agent
-            # shuts down; agents may finalize session titles after the last turn.
-            title_getter = getattr(acp_client, "get_session_title", None)
-            if callable(title_getter):
-                session_title = await title_getter()
-            if export_transcript and turn_transcripts:
-                export_path = export_transcript.resolve()
-                export_path.parent.mkdir(parents=True, exist_ok=True)
-                sections = [
-                    f"# Factory Run Transcript (Attempt {i})\n\n{md}"
-                    for i, md in enumerate(turn_transcripts, start=1)
+            last_response_text = (
+                branch_responses[-1] if branch_responses else prime_response_text
+            )
+            if not succeeded:
+                failed_branches = [
+                    branch_outcome
+                    for branch_outcome in branch_outcomes
+                    if not branch_outcome.succeeded
                 ]
-                export_path.write_text("\n\n---\n\n".join(sections), encoding="utf-8")
+                if budget_breached:
+                    failure_reason = (
+                        failure_reason
+                        or "Budget cap breached before all branches completed"
+                    )
+                elif failed_branches:
+                    failure_reason = "; ".join(
+                        f"Branch '{branch_outcome.name}' failed: "
+                        f"{branch_outcome.failure_reason}"
+                        for branch_outcome in failed_branches
+                    )
+                elif failure_reason is None:
+                    failure_reason = "Branched stage produced no successful branch"
 
-    except TimeoutError as exc:
-        failure_reason = (
-            f"ACP agent turn timed out after {config.agent.timeout}s ({exc})"
-        )
-    except Exception as exc:
-        failure_reason = f"Unhandled error: {exc}"
     finally:
         # The worktree (and its HEAD) disappears during cleanup, so snapshot the
         # commit under review before removing it.
@@ -454,4 +821,5 @@ async def run_factory(
         budget_breached=budget_breached,
         report_path=report_path,
         build_notes_path=build_notes_path,
+        branch_outcomes=branch_outcomes,
     )

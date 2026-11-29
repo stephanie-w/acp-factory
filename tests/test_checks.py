@@ -13,7 +13,15 @@ import pytest
 
 from acp_factory.acp.client import TurnResult
 from acp_factory.acp.events import TurnSummary
-from acp_factory.config import CheckConfig, FactoryConfig, RetryConfig
+from acp_factory.acp.spawn import SpawnHandshake, SpawnSpec
+from acp_factory.config import (
+    AgentConfig,
+    BudgetConfig,
+    CheckConfig,
+    FactoryConfig,
+    RetryConfig,
+    StageBranchConfig,
+)
 from acp_factory.runner.checks import (
     build_workspace_env,
     parse_review_verdict,
@@ -1134,7 +1142,7 @@ async def test_factory_acp_client_forwards_keep_env_to_spawn_spec(
     tmp_path: Path,
 ) -> None:
     from acp_factory.acp.client import FactoryACPClient
-    from acp_factory.acp.spawn import SpawnHandshake, SpawnSpec
+    from acp_factory.acp.spawn import SpawnHandshake
     from acp_factory.config import AgentConfig
 
     captured: list[SpawnSpec] = []
@@ -1342,3 +1350,275 @@ def test_show_run_header_displays_thought_level() -> None:
     ).show_run_header(cfg, Path("/tmp/repo"))
 
     assert "(thought_level: high)" in buf.getvalue()
+
+
+class _BranchFakeAgent:
+    """Minimal ACP agent used through the real FactoryACPClient spawn seam."""
+
+    def __init__(
+        self,
+        *,
+        session_id: str,
+        recorder: Any,
+        responder: Any,
+    ) -> None:
+        self.session_id = session_id
+        self._recorder = recorder
+        self._responder = responder
+        self.prompts: list[str] = []
+
+    async def start(self, *, fork_from: str | None = None, **_kwargs: object) -> None:
+        self.fork_from = fork_from
+
+    async def send_prompt(self, prompt: str, *, resources: object = None) -> str:
+        _ = resources
+        self.prompts.append(prompt)
+        text, usage = self._responder(prompt)
+        self._recorder.add_message(text)
+        self._recorder.usage = usage
+        return "end_turn"
+
+    async def close_session(self) -> None:
+        pass
+
+    async def stop(self) -> None:
+        pass
+
+
+class _BranchSpawner:
+    """Fake process spawner creating deterministic agents for prime + branches."""
+
+    def __init__(self, responder: Any) -> None:
+        self._responder = responder
+        self.agents: list[_BranchFakeAgent] = []
+        self.specs: list[SpawnSpec] = []
+        self.create_agent_kwargs: list[dict[str, Any]] = []
+
+    def resolve_command(self, agent_cfg: AgentConfig) -> list[str]:
+        return list(agent_cfg.command) if agent_cfg.command else ["fake-agent"]
+
+    def create_agent(self, **kwargs: Any) -> Any:
+        self.create_agent_kwargs.append(kwargs)
+        index = len(self.agents) + 1
+        session_id = "prime-session" if index == 1 else f"branch-session-{index}"
+        agent = _BranchFakeAgent(
+            session_id=session_id,
+            recorder=kwargs["transcript_recorder"],
+            responder=self._responder,
+        )
+        self.agents.append(agent)
+        return agent
+
+    def build_env(self, spec: SpawnSpec) -> dict[str, str]:
+        _ = spec
+        return {}
+
+    async def start(self, agent: Any, spec: SpawnSpec) -> SpawnHandshake:
+        self.specs.append(spec)
+        await agent.start(fork_from=spec.fork_from)
+        return SpawnHandshake()
+
+
+def _branch_config(*branches: StageBranchConfig, **kwargs: Any) -> FactoryConfig:
+    return FactoryConfig(
+        task="Inspect current HEAD.\n\n## Task Context\nIssue #113 review context.",
+        active_stage="review",
+        branches=list(branches),
+        **kwargs,
+    )
+
+
+async def test_branched_stage_two_branch_forks_and_accumulates_usage(
+    tmp_path: Path,
+) -> None:
+    """AC-2: a read-only prime turn precedes two sequential forked branches."""
+    cfg = _branch_config(
+        StageBranchConfig(
+            name="code-reviewer",
+            prompt="Review code quality.",
+            checks=[CheckConfig(name="code-reviewer-check", cmd="true")],
+        ),
+        StageBranchConfig(
+            name="security-auditor",
+            prompt="Audit security boundaries.",
+            checks=[CheckConfig(name="security-auditor-check", cmd="true")],
+        ),
+    )
+    spawner = _BranchSpawner(
+        lambda _prompt: (
+            "branch complete",
+            {"total_tokens": 10, "cost": {"amount": 0.01}},
+        )
+    )
+
+    outcome = await run_factory(cfg, tmp_path, spawner=spawner)
+
+    assert outcome.succeeded is True
+    assert [branch.name for branch in outcome.branch_outcomes] == [
+        "code-reviewer",
+        "security-auditor",
+    ]
+    assert [spec.fork_from for spec in spawner.specs] == [
+        None,
+        "prime-session",
+        "prime-session",
+    ]
+    assert all(branch.forked for branch in outcome.branch_outcomes)
+    assert [branch.attempts_used for branch in outcome.branch_outcomes] == [1, 1]
+    assert outcome.run_usage.tokens == 30
+    assert outcome.run_usage.turns == 3
+    assert outcome.usage.tokens == 30
+    assert [branch.usage.tokens for branch in outcome.branch_outcomes] == [10, 10]
+    assert spawner.create_agent_kwargs[0]["read_only"] is True
+    assert "Inspect current HEAD." in spawner.agents[0].prompts[0]
+    assert "## Task Context" not in spawner.agents[1].prompts[0]
+
+
+async def test_branched_stage_three_branch_policy_auditor_isolation(
+    tmp_path: Path,
+) -> None:
+    """AC-3: three branches run in order with isolated resources, prompts, and checks."""
+    skill_file = tmp_path / "skills" / "policy" / "SKILL.md"
+    skill_file.parent.mkdir(parents=True)
+    skill_file.write_text("# Policy skill\n", encoding="utf-8")
+    instruction_file = tmp_path / "policy.md"
+    instruction_file.write_text("Follow policy.\n", encoding="utf-8")
+
+    branches = [
+        StageBranchConfig(
+            name="code-reviewer",
+            persona="Persona code reviewer",
+            prompt="Review code quality.",
+            checks=[
+                CheckConfig(
+                    name="branch-1-env",
+                    cmd="sh -c 'printf %s \"$FACTORY_BRANCH\" > branch-1.env'",
+                )
+            ],
+        ),
+        StageBranchConfig(
+            name="security-auditor",
+            persona="Persona security auditor",
+            prompt="Audit security boundaries.",
+            checks=[
+                CheckConfig(
+                    name="branch-2-env",
+                    cmd="sh -c 'printf %s \"$FACTORY_BRANCH\" > branch-2.env'",
+                )
+            ],
+        ),
+        StageBranchConfig(
+            name="policy-auditor",
+            persona="Persona policy auditor",
+            skills=[str(skill_file)],
+            instructions=[str(instruction_file)],
+            prompt="Audit policy compliance.",
+            checks=[
+                CheckConfig(
+                    name="branch-3-env",
+                    cmd="sh -c 'printf %s \"$FACTORY_BRANCH\" > branch-3.env'",
+                )
+            ],
+        ),
+    ]
+    spawner = _BranchSpawner(lambda _prompt: ("audit complete", {"total_tokens": 5}))
+
+    outcome = await run_factory(_branch_config(*branches), tmp_path, spawner=spawner)
+
+    assert outcome.succeeded is True
+    assert [branch.name for branch in outcome.branch_outcomes] == [
+        "code-reviewer",
+        "security-auditor",
+        "policy-auditor",
+    ]
+    assert len(spawner.agents) == 4
+    branch_prompts = [agent.prompts[0] for agent in spawner.agents[1:]]
+    for prompt, branch in zip(branch_prompts, branches, strict=True):
+        assert branch.persona
+        assert branch.persona in prompt
+        assert branch.prompt
+        assert branch.prompt in prompt
+    assert str(skill_file.resolve()) in branch_prompts[2]
+    assert str(instruction_file.resolve()) in branch_prompts[2]
+    assert (tmp_path / "branch-1.env").read_text() == "code-reviewer"
+    assert (tmp_path / "branch-2.env").read_text() == "security-auditor"
+    assert (tmp_path / "branch-3.env").read_text() == "policy-auditor"
+
+
+async def test_branched_stage_isolated_branch_retries(tmp_path: Path) -> None:
+    """AC-4: per-branch attempts and checks are isolated from sibling branches."""
+    branch_one_check = (
+        'sh -c \'printf %s "$FACTORY_BRANCH" > branch-1.env; '
+        "if [ -f branch-1.done ]; then exit 0; fi; "
+        "touch branch-1.done; exit 1'"
+    )
+    cfg = _branch_config(
+        StageBranchConfig(
+            name="code-reviewer",
+            prompt="Review code quality.",
+            checks=[CheckConfig(name="branch-one", cmd=branch_one_check)],
+        ),
+        StageBranchConfig(
+            name="security-auditor",
+            prompt="Audit security boundaries.",
+            checks=[
+                CheckConfig(
+                    name="branch-two",
+                    cmd="sh -c 'printf %s \"$FACTORY_BRANCH\" > branch-2.env; exit 0'",
+                )
+            ],
+        ),
+        retry=RetryConfig(max_attempts=3),
+    )
+    spawner = _BranchSpawner(lambda _prompt: ("done", {"total_tokens": 1}))
+
+    outcome = await run_factory(cfg, tmp_path, spawner=spawner)
+
+    assert outcome.succeeded is True
+    assert [branch.attempts_used for branch in outcome.branch_outcomes] == [2, 1]
+    assert [len(branch.check_history) for branch in outcome.branch_outcomes] == [2, 1]
+    assert len(spawner.agents[1].prompts) == 2
+    assert len(spawner.agents[2].prompts) == 1
+    assert "Retry Attempt 2 of 3" in spawner.agents[1].prompts[1]
+    assert (tmp_path / "branch-1.env").read_text() == "code-reviewer"
+    assert (tmp_path / "branch-2.env").read_text() == "security-auditor"
+
+
+@pytest.mark.parametrize(
+    ("budget", "reason_fragment"),
+    [
+        (BudgetConfig(max_turns=2), "max_turns"),
+        (BudgetConfig(max_tokens_per_run=10), "max_tokens_per_run"),
+        (BudgetConfig(max_cost_usd=0.01), "max_cost_usd"),
+    ],
+    ids=["turns", "tokens", "cost"],
+)
+async def test_branch_budget_halts_remaining_branches(
+    tmp_path: Path, budget: BudgetConfig, reason_fragment: str
+) -> None:
+    """AC-7: shared budget caps halt remaining branches immediately."""
+    cfg = _branch_config(
+        StageBranchConfig(
+            name="code-reviewer",
+            prompt="Review code quality.",
+            checks=[CheckConfig(name="ok-one", cmd="true")],
+        ),
+        StageBranchConfig(
+            name="security-auditor",
+            prompt="Audit security boundaries.",
+            checks=[CheckConfig(name="ok-two", cmd="true")],
+        ),
+        budget=budget,
+    )
+    spawner = _BranchSpawner(
+        lambda _prompt: ("done", {"total_tokens": 10, "cost": {"amount": 0.01}})
+    )
+
+    outcome = await run_factory(cfg, tmp_path, spawner=spawner)
+
+    assert outcome.succeeded is False
+    assert outcome.exit_code == 1
+    assert outcome.budget_breached is True
+    assert reason_fragment in (outcome.failure_reason or "")
+    assert [branch.name for branch in outcome.branch_outcomes] == ["code-reviewer"]
+    assert len(spawner.specs) == 2

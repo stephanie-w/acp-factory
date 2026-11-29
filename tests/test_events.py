@@ -21,7 +21,13 @@ from acp_factory.acp.events import (
     _safe_json_value,
     _truncate_text,
 )
-from acp_factory.config import AgentConfig, FactoryConfig, resolve_runs_dir
+from acp_factory.acp.spawn import SpawnHandshake, SpawnSpec
+from acp_factory.config import (
+    AgentConfig,
+    FactoryConfig,
+    StageBranchConfig,
+    resolve_runs_dir,
+)
 from acp_factory.runner import RunArtifactStore, RunMetadata
 from acp_factory.runner.loop import run_branch_review, run_issue_stage
 from acp_factory.runner.orchestrator import FactoryRunOutcome, run_factory
@@ -1579,3 +1585,99 @@ def test_cli_quiet_flag_passes_quiet_display(tmp_path: Path) -> None:
     disp = captured_kwargs[0].get("display")
     assert isinstance(disp, FactoryDisplay)
     assert disp.quiet is True
+
+
+async def test_branch_run_persists_ordered_transcripts_and_usage(
+    tmp_path: Path,
+) -> None:
+    """AC-8: branched runs persist the prime session ID, ordered transcripts, and summed usage."""
+
+    class Agent:
+        def __init__(self, session_id: str, recorder: Any) -> None:
+            self.session_id = session_id
+            self._recorder = recorder
+
+        async def start(self, *, fork_from=None, **_kwargs: object) -> None:
+            self.fork_from = fork_from
+
+        async def send_prompt(self, prompt: str, *, resources: object = None) -> str:
+            _ = resources
+            self._recorder.add_message("done")
+            self._recorder.usage = {
+                "total_tokens": 10,
+                "cost": {"amount": 0.01},
+            }
+            return "end_turn"
+
+        async def close_session(self) -> None:
+            pass
+
+        async def stop(self) -> None:
+            pass
+
+    class Spawner:
+        def __init__(self) -> None:
+            self.agents: list[Agent] = []
+            self.specs: list[SpawnSpec] = []
+
+        def resolve_command(self, agent_cfg: AgentConfig) -> list[str]:
+            _ = agent_cfg
+            return ["fake-agent"]
+
+        def create_agent(self, **kwargs: Any) -> Any:
+            index = len(self.agents) + 1
+            session_id = "prime-session" if index == 1 else f"branch-session-{index}"
+            agent = Agent(session_id, kwargs["transcript_recorder"])
+            self.agents.append(agent)
+            return agent
+
+        def build_env(self, spec: SpawnSpec) -> dict[str, str]:
+            _ = spec
+            return {}
+
+        async def start(self, agent: Any, spec: SpawnSpec) -> SpawnHandshake:
+            self.specs.append(spec)
+            await agent.start(fork_from=spec.fork_from)
+            return SpawnHandshake()
+
+    config = FactoryConfig(
+        task="Inspect current HEAD.\n\n## Task Context\nIssue #113 review context.",
+        active_stage="review",
+        branches=[
+            StageBranchConfig(
+                name="code-reviewer",
+                prompt="Review code quality.",
+                checks=["true"],
+            ),
+            StageBranchConfig(
+                name="security-auditor",
+                prompt="Audit security boundaries.",
+                checks=["true"],
+            ),
+        ],
+    )
+    spawner = Spawner()
+
+    outcome = await run_factory(config, tmp_path, spawner=spawner)
+
+    assert outcome.succeeded is True
+    assert outcome.run_dir is not None
+    data = json.loads((outcome.run_dir / "run.json").read_text(encoding="utf-8"))
+    assert data["session_id"] == "prime-session"
+    assert data["attempts_used"] == 2
+    assert data["usage"]["total_tokens"] == 30
+    assert data["usage"]["total_turns"] == 3
+    assert outcome.run_usage.tokens == 30
+    assert outcome.usage.tokens == 30
+
+    summaries = [
+        json.loads(
+            (outcome.run_dir / f"attempt-{index}" / "transcript.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        for index in range(1, 4)
+    ]
+    assert "Inspect current HEAD." in summaries[0]["prompt"]
+    assert "Review code quality." in summaries[1]["prompt"]
+    assert "Audit security boundaries." in summaries[2]["prompt"]

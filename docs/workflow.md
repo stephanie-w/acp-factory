@@ -212,7 +212,9 @@ timeout = 450
 | `thought_level` | string | inherited | ACP reasoning/thinking level override; inherits the resolved stage level. |
 | `timeout` | int ≥ 1 | inherited | Per-turn timeout override; inherits the resolved stage timeout. |
 
-In fleet runs (`resolve_repo_stage`), a target repository may overlay branches by `name`: central governance (`persona`, `prompt`, `agent`, `model`, `thought_level`, `timeout`) is preserved while repo `skills`/`instructions` are appended and repo `checks` replace the branch check list. Repo-only branch names are appended as new branches. The schema and resolution layer are available now; runner execution and verdict aggregation of branches land in a later part of #102, so bundled stage templates do not declare branches yet.
+In fleet runs (`resolve_repo_stage`), a target repository may overlay branches by `name`: central governance (`persona`, `prompt`, `agent`, `model`, `thought_level`, `timeout`) is preserved while repo `skills`/`instructions` are appended and repo `checks` replace the branch check list. Repo-only branch names are appended as new branches.
+
+When `branches` is configured, the runner now executes a single read-only **prime** turn to establish shared task context, captures its session ID, and then runs each branch **sequentially** via `session/fork` (using each branch's own persona, skills, instructions, prompt, checks, retries, and `FACTORY_BRANCH` check environment). If the agent does not advertise `session/fork`, or a branch overrides `agent` to a different binary, the runner logs a warning and falls back to a fresh session while preserving the `## Task Context` section. Verdict aggregation and the bundled/`.factory` default review switchover remain in a later part of #102, so bundled stage templates do not declare branches yet.
 
 ### C. Configurable Flows & Built-in Refactoring Flow (`flow:refactor`)
 
