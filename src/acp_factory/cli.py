@@ -16,7 +16,6 @@ from .config import FactoryConfig
 from .github import (
     RepoAdmission,
     build_repo_admission,
-    hydrate_blocker_states,
     list_actionable_issues,
     list_all_factory_issues,
 )
@@ -809,14 +808,7 @@ def next_cmd(
             ),
             "",
         )
-        admission = build_repo_admission(
-            repo_slug,
-            tasks,
-            config=base_cfg,
-            known_blocker_states=await hydrate_blocker_states(
-                tasks, resolved_workspace, repo_slug=repo_slug or None
-            ),
-        )
+        admission = build_repo_admission(repo_slug, tasks, config=base_cfg)
         _print_cycle_warnings(admission)
         if not admission.actionable_issues:
             if admission.blocked_issues:
@@ -1045,14 +1037,7 @@ def status_cmd(
             ),
             "",
         )
-        admission = build_repo_admission(
-            repo_slug,
-            tasks,
-            config=base_cfg,
-            known_blocker_states=await hydrate_blocker_states(
-                tasks, resolved_workspace, repo_slug=repo_slug or None
-            ),
-        )
+        admission = build_repo_admission(repo_slug, tasks, config=base_cfg)
         blocked_map = {
             blocked.task.issue_number: blocked.blockers
             for blocked in admission.blocked_issues
