@@ -40,6 +40,7 @@ from acp_factory.task import (
     TaskContext,
     clean_spec_block,
     extract_factory_findings,
+    format_blocker_ref,
     format_task_prompt_context,
     parse_body_blockers,
     parse_factory_meta,
@@ -3062,3 +3063,182 @@ async def test_hydrate_blocker_states_rejects_negative_max_lookups(
 ) -> None:
     with pytest.raises(ValueError, match="max_lookups"):
         await hydrate_blocker_states([], tmp_path, max_lookups=-1)
+
+
+@pytest.mark.parametrize(
+    ("repo_slug", "current_repo_slug", "expected"),
+    [
+        (None, None, "#9"),
+        (None, "acme/api", "#9"),
+        ("acme/api", "acme/api", "#9"),
+        ("Acme/API", "acme/api", "#9"),
+        ("other/lib", "acme/api", "other/lib#9"),
+        ("acme/api", None, "acme/api#9"),
+    ],
+    ids=[
+        "implicit",
+        "implicit-current",
+        "same",
+        "same-case-insensitive",
+        "cross",
+        "cross-no-current",
+    ],
+)
+def test_format_blocker_ref(
+    repo_slug: str | None, current_repo_slug: str | None, expected: str
+) -> None:
+    blocker = IssueBlocker(issue_number=9, repo_slug=repo_slug)
+
+    assert format_blocker_ref(blocker, current_repo_slug=current_repo_slug) == expected
+
+
+@pytest.mark.parametrize("dry_run", [False, True], ids=["live", "dry-run"])
+async def test_run_issue_stage_rejects_open_blocker_without_force(
+    tmp_path: Path, dry_run: bool
+) -> None:
+    task = TaskContext(
+        issue_number=50,
+        title="Blocked feature",
+        url="https://github.com/acme/api/issues/50",
+        labels=[LABEL_SPEC],
+        blocked_by=[IssueBlocker(issue_number=49, repo_slug="acme/api", state="OPEN")],
+    )
+
+    with (
+        patch("acp_factory.runner.loop.fetch_issue", new=AsyncMock(return_value=task)),
+        patch("acp_factory.runner.loop.run_factory", new=AsyncMock()) as mock_run,
+    ):
+        with pytest.raises(ValueError) as excinfo:
+            await run_issue_stage(tmp_path, 50, dry_run=dry_run, offline=True)
+
+    message = str(excinfo.value)
+    assert "Issue #50 is blocked by unresolved prerequisite(s): #49" in message
+    assert "--force" in message
+    mock_run.assert_not_awaited()
+
+
+async def test_run_issue_stage_rejects_hydrated_cross_repo_blocker(
+    tmp_path: Path,
+) -> None:
+    task = TaskContext(
+        issue_number=51,
+        title="Blocked by another repo",
+        url="https://github.com/acme/api/issues/51",
+        labels=[LABEL_SPEC],
+        blocked_by=[IssueBlocker(issue_number=7, repo_slug="other/lib")],
+    )
+
+    with (
+        patch("acp_factory.runner.loop.fetch_issue", new=AsyncMock(return_value=task)),
+        patch(
+            "acp_factory.runner.loop.hydrate_blocker_states",
+            new=AsyncMock(return_value={("other/lib", 7): "OPEN"}),
+        ) as mock_hydrate,
+        patch("acp_factory.runner.loop.run_factory", new=AsyncMock()) as mock_run,
+    ):
+        with pytest.raises(ValueError) as excinfo:
+            await run_issue_stage(tmp_path, 51, offline=True)
+
+    assert "other/lib#7" in str(excinfo.value)
+    mock_run.assert_not_awaited()
+    assert mock_hydrate.await_args is not None
+    assert mock_hydrate.await_args.kwargs["repo_slug"] == "acme/api"
+
+
+async def test_run_issue_stage_allows_closed_blocker(tmp_path: Path) -> None:
+    task = TaskContext(
+        issue_number=52,
+        title="Prerequisite merged",
+        url="https://github.com/acme/api/issues/52",
+        labels=[LABEL_SPEC],
+        blocked_by=[
+            IssueBlocker(issue_number=48, repo_slug="acme/api", state="CLOSED")
+        ],
+    )
+    fake_outcome = FactoryRunOutcome(
+        succeeded=True,
+        exit_code=0,
+        attempts_used=1,
+        total_duration_seconds=0.1,
+        last_response_text="## Behavior\nDone.\nSTATUS: SPEC_READY",
+    )
+
+    with (
+        patch("acp_factory.runner.loop.fetch_issue", new=AsyncMock(return_value=task)),
+        patch(
+            "acp_factory.runner.loop.run_factory",
+            new=AsyncMock(return_value=fake_outcome),
+        ) as mock_run,
+        patch("acp_factory.runner.loop.update_issue_factory_block", new=AsyncMock()),
+        patch("acp_factory.runner.loop.transition_issue_label", new=AsyncMock()),
+    ):
+        outcome = await run_issue_stage(tmp_path, 52, offline=True)
+
+    assert outcome.succeeded is True
+    assert outcome.stage_verdict is not None
+    assert outcome.stage_verdict.target_label == LABEL_SPEC_READY
+    mock_run.assert_awaited_once()
+
+
+async def test_run_issue_stage_force_bypasses_open_blocker(tmp_path: Path) -> None:
+    task = TaskContext(
+        issue_number=53,
+        title="Force me",
+        url="https://github.com/acme/api/issues/53",
+        labels=[LABEL_SPEC],
+        blocked_by=[IssueBlocker(issue_number=49, repo_slug="acme/api", state="OPEN")],
+    )
+    fake_outcome = FactoryRunOutcome(
+        succeeded=True,
+        exit_code=0,
+        attempts_used=1,
+        total_duration_seconds=0.1,
+        last_response_text="## Behavior\nDone.\nSTATUS: SPEC_READY",
+    )
+
+    with (
+        patch("acp_factory.runner.loop.fetch_issue", new=AsyncMock(return_value=task)),
+        patch(
+            "acp_factory.runner.loop.hydrate_blocker_states",
+            new=AsyncMock(side_effect=AssertionError("guard must be bypassed")),
+        ),
+        patch(
+            "acp_factory.runner.loop.run_factory",
+            new=AsyncMock(return_value=fake_outcome),
+        ) as mock_run,
+        patch("acp_factory.runner.loop.update_issue_factory_block", new=AsyncMock()),
+        patch("acp_factory.runner.loop.transition_issue_label", new=AsyncMock()),
+    ):
+        outcome = await run_issue_stage(tmp_path, 53, force=True, offline=True)
+
+    assert outcome.succeeded is True
+    mock_run.assert_awaited_once()
+
+
+async def test_run_issue_stage_done_exempt_from_open_blocker(tmp_path: Path) -> None:
+    task = TaskContext(
+        issue_number=54,
+        title="Cleanup",
+        url="https://github.com/acme/api/issues/54",
+        labels=[LABEL_DONE],
+        blocked_by=[IssueBlocker(issue_number=49, repo_slug="acme/api", state="OPEN")],
+    )
+
+    with (
+        patch("acp_factory.runner.loop.fetch_issue", new=AsyncMock(return_value=task)),
+        patch(
+            "acp_factory.runner.loop.hydrate_blocker_states",
+            new=AsyncMock(side_effect=AssertionError("done must be exempt")),
+        ),
+        patch(
+            "acp_factory.runner.loop.WorktreeManager.remove_issue_worktree",
+            new=AsyncMock(return_value=True),
+        ) as mock_rm_wt,
+        patch("acp_factory.runner.loop.transition_issue_label", new=AsyncMock()),
+    ):
+        outcome = await run_issue_stage(tmp_path, 54, offline=True)
+
+    assert outcome.succeeded is True
+    assert outcome.stage_verdict is not None
+    assert outcome.stage_verdict.target_label == LABEL_COMPLETED
+    mock_rm_wt.assert_awaited_once_with(tmp_path.resolve(), 54)

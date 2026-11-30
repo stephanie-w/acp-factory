@@ -526,6 +526,17 @@ class IssueBlocker(BaseModel):
         return f"#{self.issue_number}"
 
 
+def format_blocker_ref(
+    blocker: IssueBlocker, *, current_repo_slug: str | None = None
+) -> str:
+    """Render a blocker as `#N` for the current repo or `owner/repo#N` otherwise."""
+    if blocker.repo_slug is None or _normalized_repo_slug(
+        blocker.repo_slug
+    ) == _normalized_repo_slug(current_repo_slug):
+        return f"#{blocker.issue_number}"
+    return blocker.ref
+
+
 def extract_repo_slug(url: str) -> str | None:
     """Extract a lowercased `owner/repo` slug from a GitHub issue URL."""
     if not url or "github.com/" not in url:

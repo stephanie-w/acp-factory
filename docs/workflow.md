@@ -345,7 +345,9 @@ While tuning personas, stage prompts, and `apm` skills, you can run in **Dry-Run
 3. **Stage Sanity Check & `--force`**:
    - `acp-factory issue <id> --stage <name>` verifies that `<name>` matches the issue's current `factory:*` stage (closed issues without `factory:completed` may also run `done`).
    - If the issue is at a different stage, paused at a human gate (`factory:spec-ready`, `factory:plan-ready`, `factory:pr-ready`, `factory:needs-human`), or `CLOSED`, the command exits with `Issue Stage Error: ...` before spawning an agent.
-   - Pass `--force` (long-only; `-f` remains bound to `--flow`) to bypass the sanity check intentionally:
+   - `acp-factory issue <id>` also refuses to run an issue with any `OPEN` or unresolved blocker (same-repo or cross-repo, from native links or `Blocked by:` / `Depends on:` markers). The error lists the unresolved blockers; orchestrator-only cleanup stages (e.g. `done`) remain exempt.
+   - `acp-factory status` surfaces those blockers inline as `Blocked (<stage>; blocked by #N, owner/repo#N)` and prints a `⚠ Dependency cycle detected:` warning when issues form a cycle, so you can see why `acp-factory next` skipped an issue.
+   - Pass `--force` (long-only; `-f` remains bound to `--flow`) to bypass the sanity check and blocker guard intentionally:
      ```bash
      acp-factory issue 42 --stage triage --dry-run --force
      ```

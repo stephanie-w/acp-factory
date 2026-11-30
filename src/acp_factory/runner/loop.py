@@ -5,7 +5,7 @@ from __future__ import annotations
 import contextlib
 import logging
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from ..config import FactoryConfig, FlowConfig
@@ -30,11 +30,14 @@ from ..task import (
     LABEL_NEEDS_HUMAN,
     TaskContext,
     budget_usage_from_meta,
+    extract_repo_slug,
+    format_blocker_ref,
     format_cost_usd,
     format_task_prompt_context,
     parse_factory_meta,
     parse_review_round,
     render_budget_escalation,
+    resolve_open_blockers,
     set_attribution_banner,
     set_factory_meta,
     strip_factory_findings,
@@ -186,6 +189,24 @@ async def run_issue_stage(
     else:
         flow_name, active_flow = base_cfg.resolve_issue_flow(task.labels, stage=stage)
     caps = base_cfg.stage_capabilities(stage)
+
+    if not force and not caps.orchestrator_only and task.blocked_by:
+        gh_repo_slug = repo_slug or extract_repo_slug(task.url)
+        known_states = await hydrate_blocker_states(
+            [task], resolved_workspace, repo_slug=gh_repo_slug
+        )
+        unresolved = resolve_open_blockers([task], known_states=known_states).get(
+            (extract_repo_slug(task.url), task.issue_number), []
+        )
+        if unresolved:
+            refs = ", ".join(
+                format_blocker_ref(blocker, current_repo_slug=gh_repo_slug)
+                for blocker in unresolved
+            )
+            raise ValueError(
+                f"Issue #{issue_number} is blocked by unresolved prerequisite(s): "
+                f"{refs}. Pass --force to override."
+            )
 
     # Orchestrator-only stages (e.g. `done`) execute their transition action directly
     # without spawning an ACP agent.
@@ -790,6 +811,16 @@ class FleetRepoResult:
     admission: RepoAdmission | None = None
 
 
+@dataclass
+class FleetRepoStatus:
+    """Read-only issue/admission snapshot for a single fleet repository."""
+
+    repo_slug: str
+    tasks: list[TaskContext] = field(default_factory=list)
+    error: str | None = None
+    admission: RepoAdmission | None = None
+
+
 def _fleet_repos(config: FactoryConfig) -> dict[str, str]:
     """Return the `owner/repo -> value` map from fleet config, or empty if unconfigured."""
     if config.fleet is None:
@@ -981,18 +1012,21 @@ async def collect_fleet_status(
     config: FactoryConfig,
     *,
     limit: int = 50,
-) -> list[tuple[str, list[TaskContext], str | None]]:
-    """Return `(repo_slug, tasks, error)` for each fleet repository for `status --fleet`.
+) -> list[FleetRepoStatus]:
+    """Return per-repository issue and admission snapshots for `status --fleet`.
 
     Lists issues via `gh --repo` without cloning/fetching; only scans `.worktrees/` when
-    a local checkout already exists (read-only command).
+    a local checkout already exists (read-only command). Blocker states are hydrated and
+    a `RepoAdmission` is attached per repository so `status` can surface open blockers
+    and dependency cycles.
     """
     config = config.with_fleet_overlay()
     repos = _fleet_repos(config)
-    out: list[tuple[str, list[TaskContext], str | None]] = []
+    out: list[FleetRepoStatus] = []
     for repo_slug, repo_value in repos.items():
         tasks: list[TaskContext] = []
         error: str | None = None
+        admission: RepoAdmission | None = None
         try:
             checkout = resolve_fleet_repo_path(
                 repo_slug,
@@ -1009,7 +1043,22 @@ async def collect_fleet_status(
                 scan_worktrees=scan_worktrees,
                 limit=limit,
             )
+            admission = build_repo_admission(
+                repo_slug,
+                tasks,
+                config=config,
+                known_blocker_states=await hydrate_blocker_states(
+                    tasks, cwd, repo_slug=repo_slug
+                ),
+            )
         except Exception as exc:
             error = f"{type(exc).__name__}: {exc}"
-        out.append((repo_slug, tasks, error))
+        out.append(
+            FleetRepoStatus(
+                repo_slug=repo_slug,
+                tasks=tasks,
+                error=error,
+                admission=admission,
+            )
+        )
     return out

@@ -41,7 +41,12 @@ from .runner.worktree import (
     ensure_workspace_git_sync,
     resolve_main_repo_root,
 )
-from .task import TaskContext, extract_repo_slug
+from .task import (
+    IssueBlocker,
+    TaskContext,
+    extract_repo_slug,
+    format_blocker_ref,
+)
 from .ui.display import FactoryDisplay, console
 
 app = typer.Typer(
@@ -438,7 +443,7 @@ def issue_cmd(
         bool,
         typer.Option(
             "--force",
-            help="Allow --stage to override a mismatched or CLOSED issue's current state.",
+            help="Bypass pre-flight guards (mismatched/CLOSED --stage overrides and open dependency blockers).",
         ),
     ] = False,
     workspace: Annotated[
@@ -885,11 +890,23 @@ def next_cmd(
     raise typer.Exit(code=rc)
 
 
-def _state_description(t: TaskContext, *, config: FactoryConfig | None = None) -> str:
+def _state_description(
+    t: TaskContext,
+    *,
+    config: FactoryConfig | None = None,
+    blockers: list[IssueBlocker] | None = None,
+    repo_slug: str | None = None,
+) -> str:
     """Render a human-gate/stage description for a task's `factory:*` labels."""
     fac_labels = [lbl for lbl in t.labels if lbl.startswith("factory:")]
     active_stage = t.stage_for_config(config)
     if active_stage:
+        if blockers:
+            refs = ", ".join(
+                format_blocker_ref(blocker, current_repo_slug=repo_slug)
+                for blocker in blockers
+            )
+            return f"[yellow]Blocked ({active_stage}; blocked by {refs})[/yellow]"
         return f"[green]Actionable ({active_stage})[/green]"
     if "factory:spec-ready" in fac_labels:
         return "[bold magenta]🛑 Human Gate 1 (Spec Approval)[/bold magenta]"
@@ -971,25 +988,39 @@ def status_cmd(
 
             repo_cols = await collect_fleet_status(base_cfg, limit=limit or 50)
             any_rows = False
-            for repo_slug, tasks, error in repo_cols:
-                if error:
+            for entry in repo_cols:
+                repo_slug = entry.repo_slug
+                if entry.error:
                     table.add_row(
                         repo_slug,
                         "-",
                         "-",
                         "-",
                         "-",
-                        f"[bold red]Error: {error}[/bold red]",
+                        f"[bold red]Error: {entry.error}[/bold red]",
                     )
                     any_rows = True
                     continue
-                if not tasks:
+                if not entry.tasks:
                     table.add_row(repo_slug, "-", "-", "-", "-", "[dim]Idle[/dim]")
                     any_rows = True
                     continue
-                for t in tasks:
+                blocked_map = (
+                    {
+                        blocked.task.issue_number: blocked.blockers
+                        for blocked in entry.admission.blocked_issues
+                    }
+                    if entry.admission is not None
+                    else {}
+                )
+                for t in entry.tasks:
                     fac_labels = [lbl for lbl in t.labels if lbl.startswith("factory:")]
-                    state_desc = _state_description(t, config=base_cfg)
+                    state_desc = _state_description(
+                        t,
+                        config=base_cfg,
+                        blockers=blocked_map.get(t.issue_number),
+                        repo_slug=repo_slug,
+                    )
                     table.add_row(
                         repo_slug,
                         f"#{t.issue_number}",
@@ -1000,9 +1031,32 @@ def status_cmd(
                     )
                     any_rows = True
             console.print(table if any_rows else "[dim]No fleet issues found.[/dim]")
+            for entry in repo_cols:
+                if entry.admission is not None:
+                    _print_cycle_warnings(entry.admission)
             return
 
         tasks = await list_all_factory_issues(resolved_workspace, limit=limit or 50)
+        repo_slug = next(
+            (
+                slug
+                for task in tasks
+                if (slug := extract_repo_slug(task.url)) is not None
+            ),
+            "",
+        )
+        admission = build_repo_admission(
+            repo_slug,
+            tasks,
+            config=base_cfg,
+            known_blocker_states=await hydrate_blocker_states(
+                tasks, resolved_workspace, repo_slug=repo_slug or None
+            ),
+        )
+        blocked_map = {
+            blocked.task.issue_number: blocked.blockers
+            for blocked in admission.blocked_issues
+        }
         main_root = resolve_main_repo_root(resolved_workspace)
         table = Table(title="acp-factory GitHub Issues & Worktrees")
         table.add_column("Issue", style="bold cyan", justify="right")
@@ -1014,7 +1068,12 @@ def status_cmd(
 
         for t in tasks:
             fac_labels = [lbl for lbl in t.labels if lbl.startswith("factory:")]
-            state_desc = _state_description(t, config=base_cfg)
+            state_desc = _state_description(
+                t,
+                config=base_cfg,
+                blockers=blocked_map.get(t.issue_number),
+                repo_slug=repo_slug,
+            )
 
             wt_path = WorktreeManager.issue_worktree_path(main_root, t.issue_number)
             wt_status = str(wt_path.relative_to(main_root)) if wt_path.exists() else "-"
@@ -1033,6 +1092,7 @@ def status_cmd(
             )
         else:
             console.print(table)
+        _print_cycle_warnings(admission)
 
     try:
         asyncio.run(_show_status())

@@ -16,7 +16,7 @@ from acp_factory.config import BUILTIN_FLOWS, DEFAULT_REFACTOR_FLOW, FactoryConf
 from acp_factory.resources import get_bundled_resources_dir
 from acp_factory.runner.loop import run_issue_stage
 from acp_factory.runner.orchestrator import FactoryRunOutcome
-from acp_factory.task import TaskContext
+from acp_factory.task import LABEL_BUILD, LABEL_SPEC, IssueBlocker, TaskContext
 from acp_factory.verdict import parse_stage_verdict
 
 
@@ -233,3 +233,154 @@ def test_history_cmd_displays_flow_column(tmp_path: Path) -> None:
     assert "Flow" in rendered
     assert "refactor" in rendered
     assert "refactor-plan" in rendered
+
+
+def test_status_cmd_displays_open_blockers_same_and_cross_repo(tmp_path: Path) -> None:
+    """`status` renders open blockers (`#N` same-repo, `owner/repo#N` cross-repo) and hides closed ones."""
+    tasks = [
+        TaskContext(
+            issue_number=10,
+            title="Blocked feature",
+            url="https://github.com/acme/repo/issues/10",
+            labels=[LABEL_SPEC],
+            blocked_by=[
+                IssueBlocker(issue_number=9, repo_slug="acme/repo", state="OPEN"),
+                IssueBlocker(issue_number=7, repo_slug="other/lib", state="OPEN"),
+            ],
+        ),
+        TaskContext(
+            issue_number=11,
+            title="Prerequisite merged",
+            url="https://github.com/acme/repo/issues/11",
+            labels=[LABEL_SPEC],
+            blocked_by=[
+                IssueBlocker(issue_number=8, repo_slug="acme/repo", state="CLOSED")
+            ],
+        ),
+    ]
+    out = StringIO()
+    with (
+        patch(
+            "acp_factory.cli.list_all_factory_issues",
+            new_callable=AsyncMock,
+            return_value=tasks,
+        ),
+        patch(
+            "acp_factory.cli.console",
+            new=Console(file=out, force_terminal=False, width=200),
+        ),
+    ):
+        status_cmd(workspace=tmp_path, fleet=False)
+
+    rendered = " ".join(out.getvalue().split())
+    assert "Blocked (spec; blocked by #9, other/lib#7)" in rendered
+    assert "Actionable (spec)" in rendered
+
+
+def test_status_cmd_flags_dependency_cycles(tmp_path: Path) -> None:
+    """`status` prints cycle warnings and still exits successfully."""
+    tasks = [
+        TaskContext(
+            issue_number=20,
+            title="Cycle A",
+            url="https://github.com/acme/repo/issues/20",
+            labels=[LABEL_BUILD],
+            blocked_by=[
+                IssueBlocker(issue_number=21, repo_slug="acme/repo", state="OPEN")
+            ],
+        ),
+        TaskContext(
+            issue_number=21,
+            title="Cycle B",
+            url="https://github.com/acme/repo/issues/21",
+            labels=[LABEL_BUILD],
+            blocked_by=[
+                IssueBlocker(issue_number=20, repo_slug="acme/repo", state="OPEN")
+            ],
+        ),
+    ]
+    out = StringIO()
+    with (
+        patch(
+            "acp_factory.cli.list_all_factory_issues",
+            new_callable=AsyncMock,
+            return_value=tasks,
+        ),
+        patch(
+            "acp_factory.cli.console",
+            new=Console(file=out, force_terminal=False, width=200),
+        ),
+    ):
+        status_cmd(workspace=tmp_path, fleet=False)
+
+    rendered = " ".join(out.getvalue().split())
+    assert "Dependency cycle detected:" in rendered
+    assert "acme/repo#20 -> acme/repo#21 -> acme/repo#20" in rendered
+
+
+def test_issue_cli_rejects_open_blocker_without_force(tmp_path: Path) -> None:
+    """`issue <N>` rejects an issue with open blockers before invoking the agent."""
+    task = TaskContext(
+        issue_number=50,
+        title="Blocked feature",
+        url="https://github.com/acme/repo/issues/50",
+        labels=[LABEL_SPEC],
+        blocked_by=[IssueBlocker(issue_number=49, repo_slug="acme/repo", state="OPEN")],
+    )
+    run_factory = AsyncMock()
+
+    with (
+        patch("acp_factory.runner.loop.fetch_issue", new=AsyncMock(return_value=task)),
+        patch("acp_factory.runner.loop.run_factory", new=run_factory),
+    ):
+        result = CliRunner().invoke(
+            app, ["issue", "50", "--workspace", str(tmp_path), "--offline"]
+        )
+
+    assert result.exit_code == 1
+    assert "Issue Stage Error" in result.output
+    assert "#49" in result.output
+    assert "--force" in result.output
+    run_factory.assert_not_awaited()
+
+
+def test_issue_cli_force_runs_blocked_issue(tmp_path: Path) -> None:
+    """`issue <N> --force` bypasses the blocker guard and runs the stage."""
+    task = TaskContext(
+        issue_number=50,
+        title="Blocked feature",
+        url="https://github.com/acme/repo/issues/50",
+        labels=[LABEL_SPEC],
+        blocked_by=[IssueBlocker(issue_number=49, repo_slug="acme/repo", state="OPEN")],
+    )
+    outcome = FactoryRunOutcome(
+        succeeded=True,
+        exit_code=0,
+        attempts_used=1,
+        total_duration_seconds=0.1,
+        last_response_text="## Behavior\nDone.\nSTATUS: SPEC_READY",
+    )
+
+    with (
+        patch("acp_factory.runner.loop.fetch_issue", new=AsyncMock(return_value=task)),
+        patch(
+            "acp_factory.runner.loop.run_factory",
+            new=AsyncMock(return_value=outcome),
+        ) as mock_run,
+        patch("acp_factory.runner.loop.update_issue_factory_block", new=AsyncMock()),
+        patch("acp_factory.runner.loop.transition_issue_label", new=AsyncMock()),
+    ):
+        result = CliRunner().invoke(
+            app,
+            [
+                "issue",
+                "50",
+                "--workspace",
+                str(tmp_path),
+                "--offline",
+                "--force",
+            ],
+        )
+
+    assert result.exit_code == 0, result.output
+    mock_run.assert_awaited_once()

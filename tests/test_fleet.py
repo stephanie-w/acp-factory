@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+from io import StringIO
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from rich.console import Console
 
 from acp_factory.config import FactoryConfig
 from acp_factory.github import MAX_DEPENDENCY_CYCLES, build_repo_admission
@@ -631,7 +633,10 @@ async def test_collect_fleet_status_does_not_clone(tmp_path: Path) -> None:
         ) as mock_ensure,
     ):
         result = await collect_fleet_status(cfg)
-        assert result == [("acme/core", [], None)]
+        assert [(s.repo_slug, s.tasks, s.error) for s in result] == [
+            ("acme/core", [], None)
+        ]
+        assert result[0].admission is not None
         mock_list.assert_awaited_once()
         mock_ensure.assert_not_awaited()
 
@@ -699,7 +704,9 @@ async def test_collect_fleet_status_missing_checkout_uses_valid_cwd(
     ) as mock_list:
         result = await collect_fleet_status(cfg)
 
-    assert result == [("acme/core", [], None)]
+    assert [(s.repo_slug, s.tasks, s.error) for s in result] == [
+        ("acme/core", [], None)
+    ]
     call = mock_list.call_args
     assert call is not None
     # cwd is positional; must exist or create_subprocess_exec(..., cwd=...) raises.
@@ -1153,7 +1160,9 @@ async def test_runner_loop_overlays_fleet_when_none(
     ):
         status = await collect_fleet_status(FactoryConfig())
 
-    assert status == [("acme/core", [], None)]
+    assert [(s.repo_slug, s.tasks, s.error) for s in status] == [
+        ("acme/core", [], None)
+    ]
 
 
 def _blocked_task(
@@ -1647,3 +1656,69 @@ def test_cli_next_cycle_fleet_warns_without_aborting(tmp_path: Path) -> None:
     output = " ".join(result.output.split())
     assert "Dependency cycle detected:" in output
     assert "acme/repo#10 -> acme/repo#11 -> acme/repo#10" in output
+
+
+def test_status_fleet_renders_blockers_and_cycles(tmp_path: Path) -> None:
+    """`status --fleet` shows open blockers per repo and prints cycle warnings (AC-3)."""
+    from typer.testing import CliRunner
+
+    from acp_factory.cli import app
+
+    cfg = FactoryConfig.model_validate(
+        {"fleet": {"repositories": {"acme/repo": str(tmp_path)}}}
+    )
+    blocked = _blocked_task(
+        10,
+        LABEL_SPEC,
+        blockers=[
+            IssueBlocker(issue_number=9, repo_slug="acme/repo", state="OPEN"),
+            IssueBlocker(issue_number=7, repo_slug="acme/lib", state="OPEN"),
+        ],
+    )
+    tasks = [blocked, _cycle_task(20, [21]), _cycle_task(21, [20])]
+    out = StringIO()
+
+    with (
+        patch("acp_factory.config.FactoryConfig.discover", return_value=cfg),
+        patch(
+            "acp_factory.runner.loop.list_all_factory_issues",
+            new=AsyncMock(return_value=tasks),
+        ),
+        patch(
+            "acp_factory.cli.console",
+            new=Console(file=out, force_terminal=False, width=200),
+        ),
+    ):
+        result = CliRunner().invoke(
+            app, ["status", "--fleet", "--workspace", str(tmp_path)]
+        )
+
+    assert result.exit_code == 0, result.output
+    rendered = " ".join(out.getvalue().split())
+    assert "Blocked (spec; blocked by #9, acme/lib#7)" in rendered
+    assert "Dependency cycle detected:" in rendered
+    assert "acme/repo#20 -> acme/repo#21 -> acme/repo#20" in rendered
+
+
+async def test_collect_fleet_status_attaches_admission(tmp_path: Path) -> None:
+    """Per-repo status carries a `RepoAdmission` with blockers/cycles (AC-3)."""
+    from acp_factory.runner.loop import collect_fleet_status
+
+    cfg = FactoryConfig.model_validate(
+        {"fleet": {"repositories": {"acme/repo": str(tmp_path)}}}
+    )
+    tasks = [_cycle_task(10, [11]), _cycle_task(11, [10])]
+
+    with patch(
+        "acp_factory.runner.loop.list_all_factory_issues",
+        new=AsyncMock(return_value=tasks),
+    ):
+        status = await collect_fleet_status(cfg)
+
+    assert len(status) == 1
+    admission = status[0].admission
+    assert admission is not None
+    assert [b.task.issue_number for b in admission.blocked_issues] == [10, 11]
+    assert admission.dependency_cycles == [
+        ["acme/repo#10", "acme/repo#11", "acme/repo#10"]
+    ]
