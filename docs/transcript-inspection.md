@@ -307,3 +307,21 @@ uv run acp-factory inspect <RUN_ID> --thoughts
 uv run acp-factory inspect <RUN_ID> --response
 ```
 
+Add `--raw` to print the exact selected text to stdout with no `Transcript:` header
+and no Rich `Panel` borders, which is convenient for copy/paste or piping:
+
+```bash
+# Copy a raw Markdown report to the clipboard
+uv run acp-factory inspect <RUN_ID> --response --raw | wl-copy
+
+# Raw thoughts, raw response, or a single tool call's output
+uv run acp-factory inspect <RUN_ID> --thoughts --raw
+uv run acp-factory inspect <RUN_ID> --response --raw
+uv run acp-factory inspect <RUN_ID> --call 7 --raw
+```
+
+Without `--raw`, panel borders are omitted automatically when stdout is not a TTY,
+so `uv run acp-factory inspect <RUN_ID> --response | cat` already prints unboxed
+text (while keeping the `Transcript:` header). Interactive terminals keep the
+boxed panels unless `--raw` is passed. `--json` takes precedence over `--raw`.
+

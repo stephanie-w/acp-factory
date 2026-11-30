@@ -564,3 +564,202 @@ def test_cli_inspect_and_stats_read_factory_runs_dir(
     agg = json.loads(res.stdout)
     assert agg["total_runs"] == 1
     assert agg["top_token_runs"][0]["run_id"] == "20261115-120000-cli"
+
+
+_BOX_CHARS = "╭╮╰╯│─"
+
+
+def _invoke_inspect_with_console(*args: str, force_terminal: bool) -> str:
+    """Run `inspect` against a patched console with a fixed TTY disposition."""
+    buffer = StringIO()
+    with patch(
+        "acp_factory.cli.console",
+        new=Console(file=buffer, force_terminal=force_terminal, width=200),
+    ):
+        res = CliRunner().invoke(app, ["inspect", *args])
+    assert res.exit_code == 0, res.output
+    return buffer.getvalue()
+
+
+def _rewrite_transcript(transcript_path: Path, **fields: object) -> None:
+    data = json.loads(transcript_path.read_text(encoding="utf-8"))
+    data.update(fields)
+    transcript_path.write_text(json.dumps(data), encoding="utf-8")
+
+
+@pytest.mark.parametrize(
+    ("view", "expected"),
+    [
+        ("--response", "All done.\nUpdated docs.\n"),
+        ("--thoughts", "Checking html2md script.\nLet me run tests.\n"),
+    ],
+)
+def test_cli_inspect_raw_text_is_verbatim(
+    tmp_path: Path, view: str, expected: str
+) -> None:
+    """AC-1: `--raw` emits exact text with a single trailing newline, no chrome."""
+    _write_sample_run(tmp_path)
+
+    res = CliRunner().invoke(
+        app, ["inspect", "--workspace", str(tmp_path), view, "--raw"]
+    )
+
+    assert res.exit_code == 0, res.output
+    assert res.stdout == expected
+    assert "Transcript:" not in res.stdout
+    assert not any(char in res.stdout for char in _BOX_CHARS)
+
+
+def test_cli_inspect_raw_preserves_rich_like_brackets(tmp_path: Path) -> None:
+    """AC-1: rich-like bracket text is printed literally, not parsed as markup."""
+    transcript = _write_sample_run(tmp_path)
+    _rewrite_transcript(transcript, response_text="[bold]literal[/bold]")
+
+    res = CliRunner().invoke(
+        app, ["inspect", "--workspace", str(tmp_path), "--response", "--raw"]
+    )
+
+    assert res.exit_code == 0, res.output
+    assert res.stdout == "[bold]literal[/bold]\n"
+
+
+def test_cli_inspect_raw_thoughts_and_response_joined(tmp_path: Path) -> None:
+    """AC-1: selecting both sections emits them in order separated by blank lines."""
+    _write_sample_run(tmp_path)
+
+    res = CliRunner().invoke(
+        app,
+        [
+            "inspect",
+            "--workspace",
+            str(tmp_path),
+            "--thoughts",
+            "--response",
+            "--raw",
+        ],
+    )
+
+    assert res.exit_code == 0, res.output
+    assert res.stdout == (
+        "Checking html2md script.\nLet me run tests.\n\nAll done.\nUpdated docs.\n"
+    )
+    assert not any(char in res.stdout for char in _BOX_CHARS)
+
+
+@pytest.mark.parametrize("view", ["--response", "--thoughts"])
+def test_cli_inspect_raw_empty_field_emits_nothing(tmp_path: Path, view: str) -> None:
+    """AC-1: an empty selected field produces empty stdout, not a placeholder."""
+    transcript = _write_sample_run(tmp_path)
+    _rewrite_transcript(transcript, thought_text="", response_text="")
+
+    res = CliRunner().invoke(
+        app, ["inspect", "--workspace", str(tmp_path), view, "--raw"]
+    )
+
+    assert res.exit_code == 0, res.output
+    assert res.stdout == ""
+
+
+def test_cli_inspect_raw_call_omits_headers_and_borders(tmp_path: Path) -> None:
+    """AC-2: `--call --raw` emits only the tool output."""
+    _write_sample_run(tmp_path)
+
+    res = CliRunner().invoke(
+        app,
+        ["inspect", "--workspace", str(tmp_path), "--call", "0", "--raw"],
+    )
+
+    assert res.exit_code == 0, res.output
+    assert res.stdout == "Fetched markdown via html2md\n"
+    assert "id:" not in res.stdout
+    assert "kind:" not in res.stdout
+    assert "title:" not in res.stdout
+    assert not any(char in res.stdout for char in _BOX_CHARS)
+
+
+def test_cli_inspect_raw_call_out_of_range_still_fails(tmp_path: Path) -> None:
+    """AC-2: bad `--call` indexes still exit 1 with the range error."""
+    _write_sample_run(tmp_path)
+
+    res = CliRunner().invoke(
+        app,
+        ["inspect", "--workspace", str(tmp_path), "--call", "99", "--raw"],
+    )
+
+    assert res.exit_code == 1
+    assert "out of range" in res.output
+
+
+def test_cli_inspect_json_takes_precedence_over_raw(tmp_path: Path) -> None:
+    """AC-4: `--json` wins when combined with `--raw`."""
+    _write_sample_run(tmp_path)
+
+    res = CliRunner().invoke(
+        app,
+        ["inspect", "--workspace", str(tmp_path), "--response", "--json", "--raw"],
+    )
+
+    assert res.exit_code == 0, res.output
+    payload = json.loads(res.stdout)
+    assert payload["response_text"] == "All done.\nUpdated docs."
+
+
+@pytest.mark.parametrize(
+    ("view", "expected"),
+    [
+        ("--response", "All done."),
+        ("--thoughts", "Checking html2md script."),
+    ],
+)
+def test_cli_inspect_panels_box_only_on_tty(
+    tmp_path: Path, view: str, expected: str
+) -> None:
+    """AC-3: panels keep borders on a TTY and drop them when piped."""
+    _write_sample_run(tmp_path)
+
+    tty_output = _invoke_inspect_with_console(
+        "--workspace", str(tmp_path), view, force_terminal=True
+    )
+    piped_output = _invoke_inspect_with_console(
+        "--workspace", str(tmp_path), view, force_terminal=False
+    )
+
+    assert "╭" in tty_output
+    assert "│" in tty_output
+    assert expected in tty_output
+
+    assert "Transcript:" in piped_output
+    assert expected in piped_output
+    assert not any(char in piped_output for char in _BOX_CHARS)
+
+
+def test_cli_inspect_call_panel_unboxed_when_piped(tmp_path: Path) -> None:
+    """AC-3: non-TTY `--call` keeps metadata but loses panel borders."""
+    _write_sample_run(tmp_path)
+
+    tty_output = _invoke_inspect_with_console(
+        "--workspace", str(tmp_path), "--call", "0", force_terminal=True
+    )
+    piped_output = _invoke_inspect_with_console(
+        "--workspace", str(tmp_path), "--call", "0", force_terminal=False
+    )
+
+    assert "╭" in tty_output
+    assert "id: call_0" in tty_output
+
+    assert "id: call_0" in piped_output
+    assert "Fetched markdown via html2md" in piped_output
+    assert not any(char in piped_output for char in _BOX_CHARS)
+
+
+def test_cli_inspect_piped_panel_does_not_wrap_long_lines(tmp_path: Path) -> None:
+    """AC-3: unboxed piped text stays on one line instead of wrapping to width."""
+    transcript = _write_sample_run(tmp_path)
+    long_line = "x" * 250
+    _rewrite_transcript(transcript, response_text=long_line)
+
+    piped_output = _invoke_inspect_with_console(
+        "--workspace", str(tmp_path), "--response", force_terminal=False
+    )
+
+    assert long_line in piped_output.splitlines()
