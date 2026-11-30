@@ -1353,6 +1353,21 @@ def _build_tool_calls_table(
     return table
 
 
+def _echo_raw_text(text: str) -> None:
+    """Write text verbatim to stdout, without Rich markup or box borders."""
+    if not text:
+        return
+    typer.echo(text, nl=not text.endswith("\n"))
+
+
+def _print_panel_or_plain(body: str, *, title: str, border_style: str) -> None:
+    """Render a titled panel for terminals, or unboxed text when piped."""
+    if console.is_terminal:
+        console.print(Panel(Text(body), title=title, border_style=border_style))
+    else:
+        console.print(Text(body), soft_wrap=True)
+
+
 @app.command("inspect")
 def inspect_cmd(
     target: Annotated[
@@ -1416,6 +1431,13 @@ def inspect_cmd(
         bool,
         typer.Option("--json", help="Print the selected view as JSON."),
     ] = False,
+    raw_output: Annotated[
+        bool,
+        typer.Option(
+            "--raw",
+            help="Print raw unboxed text to stdout without headers or panel borders.",
+        ),
+    ] = False,
 ) -> None:
     """Explore thoughts, tool calls, and responses from a local transcript."""
     resolved_workspace = workspace.resolve()
@@ -1451,6 +1473,9 @@ def inspect_cmd(
         if json_output:
             typer.echo(json.dumps(tc, indent=2))
             return
+        if raw_output:
+            _echo_raw_text(extract_tool_output(tc))
+            return
         exit_code = extract_tool_exit_code(tc)
         exit_str = f" (exit {exit_code})" if exit_code is not None else ""
         dur = extract_tool_duration(tc)
@@ -1467,12 +1492,8 @@ def inspect_cmd(
         if tc.get("raw_input"):
             header += f"\nraw_input: {json.dumps(tc.get('raw_input'))}"
         body = f"{header}\n\n{output}" if output else header
-        console.print(
-            Panel(
-                Text(body),
-                title=f"Tool Call #{call_index}",
-                border_style="cyan",
-            )
+        _print_panel_or_plain(
+            body, title=f"Tool Call #{call_index}", border_style="cyan"
         )
         return
 
@@ -1501,14 +1522,27 @@ def inspect_cmd(
                 )
             )
             return
+        if raw_output:
+            if thought_hits:
+                _echo_raw_text("\n".join(f"{ln}: {txt}" for ln, txt in thought_hits))
+            if matched_calls:
+                console.print(
+                    _build_tool_calls_table(
+                        f"Tool Calls matching /{grep}/ ({len(matched_calls)})",
+                        matched_calls,
+                    )
+                )
+            if response_hits:
+                _echo_raw_text("\n".join(f"{ln}: {txt}" for ln, txt in response_hits))
+            if not (thought_hits or matched_calls or response_hits):
+                console.print(f"[dim]No matches for /{grep}/.[/dim]")
+            return
         console.print(f"[dim]Transcript:[/dim] {transcript_path}")
         if thought_hits:
-            console.print(
-                Panel(
-                    Text("\n".join(f"{ln}: {txt}" for ln, txt in thought_hits)),
-                    title=f"Thoughts matching /{grep}/ ({len(thought_hits)})",
-                    border_style="magenta",
-                )
+            _print_panel_or_plain(
+                "\n".join(f"{ln}: {txt}" for ln, txt in thought_hits),
+                title=f"Thoughts matching /{grep}/ ({len(thought_hits)})",
+                border_style="magenta",
             )
         if matched_calls:
             console.print(
@@ -1518,12 +1552,10 @@ def inspect_cmd(
                 )
             )
         if response_hits:
-            console.print(
-                Panel(
-                    Text("\n".join(f"{ln}: {txt}" for ln, txt in response_hits)),
-                    title=f"Response matching /{grep}/ ({len(response_hits)})",
-                    border_style="green",
-                )
+            _print_panel_or_plain(
+                "\n".join(f"{ln}: {txt}" for ln, txt in response_hits),
+                title=f"Response matching /{grep}/ ({len(response_hits)})",
+                border_style="green",
             )
         if not (thought_hits or matched_calls or response_hits):
             console.print(f"[dim]No matches for /{grep}/.[/dim]")
@@ -1540,24 +1572,29 @@ def inspect_cmd(
         typer.echo(json.dumps(payload, indent=2))
         return
 
+    if raw_output and (thoughts or response):
+        _echo_raw_text(
+            "\n\n".join(
+                part
+                for part in [
+                    thought_text if thoughts else "",
+                    response_text if response else "",
+                ]
+                if part
+            )
+        )
+        return
+
     console.print(f"[dim]Transcript:[/dim] {transcript_path}")
 
     if thoughts:
-        console.print(
-            Panel(
-                Text(thought_text or "(empty)"),
-                title="Thoughts",
-                border_style="magenta",
-            )
+        _print_panel_or_plain(
+            thought_text or "(empty)", title="Thoughts", border_style="magenta"
         )
 
     if response:
-        console.print(
-            Panel(
-                Text(response_text or "(empty)"),
-                title="Response",
-                border_style="green",
-            )
+        _print_panel_or_plain(
+            response_text or "(empty)", title="Response", border_style="green"
         )
 
     if calls or not (thoughts or response):
