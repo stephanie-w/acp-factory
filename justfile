@@ -125,27 +125,64 @@ docs-serve:
 acp-schema:
     {{ uv_run }} python -c 'import importlib.metadata, inspect, json, pathlib, pydantic, acp.schema as s; from pydantic.json_schema import models_json_schema; models = [(o, "validation") for _, o in inspect.getmembers(s, inspect.isclass) if issubclass(o, pydantic.BaseModel) and o.__module__ == "acp.schema"]; _, top = models_json_schema(models, title="Agent Client Protocol (acp.schema)"); top["x-agent-client-protocol-version"] = importlib.metadata.version("agent-client-protocol"); pathlib.Path("docs/acp-schema.json").write_text(json.dumps(top, indent=2) + "\n", encoding="utf-8")'
 
-# Launch up to `limit` actionable factory issues in parallel Herdr tabs (run inside Herdr)
-factory-herdr limit="3" label="factory:triage" *issues:
+# Launch up to `limit` admitted factory issues in parallel Herdr tabs (run inside Herdr)
+# Respects native `blockedBy` dependencies, oldest-first order, and at most 1 branch-contending (`build`/`review`) tab.
+factory-herdr limit="3" stage="" *issues:
     #!/usr/bin/env bash
     set -euo pipefail
     if [ "${HERDR_ENV:-}" != "1" ]; then
         echo "Error: run this recipe from inside a Herdr pane (HERDR_ENV=1)." >&2
         exit 1
     fi
+    targets=()
     if [ -n "{{ issues }}" ]; then
-        read -ra targets <<< "{{ issues }}"
+        read -ra raw_issues <<< "{{ issues }}"
+        for issue in "${raw_issues[@]}"; do
+            targets+=("${issue} ")
+        done
     else
-        mapfile -t targets < <(gh issue list --label "{{ label }}" --limit "{{ limit }}" --json number --jq '.[].number')
+        mapfile -t targets < <({{ uv_run }} python -c '
+    import asyncio, sys
+    from pathlib import Path
+    from acp_factory.config import FactoryConfig
+    from acp_factory.github import build_repo_admission, list_actionable_issues
+    from acp_factory.task import extract_repo_slug
+
+    limit = int(sys.argv[1])
+    stage_filter = sys.argv[2].removeprefix("factory:")
+
+    async def main() -> None:
+        cwd = Path(".")
+        cfg = FactoryConfig.discover(cwd, None)
+        tasks = await list_actionable_issues(cwd, include_branch_contending=True, config=cfg)
+        slug = next((s for t in tasks if (s := extract_repo_slug(t.url)) is not None), "")
+        adm = build_repo_admission(slug, tasks, config=cfg)
+        allowed_branch = set() if adm.has_pr_ready else {t.issue_number for t in adm.build_review_issues}
+        selected = []
+        for t in adm.actionable_issues:
+            st = t.stage_for_config(cfg) or ""
+            if cfg.is_branch_contending_stage(st) and t.issue_number not in allowed_branch:
+                continue
+            if stage_filter and st != stage_filter:
+                continue
+            selected.append((t.issue_number, st))
+        for num, st in selected[:limit]:
+            print(f"{num} {st}")
+
+    asyncio.run(main())
+    ' "{{ limit }}" "{{ stage }}")
     fi
     if [ "${#targets[@]}" -eq 0 ]; then
-        echo "No open issues found with label '{{ label }}'." >&2
+        stage_filter="{{ stage }}"
+        echo "No admitted actionable issues found${stage_filter:+ for stage '${stage_filter}'}." >&2
         exit 1
     fi
-    for issue in "${targets[@]}"; do
-        pane=$(herdr tab create --cwd "$PWD" --label "issue-#${issue}" --no-focus | jq -r '.result.root_pane.pane_id')
+    for entry in "${targets[@]}"; do
+        read -r issue issue_stage <<< "$entry"
+        tab_label="issue-#${issue}${issue_stage:+-$issue_stage}"
+        pane=$(herdr tab create --cwd "$PWD" --label "$tab_label" --no-focus | jq -r '.result.root_pane.pane_id')
         herdr pane run "$pane" "acp-factory issue ${issue}"
-        echo "Launched issue #${issue} in Herdr pane ${pane}"
+        echo "Launched issue #${issue}${issue_stage:+ ($issue_stage)} in Herdr pane ${pane}"
         sleep 2
     done
 
