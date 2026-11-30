@@ -9,7 +9,7 @@ import inspect
 import logging
 import sys
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 from types import TracebackType
@@ -34,7 +34,7 @@ from ..resources import (
 from ..resources import (
     resolve_skill_paths as resolve_skill_paths,
 )
-from .events import TurnEventTracker, TurnSummary
+from .events import TurnEventTracker, TurnSummary, extract_usage_metrics
 from .spawn import (
     AcptermProcessSpawner,
     ForkUnsupportedError,
@@ -48,6 +48,8 @@ console = Console(highlight=False)
 _BOOLEAN_TRUE_VALUES = frozenset({"true", "1", "yes", "on"})
 _BOOLEAN_FALSE_VALUES = frozenset({"false", "0", "no", "off"})
 
+CANCEL_GRACE_SECONDS: float = 5.0
+
 
 @dataclass
 class TurnResult:
@@ -55,6 +57,7 @@ class TurnResult:
 
     stop_reason: str
     summary: TurnSummary
+    budget_breach: str | None = None
 
 
 class FactoryACPClient:
@@ -560,10 +563,12 @@ class FactoryACPClient:
         self,
         prompt: str,
         *,
-        timeout: int | None = None,
+        timeout: float | None = None,
         resources: list[Path] | None = None,
+        budget_check: Callable[[int, float], str | None] | None = None,
+        cancel_grace_seconds: float = CANCEL_GRACE_SECONDS,
     ) -> TurnResult:
-        """Send a prompt in the active ACP session and stream updates via acpterm."""
+        """Send a prompt and cancel the in-flight turn on budget breach or timeout."""
         if self._agent is None:
             raise RuntimeError("FactoryACPClient has not been started.")
 
@@ -589,15 +594,131 @@ class FactoryACPClient:
 
         self.tracker.begin_turn(effective_prompt)
 
-        stop_reason = await asyncio.wait_for(
+        breach_reason: str | None = None
+        breach_event: asyncio.Event | None = None
+
+        def _on_usage(usage: dict[str, Any]) -> None:
+            nonlocal breach_reason
+            if budget_check is None or breach_reason is not None:
+                return
+            tokens, cost_usd = extract_usage_metrics(usage)
+            reason = budget_check(tokens, cost_usd)
+            if reason is not None:
+                breach_reason = reason
+                if breach_event is not None:
+                    breach_event.set()
+
+        if budget_check is not None:
+            breach_event = asyncio.Event()
+            self.tracker.set_usage_callback(_on_usage)
+
+        prompt_task = asyncio.create_task(
             self._agent.send_prompt(
                 effective_prompt,
                 resources=turn_resources or None,
-            ),
-            timeout=effective_timeout,
+            )
         )
-        summary = self.tracker.end_turn(stop_reason or "end_turn")
-        return TurnResult(stop_reason=stop_reason or "end_turn", summary=summary)
+        breach_task = (
+            asyncio.create_task(breach_event.wait())
+            if breach_event is not None
+            else None
+        )
+        waiters = {prompt_task}
+        if breach_task is not None:
+            waiters.add(breach_task)
+
+        try:
+            try:
+                done, _ = await asyncio.wait(
+                    waiters,
+                    timeout=effective_timeout,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+            except asyncio.CancelledError:
+                await self._cancel_waiter(breach_task)
+                if not prompt_task.done():
+                    prompt_task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError, Exception):
+                        await prompt_task
+                raise
+
+            if prompt_task in done:
+                await self._cancel_waiter(breach_task)
+                stop_reason = prompt_task.result()
+                summary = self.tracker.end_turn(stop_reason or "end_turn")
+                return TurnResult(
+                    stop_reason=stop_reason or "end_turn", summary=summary
+                )
+
+            await self._cancel_waiter(breach_task)
+
+            if breach_reason is not None:
+                stop_reason = await self._cancel_in_flight(
+                    prompt_task, grace_seconds=cancel_grace_seconds
+                )
+                summary = self.tracker.end_turn(stop_reason or "cancelled")
+                return TurnResult(
+                    stop_reason=stop_reason or "cancelled",
+                    summary=summary,
+                    budget_breach=breach_reason,
+                )
+
+            await self._cancel_in_flight(
+                prompt_task, grace_seconds=cancel_grace_seconds
+            )
+            self.tracker.end_turn("cancelled")
+            raise TimeoutError(f"Timed out after {effective_timeout}s")
+        finally:
+            self.tracker.set_usage_callback(None)
+
+    @staticmethod
+    async def _cancel_waiter(task: asyncio.Task[Any] | None) -> None:
+        """Cancel and reap a helper waiter that is no longer needed."""
+        if task is not None and not task.done():
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await task
+
+    async def cancel(self) -> bool:
+        """Ask the connected agent to cancel the current turn via ACP ``session/cancel``."""
+        agent = self._agent
+        if agent is None:
+            return False
+        cancel_method = getattr(agent, "cancel", None)
+        if not callable(cancel_method):
+            return False
+        await cancel_method()
+        return True
+
+    async def _cancel_in_flight(
+        self, prompt_task: asyncio.Task[str | None], *, grace_seconds: float
+    ) -> str:
+        """Cancel the in-flight prompt, falling back to task cancellation after a grace window."""
+        try:
+            await self.cancel()
+        except Exception as exc:
+            logger.debug("ACP session cancellation failed: %s", exc)
+
+        if prompt_task.done():
+            return self._completed_stop_reason(prompt_task)
+
+        done, _ = await asyncio.wait({prompt_task}, timeout=grace_seconds)
+        if prompt_task in done:
+            return self._completed_stop_reason(prompt_task)
+
+        # Cancelling the pending send_request task emits JSON-RPC $/cancel_request.
+        prompt_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError, Exception):
+            await prompt_task
+        return "cancelled"
+
+    @staticmethod
+    def _completed_stop_reason(prompt_task: asyncio.Task[str | None]) -> str:
+        """Return a finished turn's stop reason, defaulting to cancelled on failure."""
+        try:
+            return prompt_task.result() or "cancelled"
+        except (asyncio.CancelledError, Exception):
+            return "cancelled"
 
     async def stop(self) -> None:
         """Cleanly close the ACP session and terminate the agent subprocess."""

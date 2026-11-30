@@ -91,8 +91,8 @@ Because a fleet target repository's own `.factory/config.toml` can add `keep_env
 
 ## 5. Budget & Retry Caps (`config.py`, `runner/loop.py`)
 
-- **Budget caps (`[budget]`):** `max_tokens_per_run`, `max_cost_usd`, and `max_turns` are checked after every turn via `check_usage_cap()`. Breaching a cap stops the run and escalates the issue to `factory:needs-human`.
-- **Retry & timeout limits:** `[retry].max_attempts`, `max_review_rounds`, and `[agent].timeout` bound self-healing loops and stuck turns.
+- **Budget caps (`[budget]`):** `max_tokens_per_run`, `max_cost_usd`, and `max_turns` are enforced per run. `max_turns` is checked before dispatching a turn; token and cost caps are also evaluated on every streamed `usage_update`, so a runaway turn is cancelled in flight (ACP `session/cancel`, falling back to `$/cancel_request` after a grace window) instead of spending until it finishes naturally. Breaching a cap stops the run and escalates the issue to `factory:needs-human`.
+- **Retry & timeout limits:** `[retry].max_attempts`, `max_review_rounds`, and `[agent].timeout` bound self-healing loops and stuck turns. A turn timeout sends the same ACP `session/cancel` (with `$/cancel_request` fallback) and preserves the partial transcript before the agent subprocess is stopped.
 
 ---
 

@@ -272,144 +272,181 @@ async def _run_session_loop(
                 workspace=active_cwd,
             )
 
-            for attempt in range(1, effective_max_attempts + 1):
-                # Pre-turn budget check: halt before dispatching another turn once the
-                # run's agent turn cap has been reached (no further agent turns run).
-                turn_breach = check_turn_cap(outcome.turns_used, config.budget)
-                if turn_breach is not None:
-                    outcome.failure_reason = turn_breach
-                    outcome.budget_breached = True
-                    break
-
-                outcome.attempts_used = attempt
-                ui.show_attempt_banner(
-                    attempt, effective_max_attempts, context=context_tag
-                )
-
-                with ui.agent_turn_status(enabled=not verbose):
-                    turn_res = await acp_client.send_prompt(
-                        prompt, timeout=agent_config.timeout
-                    )
-                outcome.last_response_text = turn_res.summary.response_text
-                if ui.quiet and outcome.last_response_text.strip():
-                    ui.show_response_preview(outcome.last_response_text)
-
-                # Post-turn accumulation: fold this turn's usage into both the
-                # per-session totals and the shared run/issue totals used for
-                # budget enforcement.
-                outcome.turns_used += 1
-                outcome.usage.turns += 1
-                outcome.usage.tokens += turn_res.summary.tokens
-                outcome.usage.cost_usd += turn_res.summary.cost_usd
-                run_usage.turns += 1
-                run_usage.tokens += turn_res.summary.tokens
-                run_usage.cost_usd += turn_res.summary.cost_usd
-                cumulative_usage.turns += 1
-                cumulative_usage.tokens += turn_res.summary.tokens
-                cumulative_usage.cost_usd += turn_res.summary.cost_usd
-
-                usage_breach = check_usage_cap(
-                    run_usage.tokens, run_usage.cost_usd, config.budget
-                )
-                if usage_breach is not None:
-                    outcome.failure_reason = usage_breach
-                    outcome.budget_breached = True
-                    break
-
-                if not checks:
-                    if not outcome.last_response_text.strip():
-                        outcome.failure_reason = EMPTY_OUTPUT_FAILURE_REASON
-                        logger.error(outcome.failure_reason)
+            try:
+                for attempt in range(1, effective_max_attempts + 1):
+                    # Pre-turn budget check: halt before dispatching another turn once the
+                    # run's agent turn cap has been reached (no further agent turns run).
+                    turn_breach = check_turn_cap(outcome.turns_used, config.budget)
+                    if turn_breach is not None:
+                        outcome.failure_reason = turn_breach
+                        outcome.budget_breached = True
                         break
-                    outcome.succeeded = True
-                    break
 
-                ui.show_phase_banner(
-                    f"Validation Checks (Attempt {attempt}/{effective_max_attempts})",
-                    style="cyan",
-                )
-                with tempfile.TemporaryDirectory(
-                    prefix=f"acp-factory-{run_id}-attempt-{attempt}-"
-                ) as resp_tmp_dir:
-                    resp_file = Path(resp_tmp_dir) / "response.md"
-                    resp_file.write_text(outcome.last_response_text, encoding="utf-8")
-                    check_env = dict(config.env)
-                    check_env.update(check_env_extra or {})
-                    check_env.update(
-                        {
-                            "FACTORY_RUN_ID": run_id,
-                            "FACTORY_RESPONSE_FILE": str(resp_file),
-                        }
-                    )
-                    if config.active_stage:
-                        check_env["FACTORY_STAGE"] = config.active_stage
-                    if resolved_res_dir is not None:
-                        skills_dir = (
-                            resolved_res_dir / "skills"
-                            if (resolved_res_dir / "skills").is_dir()
-                            else resolved_res_dir
-                        )
-                        check_env["FACTORY_SKILLS_DIR"] = str(skills_dir.resolve())
-                        check_env["FACTORY_BUNDLED_SKILLS_DIR"] = str(
-                            skills_dir.resolve()
-                        )
-
-                    all_passed, results = await run_checks_sequential(
-                        checks,
-                        active_cwd,
-                        acp_client=acp_client,
-                        config_dir=config.config_dir,
-                        resources_dir=resolved_res_dir,
-                        resource_dirs=resolved_res_dirs,
-                        discover_apm_resources=effective_discover,
-                        max_output_lines=config.retry.max_output_lines,
-                        spill_dir=spill_dir,
-                        on_check_complete=ui.show_check_result,
-                        extra_env=check_env,
-                        strip_env=config.strip_env or None,
-                        keep_env=config.keep_env or None,
+                    outcome.attempts_used = attempt
+                    ui.show_attempt_banner(
+                        attempt, effective_max_attempts, context=context_tag
                     )
 
-                outcome.check_history.append(results)
+                    budget_check: Callable[[int, float], str | None] | None = None
+                    if (
+                        config.budget.max_tokens_per_run is not None
+                        or config.budget.max_cost_usd is not None
+                    ):
+                        base_tokens = run_usage.tokens
+                        base_cost_usd = run_usage.cost_usd
 
-                if all_passed:
-                    outcome.succeeded = True
-                    break
+                        def _mid_turn_budget_check(
+                            turn_tokens: int,
+                            turn_cost_usd: float,
+                            *,
+                            _base_tokens: int = base_tokens,
+                            _base_cost_usd: float = base_cost_usd,
+                        ) -> str | None:
+                            return check_usage_cap(
+                                _base_tokens + turn_tokens,
+                                _base_cost_usd + turn_cost_usd,
+                                config.budget,
+                            )
 
-                failed = results[-1]
-                if failed.status == "stop":
+                        budget_check = _mid_turn_budget_check
+
+                    with ui.agent_turn_status(enabled=not verbose):
+                        if budget_check is None:
+                            turn_res = await acp_client.send_prompt(
+                                prompt, timeout=agent_config.timeout
+                            )
+                        else:
+                            turn_res = await acp_client.send_prompt(
+                                prompt,
+                                timeout=agent_config.timeout,
+                                budget_check=budget_check,
+                            )
+                    outcome.last_response_text = turn_res.summary.response_text
+                    if ui.quiet and outcome.last_response_text.strip():
+                        ui.show_response_preview(outcome.last_response_text)
+
+                    # Post-turn accumulation: fold this turn's usage into both the
+                    # per-session totals and the shared run/issue totals used for
+                    # budget enforcement.
+                    outcome.turns_used += 1
+                    outcome.usage.turns += 1
+                    outcome.usage.tokens += turn_res.summary.tokens
+                    outcome.usage.cost_usd += turn_res.summary.cost_usd
+                    run_usage.turns += 1
+                    run_usage.tokens += turn_res.summary.tokens
+                    run_usage.cost_usd += turn_res.summary.cost_usd
+                    cumulative_usage.turns += 1
+                    cumulative_usage.tokens += turn_res.summary.tokens
+                    cumulative_usage.cost_usd += turn_res.summary.cost_usd
+
+                    usage_breach = getattr(
+                        turn_res, "budget_breach", None
+                    ) or check_usage_cap(
+                        run_usage.tokens, run_usage.cost_usd, config.budget
+                    )
+                    if usage_breach is not None:
+                        outcome.failure_reason = usage_breach
+                        outcome.budget_breached = True
+                        break
+
+                    if not checks:
+                        if not outcome.last_response_text.strip():
+                            outcome.failure_reason = EMPTY_OUTPUT_FAILURE_REASON
+                            logger.error(outcome.failure_reason)
+                            break
+                        outcome.succeeded = True
+                        break
+
+                    ui.show_phase_banner(
+                        f"Validation Checks (Attempt {attempt}/{effective_max_attempts})",
+                        style="cyan",
+                    )
+                    with tempfile.TemporaryDirectory(
+                        prefix=f"acp-factory-{run_id}-attempt-{attempt}-"
+                    ) as resp_tmp_dir:
+                        resp_file = Path(resp_tmp_dir) / "response.md"
+                        resp_file.write_text(
+                            outcome.last_response_text, encoding="utf-8"
+                        )
+                        check_env = dict(config.env)
+                        check_env.update(check_env_extra or {})
+                        check_env.update(
+                            {
+                                "FACTORY_RUN_ID": run_id,
+                                "FACTORY_RESPONSE_FILE": str(resp_file),
+                            }
+                        )
+                        if config.active_stage:
+                            check_env["FACTORY_STAGE"] = config.active_stage
+                        if resolved_res_dir is not None:
+                            skills_dir = (
+                                resolved_res_dir / "skills"
+                                if (resolved_res_dir / "skills").is_dir()
+                                else resolved_res_dir
+                            )
+                            check_env["FACTORY_SKILLS_DIR"] = str(skills_dir.resolve())
+                            check_env["FACTORY_BUNDLED_SKILLS_DIR"] = str(
+                                skills_dir.resolve()
+                            )
+
+                        all_passed, results = await run_checks_sequential(
+                            checks,
+                            active_cwd,
+                            acp_client=acp_client,
+                            config_dir=config.config_dir,
+                            resources_dir=resolved_res_dir,
+                            resource_dirs=resolved_res_dirs,
+                            discover_apm_resources=effective_discover,
+                            max_output_lines=config.retry.max_output_lines,
+                            spill_dir=spill_dir,
+                            on_check_complete=ui.show_check_result,
+                            extra_env=check_env,
+                            strip_env=config.strip_env or None,
+                            keep_env=config.keep_env or None,
+                        )
+
+                    outcome.check_history.append(results)
+
+                    if all_passed:
+                        outcome.succeeded = True
+                        break
+
+                    failed = results[-1]
+                    if failed.status == "stop":
+                        outcome.failure_reason = (
+                            f"Check '{failed.name}' returned unrecoverable STOP status "
+                            f"(exit {failed.exit_code}) on attempt {attempt}"
+                        )
+                        break
+
                     outcome.failure_reason = (
-                        f"Check '{failed.name}' returned unrecoverable STOP status "
-                        f"(exit {failed.exit_code}) on attempt {attempt}"
+                        f"Check '{failed.name}' failed on attempt {attempt}"
                     )
-                    break
+                    if attempt < effective_max_attempts:
+                        prompt = build_retry_prompt(
+                            session_task,
+                            attempt=attempt + 1,
+                            max_attempts=effective_max_attempts,
+                            check_results=results,
+                            captured_response=outcome.last_response_text,
+                        )
 
-                outcome.failure_reason = (
-                    f"Check '{failed.name}' failed on attempt {attempt}"
-                )
-                if attempt < effective_max_attempts:
-                    prompt = build_retry_prompt(
-                        session_task,
-                        attempt=attempt + 1,
-                        max_attempts=effective_max_attempts,
-                        check_results=results,
-                        captured_response=outcome.last_response_text,
-                    )
-
-            outcome.turn_transcripts = [
-                turn.transcript_markdown for turn in acp_client.tracker.history
-            ]
-            outcome.turn_summaries = [
-                turn.to_dict() for turn in acp_client.tracker.history
-            ]
-            outcome.turn_condensed = [
-                turn.to_condensed_dict() for turn in acp_client.tracker.history
-            ]
-            # Resolve the title before the client context closes and the agent
-            # shuts down; agents may finalize session titles after the last turn.
-            title_getter = getattr(acp_client, "get_session_title", None)
-            if callable(title_getter):
-                outcome.session_title = await title_getter()
+                # Resolve the title before the client context closes and the
+                # agent shuts down; agents may finalize session titles after
+                # the last turn.
+                title_getter = getattr(acp_client, "get_session_title", None)
+                if callable(title_getter):
+                    outcome.session_title = await title_getter()
+            finally:
+                outcome.turn_transcripts = [
+                    turn.transcript_markdown for turn in acp_client.tracker.history
+                ]
+                outcome.turn_summaries = [
+                    turn.to_dict() for turn in acp_client.tracker.history
+                ]
+                outcome.turn_condensed = [
+                    turn.to_condensed_dict() for turn in acp_client.tracker.history
+                ]
             if export_transcript and outcome.turn_transcripts:
                 export_path = export_transcript.resolve()
                 export_path.parent.mkdir(parents=True, exist_ok=True)
