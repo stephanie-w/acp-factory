@@ -7,7 +7,7 @@ import json
 import os
 import re
 import shlex
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -18,6 +18,7 @@ from .task import (
     clean_spec_block,
     extract_pr_description_section,
     extract_pr_review_section,
+    extract_repo_slug,
     render_issue_body,
     render_pr_body_with_managed_sections,
     render_pr_body_with_review,
@@ -25,6 +26,8 @@ from .task import (
     strip_pr_review_section,
 )
 from .verdict import StageVerdict
+
+ISSUE_JSON_FIELDS = "number,title,state,body,labels,comments,url,blockedBy"
 
 
 @dataclass
@@ -91,19 +94,68 @@ async def fetch_issue(
         "view",
         str(issue_number),
         "--json",
-        "number,title,state,body,labels,comments,url",
+        ISSUE_JSON_FIELDS,
     ]
     if repo_slug:
         cmd.extend(["--repo", repo_slug])
     out = await run_gh(cmd, cwd=cwd)
     data = json.loads(out)
-    task = TaskContext.from_gh_json(data)
+    task = TaskContext.from_gh_json(data, repo_slug=repo_slug)
     try:
         await _merge_open_pr_feedback(task, cwd, repo_slug=repo_slug)
     except (GitHubError, json.JSONDecodeError):
         # PR feedback is best-effort: issues without a pushed branch or PR must still load.
         pass
     return task
+
+
+async def hydrate_blocker_states(
+    tasks: Sequence[TaskContext],
+    cwd: Path,
+    *,
+    repo_slug: str | None = None,
+) -> dict[tuple[str | None, int], str]:
+    """Resolve unknown blocker states with read-only `gh issue view` lookups.
+
+    Blockers whose state is already known (native payloads or in-batch tasks) are
+    skipped, so an entirely-known batch performs zero `gh` calls. A failed or
+    malformed lookup for one blocker omits that key so callers treat it as
+    unresolved instead of failing the whole batch.
+    """
+    task_keys: set[tuple[str | None, int]] = set()
+    for task in tasks:
+        task_keys.add((extract_repo_slug(task.url), task.issue_number))
+        task_keys.add((None, task.issue_number))
+
+    pending: list[tuple[str | None, int]] = []
+    seen: set[tuple[str | None, int]] = set()
+    for task in tasks:
+        for blocker in task.blocked_by:
+            if blocker.state is not None:
+                continue
+            key = blocker.canonical_key
+            if key in task_keys or key in seen:
+                continue
+            seen.add(key)
+            pending.append(key)
+
+    states: dict[tuple[str | None, int], str] = {}
+    for target_repo, issue_number in pending:
+        cmd = ["issue", "view", str(issue_number), "--json", "state"]
+        lookup_repo = target_repo or repo_slug
+        if lookup_repo:
+            cmd.extend(["--repo", lookup_repo])
+        try:
+            out = await run_gh(cmd, cwd=cwd)
+            data = json.loads(out) if out else {}
+        except (GitHubError, json.JSONDecodeError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        state = data.get("state")
+        if isinstance(state, str) and state.strip():
+            states[(target_repo, issue_number)] = state.strip().upper()
+    return states
 
 
 async def _merge_open_pr_feedback(
@@ -178,7 +230,7 @@ async def _list_issues_with_worktrees(
         "--limit",
         str(limit),
         "--json",
-        "number,title,state,body,labels,comments,url",
+        ISSUE_JSON_FIELDS,
     ]
     if repo_slug:
         cmd.extend(["--repo", repo_slug])
@@ -190,7 +242,7 @@ async def _list_issues_with_worktrees(
     tasks: list[TaskContext] = []
     seen_numbers: set[int] = set()
     for item in items:
-        task = TaskContext.from_gh_json(item)
+        task = TaskContext.from_gh_json(item, repo_slug=repo_slug)
         if include(task):
             tasks.append(task)
             seen_numbers.add(task.issue_number)
@@ -434,13 +486,7 @@ def _extract_pr_number(pr_url: str | None) -> str | None:
 
 def _extract_repo_slug(url: str) -> str | None:
     """Extract `owner/repo` from a GitHub issue URL (`https://github.com/owner/repo/issues/1`)."""
-    if "github.com/" not in url:
-        return None
-    tail = url.split("github.com/", 1)[1].strip("/")
-    parts = tail.split("/")
-    if len(parts) >= 2 and parts[0] and parts[1]:
-        return f"{parts[0]}/{parts[1]}"
-    return None
+    return extract_repo_slug(url)
 
 
 async def ensure_label_exists(
