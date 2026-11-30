@@ -7,7 +7,7 @@ import re
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any
 
 from pydantic import BaseModel, Field, field_validator
 
@@ -125,15 +125,6 @@ def _neutralize_prose_hash_refs(text: str) -> str:
 def _mask_code_blocks(text: str) -> str:
     """Replace content inside markdown code fences with spaces to preserve character offsets."""
     return _CODE_BLOCK_RE.sub(lambda m: " " * len(m.group(0)), text)
-
-
-_INLINE_CODE_RE = re.compile(r"`+[^`\n]*?`+")
-
-
-def _mask_code_spans(text: str) -> str:
-    """Mask fenced and inline code so documentation examples cannot become blockers."""
-    masked = _mask_code_blocks(text)
-    return _INLINE_CODE_RE.sub(lambda m: " " * len(m.group(0)), masked)
 
 
 def _remove_unfenced_matches(pattern: re.Pattern[str], text: str) -> str:
@@ -490,7 +481,6 @@ class IssueBlocker(BaseModel):
     state: str | None = None
     title: str = ""
     url: str = ""
-    source: Literal["native", "body", "both"] = "native"
 
     @field_validator("repo_slug")
     @classmethod
@@ -548,67 +538,11 @@ def extract_repo_slug(url: str) -> str | None:
     return None
 
 
-_BLOCKER_PREFIX_RE = re.compile(
-    r"^\s*(?:[-+*]\s+(?:\[[ xX]\]\s+)?)?(?:\*\*)?\s*"
-    r"(?:blocked[\s-]?by|depends[\s-]?on)\s*\**\s*:\s*",
-    re.IGNORECASE,
-)
-
-_BLOCKER_REF_RE = re.compile(
-    r"https?://(?:www\.)?github\.com/"
-    r"(?P<uowner>[\w.-]+)/(?P<urepo>[\w.-]+)/issues/(?P<unumber>\d+)"
-    r"|(?:(?P<owner>[\w.-]+)/(?P<repo>[\w.-]+))?#(?P<number>\d+)",
-    re.IGNORECASE,
-)
-
-
 def _normalized_repo_slug(repo_slug: str | None) -> str | None:
     if not isinstance(repo_slug, str):
         return None
     normalized = repo_slug.strip().lower()
     return normalized or None
-
-
-def parse_body_blockers(
-    body: str, *, default_repo_slug: str | None = None
-) -> list[IssueBlocker]:
-    """Parse explicit `Blocked by:` / `Depends on:` references from an issue body.
-
-    Code fences and inline code are ignored so documentation examples do not
-    register as dependencies. Same-repo `#N` references use `default_repo_slug`;
-    `owner/repo#N` and GitHub issue URLs are normalized to the same canonical form.
-    """
-    if not body:
-        return []
-    fallback_slug = _normalized_repo_slug(default_repo_slug)
-    masked = _mask_code_spans(body)
-    blockers: list[IssueBlocker] = []
-    seen: set[tuple[str | None, int]] = set()
-    for line in masked.splitlines():
-        marker = _BLOCKER_PREFIX_RE.match(line)
-        if marker is None:
-            continue
-        for ref in _BLOCKER_REF_RE.finditer(line, marker.end()):
-            owner = ref.group("uowner") or ref.group("owner")
-            repo = ref.group("urepo") or ref.group("repo")
-            number = int(ref.group("unumber") or ref.group("number"))
-            if number <= 0:
-                continue
-            repo_slug = (
-                _normalized_repo_slug(f"{owner}/{repo}")
-                if owner and repo
-                else fallback_slug
-            )
-            blocker = IssueBlocker(
-                issue_number=number,
-                repo_slug=repo_slug,
-                source="body",
-            )
-            if blocker.canonical_key in seen:
-                continue
-            seen.add(blocker.canonical_key)
-            blockers.append(blocker)
-    return blockers
 
 
 def _repo_slug_from_node(node: dict[str, Any]) -> str | None:
@@ -653,6 +587,7 @@ def _parse_native_blockers(
         return []
 
     blockers: list[IssueBlocker] = []
+    seen: set[tuple[str | None, int]] = set()
     for node in nodes:
         if not isinstance(node, dict):
             continue
@@ -665,42 +600,13 @@ def _parse_native_blockers(
             state=node.get("state") if isinstance(node.get("state"), str) else None,
             title=str(node.get("title") or ""),
             url=str(node.get("url") or ""),
-            source="native",
         )
-        if blocker.canonical_key == (task_repo_slug, issue_number):
+        key = blocker.canonical_key
+        if key == (task_repo_slug, issue_number) or key in seen:
             continue
+        seen.add(key)
         blockers.append(blocker)
     return blockers
-
-
-def _merge_blockers(
-    native: Sequence[IssueBlocker],
-    body: Sequence[IssueBlocker],
-    *,
-    task_repo_slug: str | None,
-    issue_number: int,
-) -> list[IssueBlocker]:
-    """Merge native and body blockers by canonical key, keeping first-seen order."""
-    self_key = (task_repo_slug, issue_number)
-    merged: dict[tuple[str | None, int], IssueBlocker] = {}
-    order: list[tuple[str | None, int]] = []
-    for blocker in native:
-        key = blocker.canonical_key
-        if key == self_key or key in merged:
-            continue
-        merged[key] = blocker
-        order.append(key)
-    for blocker in body:
-        key = blocker.canonical_key
-        if key == self_key:
-            continue
-        existing = merged.get(key)
-        if existing is None:
-            merged[key] = blocker
-            order.append(key)
-        else:
-            merged[key] = existing.model_copy(update={"source": "both"})
-    return [merged[key] for key in order]
 
 
 def resolve_open_blockers(
@@ -830,15 +736,8 @@ class TaskContext(BaseModel):
                 )
             )
 
-        native_blockers = _parse_native_blockers(
+        blocked_by = _parse_native_blockers(
             data, task_repo_slug=task_repo_slug, issue_number=number
-        )
-        body_blockers = parse_body_blockers(orig_body, default_repo_slug=task_repo_slug)
-        blocked_by = _merge_blockers(
-            native_blockers,
-            body_blockers,
-            task_repo_slug=task_repo_slug,
-            issue_number=number,
         )
 
         return cls(

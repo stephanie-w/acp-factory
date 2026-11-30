@@ -1425,10 +1425,6 @@ def test_next_blocker_skips_to_unblocked_issue(
             "acp_factory.cli.list_actionable_issues",
             new=AsyncMock(return_value=tasks),
         ),
-        patch(
-            "acp_factory.cli.hydrate_blocker_states",
-            new=AsyncMock(return_value={}),
-        ),
         patch("acp_factory.cli.run_issue_stage", new=run_stage),
     ):
         result = CliRunner().invoke(app, ["next", "--workspace", str(tmp_path), *args])
@@ -1455,10 +1451,6 @@ def test_next_blocker_reports_all_blocked_without_running(tmp_path: Path) -> Non
             "acp_factory.cli.list_actionable_issues",
             new=AsyncMock(return_value=[blocked]),
         ),
-        patch(
-            "acp_factory.cli.hydrate_blocker_states",
-            new=AsyncMock(return_value={}),
-        ),
         patch("acp_factory.cli.run_issue_stage", new=run_stage),
     ):
         result = CliRunner().invoke(app, ["next", "--workspace", str(tmp_path)])
@@ -1484,10 +1476,6 @@ def test_next_cycle_warns_and_skips(tmp_path: Path) -> None:
         patch(
             "acp_factory.cli.list_actionable_issues",
             new=AsyncMock(return_value=tasks),
-        ),
-        patch(
-            "acp_factory.cli.hydrate_blocker_states",
-            new=AsyncMock(return_value={}),
         ),
         patch("acp_factory.cli.run_issue_stage", new=run_stage),
     ):
@@ -1528,10 +1516,6 @@ async def test_run_fleet_next_blocker_skips_prep_issue(tmp_path: Path) -> None:
             "acp_factory.runner.loop.list_actionable_issues",
             new=AsyncMock(return_value=tasks),
         ),
-        patch(
-            "acp_factory.runner.loop.hydrate_blocker_states",
-            new=AsyncMock(return_value={}),
-        ),
         patch("acp_factory.runner.loop.run_issue_stage", new=run_stage),
     ):
         results = await run_fleet_next(cfg)
@@ -1571,10 +1555,6 @@ async def test_run_fleet_next_blocker_skips_build_issue(tmp_path: Path) -> None:
             new=AsyncMock(return_value=tasks),
         ),
         patch(
-            "acp_factory.runner.loop.hydrate_blocker_states",
-            new=AsyncMock(return_value={}),
-        ),
-        patch(
             "acp_factory.runner.loop.detect_default_branch",
             new=AsyncMock(return_value="main"),
         ),
@@ -1606,10 +1586,6 @@ async def test_run_fleet_next_cycle_surfaces_admission(tmp_path: Path) -> None:
         patch(
             "acp_factory.runner.loop.list_actionable_issues",
             new=AsyncMock(return_value=tasks),
-        ),
-        patch(
-            "acp_factory.runner.loop.hydrate_blocker_states",
-            new=AsyncMock(return_value={}),
         ),
         patch("acp_factory.runner.loop.run_issue_stage", new=run_stage),
     ):

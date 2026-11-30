@@ -16,7 +16,6 @@ from ..github import (
     build_issue_pr_body,
     build_repo_admission,
     fetch_issue,
-    hydrate_blocker_states,
     list_actionable_issues,
     list_all_factory_issues,
     push_and_create_or_update_pr,
@@ -192,10 +191,7 @@ async def run_issue_stage(
 
     if not force and not caps.orchestrator_only and task.blocked_by:
         gh_repo_slug = repo_slug or extract_repo_slug(task.url)
-        known_states = await hydrate_blocker_states(
-            [task], resolved_workspace, repo_slug=gh_repo_slug
-        )
-        unresolved = resolve_open_blockers([task], known_states=known_states).get(
+        unresolved = resolve_open_blockers([task]).get(
             (extract_repo_slug(task.url), task.issue_number), []
         )
         if unresolved:
@@ -894,9 +890,6 @@ async def _advance_fleet_repo(
             tasks,
             max_active_branches_per_repo=max_branches,
             config=config,
-            known_blocker_states=await hydrate_blocker_states(
-                tasks, checkout, repo_slug=repo_slug
-            ),
         )
         result.admission = admission
 
@@ -1016,9 +1009,9 @@ async def collect_fleet_status(
     """Return per-repository issue and admission snapshots for `status --fleet`.
 
     Lists issues via `gh --repo` without cloning/fetching; only scans `.worktrees/` when
-    a local checkout already exists (read-only command). Blocker states are hydrated and
-    a `RepoAdmission` is attached per repository so `status` can surface open blockers
-    and dependency cycles.
+    a local checkout already exists (read-only command). Native `blockedBy` states feed
+    a `RepoAdmission` attached per repository so `status` can surface open blockers and
+    dependency cycles.
     """
     config = config.with_fleet_overlay()
     repos = _fleet_repos(config)
@@ -1043,14 +1036,7 @@ async def collect_fleet_status(
                 scan_worktrees=scan_worktrees,
                 limit=limit,
             )
-            admission = build_repo_admission(
-                repo_slug,
-                tasks,
-                config=config,
-                known_blocker_states=await hydrate_blocker_states(
-                    tasks, cwd, repo_slug=repo_slug
-                ),
-            )
+            admission = build_repo_admission(repo_slug, tasks, config=config)
         except Exception as exc:
             error = f"{type(exc).__name__}: {exc}"
         out.append(

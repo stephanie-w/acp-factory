@@ -15,7 +15,6 @@ import pytest
 from acp_factory.github import (
     GitHubError,
     fetch_issue,
-    hydrate_blocker_states,
     run_gh,
 )
 from acp_factory.runner.checks import parse_review_verdict_status
@@ -42,7 +41,6 @@ from acp_factory.task import (
     extract_factory_findings,
     format_blocker_ref,
     format_task_prompt_context,
-    parse_body_blockers,
     parse_factory_meta,
     render_attribution_banner,
     render_issue_body,
@@ -2709,22 +2707,18 @@ def test_native_blocked_by_parses_same_and_cross_repo_blockers() -> None:
 
     task = TaskContext.from_gh_json(payload, repo_slug="Acme/API")
 
-    assert [
-        (b.canonical_key, b.state, b.title, b.url, b.source) for b in task.blocked_by
-    ] == [
+    assert [(b.canonical_key, b.state, b.title, b.url) for b in task.blocked_by] == [
         (
             ("acme/api", 7),
             "OPEN",
             "Same repo blocker",
             "https://github.com/Acme/API/issues/7",
-            "native",
         ),
         (
             ("other/lib", 9),
             "CLOSED",
             "Cross repo blocker",
             "https://github.com/Other/Lib/issues/9",
-            "native",
         ),
     ]
 
@@ -2751,69 +2745,48 @@ def test_native_blocked_by_falls_back_to_repository_and_skips_malformed() -> Non
 
     task = TaskContext.from_gh_json(payload, repo_slug="acme/api")
 
-    assert [(b.ref, b.repo_slug, b.source) for b in task.blocked_by] == [
-        ("other/lib#5", "other/lib", "native"),
-        ("acme/api#9", "acme/api", "native"),
+    assert [(b.ref, b.repo_slug) for b in task.blocked_by] == [
+        ("other/lib#5", "other/lib"),
+        ("acme/api#9", "acme/api"),
     ]
 
 
 @pytest.mark.parametrize(
-    ("body", "expected_refs"),
+    "body",
     [
-        ("Blocked by: #102", ["acme/api#102"]),
-        ("Depends on: owner/repo#60", ["owner/repo#60"]),
-        (
-            "Blocked by: #1, owner/repo#2 and https://github.com/x/y/issues/3",
-            ["acme/api#1", "owner/repo#2", "x/y#3"],
-        ),
-        ("- [ ] **Blocked by:** #5", ["acme/api#5"]),
-        ("  * Depends-on: Other/Lib#7", ["other/lib#7"]),
-        ("Blocked by: #1 #1 and #1", ["acme/api#1"]),
-        ("", []),
-        ("No dependency marker here: #9", []),
+        "Blocked by: #102",
+        "Depends on: owner/repo#60",
+        "Blocked by: #1, owner/repo#2 and https://github.com/x/y/issues/3",
+        "- [ ] **Blocked by:** #5\n  * Depends-on: Other/Lib#7",
+        "",
+        "No dependency marker here: #9",
     ],
     ids=[
         "same-repo",
         "cross-repo",
         "multi-ref",
-        "checkbox-bold",
-        "bullet-dash-form",
-        "dedupe",
+        "checkbox-bold-bullet",
         "empty",
         "no-marker",
     ],
 )
-def test_body_blockers_parse_and_normalize(body: str, expected_refs: list[str]) -> None:
-    blockers = parse_body_blockers(body, default_repo_slug="Acme/API")
-
-    assert [b.ref for b in blockers] == expected_refs
-    assert all(b.source == "body" and b.state is None for b in blockers)
-
-
-def test_body_blockers_ignore_code_fences_inline_code_and_factory_block() -> None:
-    original = "\n".join(
-        [
-            "Blocked by: #2",
-            "```",
-            "Blocked by: #3",
-            "```",
-            "Use `Blocked by: #4` as a documentation example.",
-            "Blocked by: #42",
-        ]
-    )
+def test_body_blocker_text_is_ignored_without_native_links(body: str) -> None:
+    """AC-1: free-text blockers never become dependencies; only native links do."""
     payload = {
         "number": 42,
         "title": "Add category filter",
         "url": "https://github.com/acme/api/issues/42",
-        "body": render_issue_body(original, "Blocked by: #5"),
+        "body": render_issue_body(body, "Blocked by: #5\nDepends on: #6"),
+        "blockedBy": {"nodes": [], "totalCount": 0},
     }
 
-    task = TaskContext.from_gh_json(payload)
+    task = TaskContext.from_gh_json(payload, repo_slug="acme/api")
 
-    assert [b.ref for b in task.blocked_by] == ["acme/api#2"]
+    assert task.blocked_by == []
 
 
-def test_merge_native_and_body_blockers_deduplicates_and_preserves_metadata() -> None:
+def test_native_blocked_by_ignores_body_marker_text() -> None:
+    """AC-1: body markers are ignored even when native blockers are present."""
     payload = {
         "number": 42,
         "title": "Add category filter",
@@ -2822,24 +2795,60 @@ def test_merge_native_and_body_blockers_deduplicates_and_preserves_metadata() ->
         "blockedBy": {
             "nodes": [
                 {
-                    "number": 7,
+                    "number": 9,
                     "state": "OPEN",
                     "title": "Native title",
-                    "url": "https://github.com/acme/api/issues/7",
+                    "url": "https://github.com/acme/api/issues/9",
                 }
             ]
         },
     }
 
-    task = TaskContext.from_gh_json(payload)
+    task = TaskContext.from_gh_json(payload, repo_slug="acme/api")
 
-    assert [b.ref for b in task.blocked_by] == ["acme/api#7", "other/lib#8"]
-    merged = task.blocked_by[0]
-    assert merged.source == "both"
-    assert merged.state == "OPEN"
-    assert merged.title == "Native title"
-    assert merged.url == "https://github.com/acme/api/issues/7"
-    assert task.blocked_by[1].source == "body"
+    assert [b.ref for b in task.blocked_by] == ["acme/api#9"]
+    blocker = task.blocked_by[0]
+    assert blocker.state == "OPEN"
+    assert blocker.title == "Native title"
+
+
+def test_native_blocked_by_deduplicates_nodes_in_first_seen_order() -> None:
+    """AC-1: repeated native nodes collapse to the first occurrence."""
+    payload = {
+        "number": 42,
+        "title": "Add category filter",
+        "url": "https://github.com/acme/api/issues/42",
+        "body": "",
+        "blockedBy": {
+            "nodes": [
+                {
+                    "number": 7,
+                    "state": "OPEN",
+                    "title": "First",
+                    "url": "https://github.com/acme/api/issues/7",
+                },
+                {
+                    "number": 8,
+                    "state": "CLOSED",
+                    "title": "Second",
+                    "url": "https://github.com/acme/api/issues/8",
+                },
+                {
+                    "number": 7,
+                    "state": "CLOSED",
+                    "title": "Duplicate",
+                    "url": "https://github.com/acme/api/issues/7",
+                },
+            ]
+        },
+    }
+
+    task = TaskContext.from_gh_json(payload, repo_slug="acme/api")
+
+    assert [(b.ref, b.state, b.title) for b in task.blocked_by] == [
+        ("acme/api#7", "OPEN", "First"),
+        ("acme/api#8", "CLOSED", "Second"),
+    ]
 
 
 def test_resolve_open_blockers_uses_batch_and_known_states_without_mutation() -> None:
@@ -2910,161 +2919,6 @@ def test_resolve_open_blockers_does_not_borrow_cross_repo_number_states() -> Non
     assert blockers[0].state is None
 
 
-async def test_hydrate_blocker_states_makes_zero_calls_when_known(
-    tmp_path: Path,
-) -> None:
-    tasks = [
-        TaskContext(
-            issue_number=1,
-            title="",
-            url="https://github.com/acme/api/issues/1",
-            blocked_by=[
-                IssueBlocker(issue_number=2, repo_slug="acme/api", state="OPEN")
-            ],
-        )
-    ]
-
-    with patch(
-        "acp_factory.github.run_gh",
-        new=AsyncMock(side_effect=AssertionError("unexpected gh call")),
-    ):
-        states = await hydrate_blocker_states(tasks, tmp_path, repo_slug="acme/api")
-
-    assert states == {}
-
-
-async def test_hydrate_blocker_states_queries_each_unknown_blocker_once(
-    tmp_path: Path,
-) -> None:
-    tasks = [
-        TaskContext(
-            issue_number=1,
-            title="",
-            url="https://github.com/acme/api/issues/1",
-            blocked_by=[
-                IssueBlocker(issue_number=10, repo_slug="acme/api"),
-                IssueBlocker(issue_number=11, repo_slug="other/lib"),
-            ],
-        ),
-        TaskContext(
-            issue_number=2,
-            title="",
-            url="https://github.com/acme/api/issues/2",
-            blocked_by=[IssueBlocker(issue_number=10, repo_slug="acme/api")],
-        ),
-        TaskContext(
-            issue_number=3,
-            title="",
-            url="https://github.com/acme/api/issues/3",
-            blocked_by=[IssueBlocker(issue_number=5)],
-        ),
-    ]
-    commands: list[list[str]] = []
-
-    async def fake_run_gh(
-        args: list[str],
-        cwd: Path,
-        *,
-        input_text: str | None = None,
-        timeout: float | None = None,
-    ) -> str:
-        commands.append(args)
-        number = int(args[2])
-        if number == 10:
-            return json.dumps({"state": "closed"})
-        return json.dumps({"state": "open"})
-
-    with patch("acp_factory.github.run_gh", new=AsyncMock(side_effect=fake_run_gh)):
-        states = await hydrate_blocker_states(tasks, tmp_path, repo_slug="acme/api")
-
-    assert states == {
-        ("acme/api", 10): "CLOSED",
-        ("other/lib", 11): "OPEN",
-        (None, 5): "OPEN",
-    }
-    assert commands == [
-        ["issue", "view", "10", "--json", "state", "--repo", "acme/api"],
-        ["issue", "view", "11", "--json", "state", "--repo", "other/lib"],
-        ["issue", "view", "5", "--json", "state", "--repo", "acme/api"],
-    ]
-
-
-async def test_hydrate_blocker_states_omits_failed_and_malformed_lookups(
-    tmp_path: Path,
-) -> None:
-    tasks = [
-        TaskContext(
-            issue_number=1,
-            title="",
-            url="https://github.com/acme/api/issues/1",
-            blocked_by=[
-                IssueBlocker(issue_number=20, repo_slug="acme/api"),
-                IssueBlocker(issue_number=21, repo_slug="acme/api"),
-                IssueBlocker(issue_number=22, repo_slug="acme/api"),
-            ],
-        )
-    ]
-
-    async def fake_run_gh(
-        args: list[str],
-        cwd: Path,
-        *,
-        input_text: str | None = None,
-        timeout: float | None = None,
-    ) -> str:
-        number = int(args[2])
-        if number == 20:
-            raise GitHubError("issue not found")
-        if number == 21:
-            return "not json"
-        return json.dumps({"state": "closed"})
-
-    with patch("acp_factory.github.run_gh", new=AsyncMock(side_effect=fake_run_gh)):
-        states = await hydrate_blocker_states(tasks, tmp_path, repo_slug="acme/api")
-
-    assert states == {("acme/api", 22): "CLOSED"}
-
-
-async def test_hydrate_blocker_states_caps_lookups(tmp_path: Path) -> None:
-    tasks = [
-        TaskContext(
-            issue_number=1,
-            title="",
-            url="https://github.com/acme/api/issues/1",
-            blocked_by=[
-                IssueBlocker(issue_number=number, repo_slug="acme/api")
-                for number in range(10, 14)
-            ],
-        )
-    ]
-    commands: list[list[str]] = []
-
-    async def fake_run_gh(
-        args: list[str],
-        cwd: Path,
-        *,
-        input_text: str | None = None,
-        timeout: float | None = None,
-    ) -> str:
-        commands.append(args)
-        return json.dumps({"state": "open"})
-
-    with patch("acp_factory.github.run_gh", new=AsyncMock(side_effect=fake_run_gh)):
-        states = await hydrate_blocker_states(
-            tasks, tmp_path, repo_slug="acme/api", max_lookups=2
-        )
-
-    assert [args[2] for args in commands] == ["10", "11"]
-    assert states == {("acme/api", 10): "OPEN", ("acme/api", 11): "OPEN"}
-
-
-async def test_hydrate_blocker_states_rejects_negative_max_lookups(
-    tmp_path: Path,
-) -> None:
-    with pytest.raises(ValueError, match="max_lookups"):
-        await hydrate_blocker_states([], tmp_path, max_lookups=-1)
-
-
 @pytest.mark.parametrize(
     ("repo_slug", "current_repo_slug", "expected"),
     [
@@ -3117,32 +2971,34 @@ async def test_run_issue_stage_rejects_open_blocker_without_force(
     mock_run.assert_not_awaited()
 
 
-async def test_run_issue_stage_rejects_hydrated_cross_repo_blocker(
+async def test_run_issue_stage_rejects_native_cross_repo_blocker_without_gh_calls(
     tmp_path: Path,
 ) -> None:
+    """AC-2: native cross-repo `OPEN` state gates the stage with zero extra gh calls."""
     task = TaskContext(
         issue_number=51,
         title="Blocked by another repo",
         url="https://github.com/acme/api/issues/51",
         labels=[LABEL_SPEC],
-        blocked_by=[IssueBlocker(issue_number=7, repo_slug="other/lib")],
+        blocked_by=[IssueBlocker(issue_number=7, repo_slug="other/lib", state="OPEN")],
     )
 
     with (
-        patch("acp_factory.runner.loop.fetch_issue", new=AsyncMock(return_value=task)),
         patch(
-            "acp_factory.runner.loop.hydrate_blocker_states",
-            new=AsyncMock(return_value={("other/lib", 7): "OPEN"}),
-        ) as mock_hydrate,
+            "acp_factory.runner.loop.fetch_issue", new=AsyncMock(return_value=task)
+        ) as mock_fetch,
+        patch(
+            "acp_factory.github.run_gh",
+            new=AsyncMock(side_effect=AssertionError("unexpected gh call")),
+        ),
         patch("acp_factory.runner.loop.run_factory", new=AsyncMock()) as mock_run,
     ):
         with pytest.raises(ValueError) as excinfo:
             await run_issue_stage(tmp_path, 51, offline=True)
 
     assert "other/lib#7" in str(excinfo.value)
+    mock_fetch.assert_awaited_once()
     mock_run.assert_not_awaited()
-    assert mock_hydrate.await_args is not None
-    assert mock_hydrate.await_args.kwargs["repo_slug"] == "acme/api"
 
 
 async def test_run_issue_stage_allows_closed_blocker(tmp_path: Path) -> None:
@@ -3199,10 +3055,6 @@ async def test_run_issue_stage_force_bypasses_open_blocker(tmp_path: Path) -> No
     with (
         patch("acp_factory.runner.loop.fetch_issue", new=AsyncMock(return_value=task)),
         patch(
-            "acp_factory.runner.loop.hydrate_blocker_states",
-            new=AsyncMock(side_effect=AssertionError("guard must be bypassed")),
-        ),
-        patch(
             "acp_factory.runner.loop.run_factory",
             new=AsyncMock(return_value=fake_outcome),
         ) as mock_run,
@@ -3226,10 +3078,6 @@ async def test_run_issue_stage_done_exempt_from_open_blocker(tmp_path: Path) -> 
 
     with (
         patch("acp_factory.runner.loop.fetch_issue", new=AsyncMock(return_value=task)),
-        patch(
-            "acp_factory.runner.loop.hydrate_blocker_states",
-            new=AsyncMock(side_effect=AssertionError("done must be exempt")),
-        ),
         patch(
             "acp_factory.runner.loop.WorktreeManager.remove_issue_worktree",
             new=AsyncMock(return_value=True),

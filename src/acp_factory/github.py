@@ -31,12 +31,7 @@ from .verdict import StageVerdict
 
 ISSUE_JSON_FIELDS = "number,title,state,body,labels,comments,url,blockedBy"
 
-# Body markers are attacker-influenceable, so bound how many blocker lookups a
-# single hydration batch may spawn and how long each `gh` call may run.
-MAX_BLOCKER_STATE_LOOKUPS = 100
-BLOCKER_STATE_LOOKUP_TIMEOUT_SECONDS = 30.0
-
-# Blocker edges are attacker-influenceable too, so cycle detection caps its
+# Blocker edges are attacker-influenceable, so cycle detection caps its
 # traversal instead of enumerating every elementary cycle on a dense graph.
 MAX_DEPENDENCY_CYCLES = 100
 MAX_CYCLE_SEARCH_STEPS = 10_000
@@ -133,63 +128,6 @@ async def fetch_issue(
         # PR feedback is best-effort: issues without a pushed branch or PR must still load.
         pass
     return task
-
-
-async def hydrate_blocker_states(
-    tasks: Sequence[TaskContext],
-    cwd: Path,
-    *,
-    repo_slug: str | None = None,
-    max_lookups: int = MAX_BLOCKER_STATE_LOOKUPS,
-) -> dict[tuple[str | None, int], str]:
-    """Resolve unknown blocker states with read-only `gh issue view` lookups.
-
-    Blockers whose state is already known (native payloads or in-batch tasks) are
-    skipped, so an entirely-known batch performs zero `gh` calls. A failed or
-    malformed lookup for one blocker omits that key so callers treat it as
-    unresolved instead of failing the whole batch. `max_lookups` bounds the
-    subprocesses spawned for attacker-influenceable cross-repo markers; lookups
-    beyond the cap stay unresolved rather than being guessed.
-    """
-    if max_lookups < 0:
-        raise ValueError("max_lookups must be non-negative")
-
-    task_keys: set[tuple[str | None, int]] = set()
-    for task in tasks:
-        task_keys.add((extract_repo_slug(task.url), task.issue_number))
-        task_keys.add((None, task.issue_number))
-
-    pending: list[tuple[str | None, int]] = []
-    seen: set[tuple[str | None, int]] = set()
-    for task in tasks:
-        for blocker in task.blocked_by:
-            if blocker.state is not None:
-                continue
-            key = blocker.canonical_key
-            if key in task_keys or key in seen:
-                continue
-            seen.add(key)
-            pending.append(key)
-
-    states: dict[tuple[str | None, int], str] = {}
-    for target_repo, issue_number in pending[:max_lookups]:
-        cmd = ["issue", "view", str(issue_number), "--json", "state"]
-        lookup_repo = target_repo or repo_slug
-        if lookup_repo:
-            cmd.extend(["--repo", lookup_repo])
-        try:
-            out = await run_gh(
-                cmd, cwd=cwd, timeout=BLOCKER_STATE_LOOKUP_TIMEOUT_SECONDS
-            )
-            data = json.loads(out) if out else {}
-        except (GitHubError, json.JSONDecodeError):
-            continue
-        if not isinstance(data, dict):
-            continue
-        state = data.get("state")
-        if isinstance(state, str) and state.strip():
-            states[(target_repo, issue_number)] = state.strip().upper()
-    return states
 
 
 async def _merge_open_pr_feedback(
