@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock, patch
 import pytest
 
 from acp_factory.config import FactoryConfig
-from acp_factory.github import build_repo_admission
+from acp_factory.github import MAX_DEPENDENCY_CYCLES, build_repo_admission
 from acp_factory.runner.orchestrator import FactoryRunOutcome
 from acp_factory.runner.worktree import (
     detect_default_branch,
@@ -1241,10 +1241,11 @@ def test_build_repo_admission_blocker_preserves_branch_slot() -> None:
 
 
 def test_build_repo_admission_blocker_retains_pr_ready() -> None:
-    """AC-1: pr-ready gate issues stay in pr_ready_issues even when blocked."""
+    """AC-1: pr-ready gate issues stay in pr_ready_issues and never consume the branch slot."""
     pr_ready = _blocked_task(
         10,
         LABEL_PR_READY,
+        LABEL_BUILD,
         blockers=[IssueBlocker(issue_number=9, repo_slug="acme/repo", state="OPEN")],
     )
     build = _blocked_task(11, LABEL_BUILD)
@@ -1252,7 +1253,9 @@ def test_build_repo_admission_blocker_retains_pr_ready() -> None:
 
     assert [t.issue_number for t in admission.pr_ready_issues] == [10]
     assert admission.has_pr_ready is True
+    assert [t.issue_number for t in admission.actionable_issues] == [11]
     assert [t.issue_number for t in admission.build_review_issues] == [11]
+    assert [b.task.issue_number for b in admission.blocked_issues] == [10]
 
 
 def test_build_repo_admission_blocker_exempts_done() -> None:
@@ -1360,6 +1363,21 @@ def test_build_repo_admission_cycle_closed_edge_not_reported() -> None:
     assert admission.dependency_cycles == []
     assert [t.issue_number for t in admission.actionable_issues] == [11]
     assert [b.task.issue_number for b in admission.blocked_issues] == [10]
+
+
+def test_build_repo_admission_cycle_detection_bounded_on_dense_graph() -> None:
+    """AC-3: dense blocker graphs cap cycle reporting instead of enumerating every path."""
+    numbers = list(range(1, 10))
+    tasks = [
+        _cycle_task(number, [other for other in numbers if other != number])
+        for number in numbers
+    ]
+    admission = build_repo_admission("acme/repo", tasks)
+
+    assert admission.dependency_cycles
+    assert len(admission.dependency_cycles) <= MAX_DEPENDENCY_CYCLES
+    assert admission.actionable_issues == []
+    assert {b.task.issue_number for b in admission.blocked_issues} == set(numbers)
 
 
 def _outcome() -> FactoryRunOutcome:

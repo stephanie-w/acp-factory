@@ -36,6 +36,12 @@ ISSUE_JSON_FIELDS = "number,title,state,body,labels,comments,url,blockedBy"
 MAX_BLOCKER_STATE_LOOKUPS = 100
 BLOCKER_STATE_LOOKUP_TIMEOUT_SECONDS = 30.0
 
+# Blocker edges are attacker-influenceable too, so cycle detection caps its
+# traversal instead of enumerating every elementary cycle on a dense graph.
+MAX_DEPENDENCY_CYCLES = 100
+MAX_CYCLE_SEARCH_STEPS = 10_000
+MAX_CYCLE_LENGTH = 100
+
 
 @dataclass
 class DryRunPlan:
@@ -382,10 +388,14 @@ def detect_blocker_cycles(
 ) -> list[list[str]]:
     """Return canonicalized dependency cycles among the batch's unresolved blocker edges.
 
-    Only edges whose target is also present in `tasks` are walked, so detection is a
-    bounded in-memory graph traversal with no extra `gh` calls. Resolved (`CLOSED`)
-    blockers are absent from `unresolved_blockers` and therefore cannot create
-    false-positive cycles.
+    Only edges whose target is also present in `tasks` are walked, so detection needs
+    no extra `gh` calls. Resolved (`CLOSED`) blockers are absent from
+    `unresolved_blockers` and therefore cannot create false-positive cycles.
+
+    Because blocker edges derive from attacker-influenceable issue content, the
+    traversal is capped by `MAX_CYCLE_SEARCH_STEPS`, `MAX_CYCLE_LENGTH`, and
+    `MAX_DEPENDENCY_CYCLES`. Cyclic issues remain excluded from admission even when
+    reporting truncates early; only the reported path list may be incomplete.
     """
     default_slug = _normalize_repo_slug(default_repo_slug)
     node_keys: dict[tuple[str | None, int], str] = {}
@@ -393,7 +403,7 @@ def detect_blocker_cycles(
         slug = _normalize_repo_slug(extract_repo_slug(task.url)) or default_slug
         node_keys[(slug, task.issue_number)] = _cycle_node_ref(slug, task.issue_number)
 
-    adjacency: dict[str, set[str]] = {ref: set() for ref in node_keys.values()}
+    adjacency: dict[str, list[str]] = {ref: [] for ref in node_keys.values()}
     for task in tasks:
         task_slug = _normalize_repo_slug(extract_repo_slug(task.url))
         slug = task_slug or default_slug
@@ -404,19 +414,36 @@ def detect_blocker_cycles(
             target_slug = _normalize_repo_slug(blocker.repo_slug) or default_slug
             if (target_slug, blocker.issue_number) not in node_keys:
                 continue
-            adjacency[source].add(_cycle_node_ref(target_slug, blocker.issue_number))
+            adjacency[source].append(_cycle_node_ref(target_slug, blocker.issue_number))
+    for node, neighbors in adjacency.items():
+        adjacency[node] = sorted(set(neighbors))
 
     # Enumerating from the smallest member keeps each elementary cycle to a single
     # traversal and avoids unbounded revisits of shared nodes.
     cycles: set[tuple[str, ...]] = set()
+    steps = 0
+    truncated = False
     for start in sorted(adjacency):
+        if truncated:
+            break
         stack: list[tuple[str, list[str]]] = [(start, [start])]
-        while stack:
+        while stack and not truncated:
             node, path = stack.pop()
             for neighbor in adjacency[node]:
+                steps += 1
+                if (
+                    steps > MAX_CYCLE_SEARCH_STEPS
+                    or len(cycles) >= MAX_DEPENDENCY_CYCLES
+                ):
+                    truncated = True
+                    break
                 if neighbor == start:
                     cycles.add(tuple(_canonicalize_cycle(path)))
-                elif neighbor > start and neighbor not in path:
+                elif (
+                    neighbor > start
+                    and neighbor not in path
+                    and len(path) < MAX_CYCLE_LENGTH
+                ):
                     stack.append((neighbor, [*path, neighbor]))
     return [list(cycle) for cycle in sorted(cycles)]
 

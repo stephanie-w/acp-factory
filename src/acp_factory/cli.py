@@ -14,6 +14,7 @@ from rich.text import Text
 
 from .config import FactoryConfig
 from .github import (
+    RepoAdmission,
     build_repo_admission,
     hydrate_blocker_states,
     list_actionable_issues,
@@ -642,6 +643,15 @@ def review_cmd(
     raise typer.Exit(code=outcome.exit_code)
 
 
+def _print_cycle_warnings(admission: RepoAdmission) -> None:
+    """Print one yellow warning line per dependency cycle detected during admission."""
+    for cycle in admission.dependency_cycles:
+        console.print(
+            "[bold yellow]⚠ Dependency cycle detected: "
+            f"{' -> '.join(cycle)}[/bold yellow]"
+        )
+
+
 @app.command("next")
 def next_cmd(
     ctx: typer.Context,
@@ -765,11 +775,7 @@ def next_cmd(
             exit_code = 0
             for res in results:
                 if res.admission is not None:
-                    for cycle in res.admission.dependency_cycles:
-                        console.print(
-                            "[bold yellow]⚠ Dependency cycle detected: "
-                            f"{' -> '.join(cycle)}[/bold yellow]"
-                        )
+                    _print_cycle_warnings(res.admission)
                 if res.error:
                     console.print(
                         f"[bold red]✗ {res.repo_slug}[/bold red]: {res.error}"
@@ -806,11 +812,7 @@ def next_cmd(
                 tasks, resolved_workspace, repo_slug=repo_slug or None
             ),
         )
-        for cycle in admission.dependency_cycles:
-            console.print(
-                "[bold yellow]⚠ Dependency cycle detected: "
-                f"{' -> '.join(cycle)}[/bold yellow]"
-            )
+        _print_cycle_warnings(admission)
         if not admission.actionable_issues:
             if admission.blocked_issues:
                 details = "; ".join(
