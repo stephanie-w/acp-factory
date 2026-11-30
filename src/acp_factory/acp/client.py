@@ -721,10 +721,14 @@ class FactoryACPClient:
             return "cancelled"
 
     async def stop(self) -> None:
-        """Cleanly close the ACP session and terminate the agent subprocess."""
+        """Close and delete the ACP session, then terminate the agent subprocess."""
         if self._agent is not None:
             with contextlib.suppress(Exception):
                 await self._agent.close_session()
+            # Agents without session/delete advertise no capability and no-op here,
+            # so unsupported backends keep tearing down cleanly.
+            with contextlib.suppress(Exception):
+                await self._agent.delete_session()
             with contextlib.suppress(Exception):
                 await self._agent.stop()
             self._agent = None
