@@ -22,6 +22,7 @@ from acp_factory.runner.artifacts import (
 )
 from acp_factory.runner.checks import CheckResult
 from acp_factory.runner.orchestrator import run_factory
+from acp_factory.runner.redact import REDACTED_PLACEHOLDER
 
 RUN_ID = "run-1"
 
@@ -91,17 +92,23 @@ def _persist(
     branches: list[BranchArtifacts] | None = None,
     usage: UsageTotals | None = None,
     turn_transcripts: list[str] | None = None,
+    turn_summaries: list[dict[str, Any]] | None = None,
+    turn_condensed: list[dict[str, Any]] | None = None,
     check_history: list[list[CheckResult]] | None = None,
+    setup_logs: list[str] | None = None,
     last_response_text: str = "",
+    stage: str = "review",
 ) -> Path:
-    config = FactoryConfig(runs_dir=str(tmp_path / "runs"), active_stage="review")
+    config = FactoryConfig(runs_dir=str(tmp_path / "runs"), active_stage=stage)
     return RunArtifactStore(tmp_path, config).persist(
         RUN_ID,
         succeeded=True,
         attempts_used=1,
         total_duration=0.5,
-        setup_logs=[],
+        setup_logs=setup_logs or [],
         turn_transcripts=turn_transcripts or [],
+        turn_summaries=turn_summaries,
+        turn_condensed=turn_condensed,
         check_history=check_history or [],
         failure_reason=None,
         usage=usage,
@@ -330,6 +337,153 @@ def test_non_branched_run_keeps_flat_layout_and_omits_lineage(tmp_path: Path) ->
     assert "prime" not in meta
     assert "branches" not in meta
     assert meta["usage"]["total_tokens"] == 10
+
+
+def test_persist_redacts_standard_attempt_report_and_setup_artifacts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """AC-4: flat runs persist no plaintext env secrets or tokens."""
+    secret = "env-secret-value-123"
+    token = f"ghp_{'a' * 24}"
+    monkeypatch.setenv("FACTORY_REDACT_TEST_TOKEN", secret)
+    run_dir = _persist(
+        tmp_path,
+        turn_transcripts=[f"transcript {secret} {token}"],
+        turn_summaries=[{"text": f"summary {secret}"}],
+        turn_condensed=[{"text": f"condensed {token}"}],
+        check_history=[
+            [_check("lint", f"check {secret} Authorization: Bearer {token}")]
+        ],
+        setup_logs=[f"setup {secret}"],
+        last_response_text=f"## Review\nFound {secret}\n\nSTATUS: ACCEPTED",
+    )
+
+    for path in run_dir.rglob("*"):
+        if path.is_file():
+            text = path.read_text(encoding="utf-8")
+            assert secret not in text
+            assert token not in text
+    redacted_files = [
+        run_dir / "attempt-1" / "transcript.md",
+        run_dir / "attempt-1" / "transcript.json",
+        run_dir / "attempt-1" / "transcript.summary.json",
+        run_dir / "attempt-1" / "check-1-lint.log",
+        run_dir / "setup.log",
+        run_dir / "report.md",
+    ]
+    for path in redacted_files:
+        assert REDACTED_PLACEHOLDER in path.read_text(encoding="utf-8")
+    for name in ("transcript.json", "transcript.summary.json"):
+        json.loads((run_dir / "attempt-1" / name).read_text(encoding="utf-8"))
+
+
+def test_persist_redacts_prime_and_branch_session_artifacts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """AC-4: prime and branched sessions redact every persisted session file."""
+    secret = "branched-secret-value-123"
+    monkeypatch.setenv("BRANCH_API_KEY", secret)
+    prime = _prime(transcripts=[f"prime {secret}"])
+    branches = [
+        _branch(
+            "security-auditor",
+            transcripts=[f"branch {secret}"],
+            checks=[[_check("audit", f"audit {secret}")]],
+        )
+    ]
+
+    run_dir = _persist(tmp_path, prime=prime, branches=branches)
+
+    paths = [
+        run_dir / "prime" / "attempt-1" / "transcript.md",
+        run_dir / "security-auditor" / "attempt-1" / "transcript.md",
+        run_dir / "security-auditor" / "attempt-1" / "check-1-audit.log",
+    ]
+    for path in paths:
+        text = path.read_text(encoding="utf-8")
+        assert secret not in text
+        assert REDACTED_PLACEHOLDER in text
+
+
+def test_persist_redacts_implementation_notes_and_pointer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """AC-4: build notes and their latest pointer contain only redacted text."""
+    secret = "build-secret-value-123"
+    monkeypatch.setenv("BUILD_PASSWORD", secret)
+    run_dir = _persist(
+        tmp_path,
+        stage="build",
+        last_response_text=(
+            f"### Implementation Summary\n\nCredential: {secret}\n\nSTATUS: DONE"
+        ),
+    )
+
+    notes = (run_dir / "implementation-notes.md").read_text(encoding="utf-8")
+    pointer = (run_dir.parent / "latest-build-notes.md").read_text(encoding="utf-8")
+    assert secret not in notes
+    assert secret not in pointer
+    assert REDACTED_PLACEHOLDER in notes
+
+
+async def test_run_factory_export_transcript_redacts_secrets(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """AC-5: exported transcripts match the redacted on-disk transcript."""
+    monkeypatch.setenv("FACTORY_RUNS_DIR", str(tmp_path / "runs"))
+    secret = "export-secret-value-123"
+    token = f"sk-{'b' * 24}"
+    monkeypatch.setenv("EXPORT_TEST_SECRET", secret)
+
+    class Agent:
+        def __init__(self, recorder: Any) -> None:
+            self._recorder = recorder
+            self.session_id = "session-1"
+
+        async def start(
+            self, *, fork_from: str | None = None, **_kwargs: object
+        ) -> None:
+            _ = fork_from
+
+        async def send_prompt(self, prompt: str, *, resources: object = None) -> str:
+            _ = prompt, resources
+            self._recorder.add_message(f"secret {secret} token {token}")
+            return "end_turn"
+
+        async def close_session(self) -> None:
+            pass
+
+        async def stop(self) -> None:
+            pass
+
+    class Spawner:
+        def resolve_command(self, agent_cfg: AgentConfig) -> list[str]:
+            _ = agent_cfg
+            return ["fake-agent"]
+
+        def create_agent(self, **kwargs: Any) -> Any:
+            return Agent(kwargs["transcript_recorder"])
+
+        def build_env(self, spec: SpawnSpec) -> dict[str, str]:
+            _ = spec
+            return {}
+
+        async def start(self, agent: Any, spec: SpawnSpec) -> SpawnHandshake:
+            await agent.start(fork_from=spec.fork_from)
+            return SpawnHandshake()
+
+    config = FactoryConfig(task="Export the transcript.", active_stage="review")
+    export_path = tmp_path / "export.md"
+
+    outcome = await run_factory(
+        config, tmp_path, spawner=Spawner(), export_transcript=export_path
+    )
+
+    exported = export_path.read_text(encoding="utf-8")
+    assert outcome.run_dir is not None
+    assert secret not in exported
+    assert token not in exported
+    assert REDACTED_PLACEHOLDER in exported
 
 
 async def test_run_factory_persists_branch_lineage_and_aggregated_usage(

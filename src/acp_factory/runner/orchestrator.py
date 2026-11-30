@@ -35,6 +35,7 @@ from .prompts import (
     check_turn_cap,
     check_usage_cap,
 )
+from .redact import redact_secrets
 from .worktree import WorktreeError, WorktreeManager, get_head_sha
 
 logger = logging.getLogger(__name__)
@@ -466,7 +467,9 @@ async def _run_session_loop(
                     f"# Factory Run Transcript (Attempt {i})\n\n{md}"
                     for i, md in enumerate(outcome.turn_transcripts, start=1)
                 ]
-                export_path.write_text("\n\n---\n\n".join(sections), encoding="utf-8")
+                export_path.write_text(
+                    redact_secrets("\n\n---\n\n".join(sections)), encoding="utf-8"
+                )
     except TimeoutError as exc:
         outcome.failure_reason = (
             f"ACP agent turn timed out after {agent_config.timeout}s ({exc})"
