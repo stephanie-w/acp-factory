@@ -95,6 +95,15 @@ Not all stages contend on `main`. `acp-factory next --fleet` applies a **stage-a
 4. **Per-Repo Error Isolation**:
    - Each repository pass runs inside an isolated exception boundary; failures are logged in the fleet summary table without aborting subsequent repositories.
 
+#### Blocker-Gated Admission Across All Runnable Stages
+
+Admission is also gated on dependency blockers, not just branch contention:
+
+- Any issue with at least one `OPEN` or unresolved blocker (same-repo or cross-repo, from native `blockedBy` links or `Blocked by:` / `Depends on:` body markers) is withheld from **every** runnable stage (`triage`, `spec`, `build`, `review`, and custom flows). Read-only stages therefore never run against a `main` that is missing their prerequisites.
+- Only an explicit `CLOSED` state resolves a blocker. Eligibility is derived statelessly from live/hydrated blocker states, so once all prerequisites merge the dependent issue becomes runnable automatically with no label edits.
+- Withheld issues are reported on `RepoAdmission.blocked_issues` alongside the unresolved `IssueBlocker` references, and branch slots are sliced **after** filtering so a blocked lower-numbered issue cannot starve the next unblocked `build`/`review` issue. `publish_pr` gate labels (e.g. `factory:pr-ready`) are always retained in `pr_ready_issues` so branch-slot accounting stays accurate, while orchestrator-only cleanup stages (e.g. `done`) remain exempt.
+- Dependency cycles (e.g. `#10 -> #11 -> #10`) among the admission batch are detected without hanging and canonicalized on `RepoAdmission.dependency_cycles`. Cyclic issues stay blocked, a warning is printed, and the command still exits `0` so unrelated unblocked issues and repositories continue to advance.
+
 ---
 
 ### 2.4 Stateless Delta-Focused Review Rounds, Finding Replacement & 3-Round Circuit Breaker

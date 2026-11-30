@@ -13,7 +13,12 @@ from rich.table import Table
 from rich.text import Text
 
 from .config import FactoryConfig
-from .github import list_actionable_issues, list_all_factory_issues
+from .github import (
+    build_repo_admission,
+    hydrate_blocker_states,
+    list_actionable_issues,
+    list_all_factory_issues,
+)
 from .history import list_fleet_run_history, list_run_history
 from .inspect import (
     compute_runs_stats,
@@ -35,7 +40,7 @@ from .runner.worktree import (
     ensure_workspace_git_sync,
     resolve_main_repo_root,
 )
-from .task import TaskContext
+from .task import TaskContext, extract_repo_slug
 from .ui.display import FactoryDisplay, console
 
 app = typer.Typer(
@@ -759,6 +764,12 @@ def next_cmd(
                 return 0
             exit_code = 0
             for res in results:
+                if res.admission is not None:
+                    for cycle in res.admission.dependency_cycles:
+                        console.print(
+                            "[bold yellow]⚠ Dependency cycle detected: "
+                            f"{' -> '.join(cycle)}[/bold yellow]"
+                        )
                 if res.error:
                     console.print(
                         f"[bold red]✗ {res.repo_slug}[/bold red]: {res.error}"
@@ -779,12 +790,48 @@ def next_cmd(
             )
             return 0
 
+        repo_slug = next(
+            (
+                slug
+                for task in tasks
+                if (slug := extract_repo_slug(task.url)) is not None
+            ),
+            "",
+        )
+        admission = build_repo_admission(
+            repo_slug,
+            tasks,
+            config=base_cfg,
+            known_blocker_states=await hydrate_blocker_states(
+                tasks, resolved_workspace, repo_slug=repo_slug or None
+            ),
+        )
+        for cycle in admission.dependency_cycles:
+            console.print(
+                "[bold yellow]⚠ Dependency cycle detected: "
+                f"{' -> '.join(cycle)}[/bold yellow]"
+            )
+        if not admission.actionable_issues:
+            if admission.blocked_issues:
+                details = "; ".join(
+                    f"#{blocked.task.issue_number} "
+                    f"({', '.join(b.ref for b in blocked.blockers)})"
+                    for blocked in admission.blocked_issues
+                )
+                console.print(
+                    "[yellow]"
+                    f"{len(admission.blocked_issues)} actionable issue(s) blocked "
+                    f"by open prerequisites: {details}"
+                    "[/yellow]"
+                )
+            return 0
+
         if limit is not None:
-            targets = tasks[:limit]
+            targets = admission.actionable_issues[:limit]
         elif all_issues:
-            targets = tasks
+            targets = admission.actionable_issues
         else:
-            targets = tasks[:1]
+            targets = admission.actionable_issues[:1]
 
         exit_code = 0
         for t in targets:

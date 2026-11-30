@@ -16,9 +16,12 @@ from acp_factory.runner.worktree import (
 )
 from acp_factory.task import (
     LABEL_BUILD,
+    LABEL_COMPLETED,
+    LABEL_DONE,
     LABEL_PR_READY,
     LABEL_REVIEW,
     LABEL_SPEC,
+    IssueBlocker,
     TaskContext,
 )
 from acp_factory.verdict import parse_stage_verdict
@@ -1151,3 +1154,478 @@ async def test_runner_loop_overlays_fleet_when_none(
         status = await collect_fleet_status(FactoryConfig())
 
     assert status == [("acme/core", [], None)]
+
+
+def _blocked_task(
+    number: int,
+    *labels: str,
+    blockers: list[IssueBlocker] | None = None,
+    state: str = "OPEN",
+    repo_slug: str | None = "acme/repo",
+) -> TaskContext:
+    url = f"https://github.com/{repo_slug}/issues/{number}" if repo_slug else ""
+    return TaskContext(
+        issue_number=number,
+        title=f"Issue {number}",
+        state=state,
+        url=url,
+        labels=list(labels),
+        blocked_by=blockers or [],
+    )
+
+
+def _cycle_task(
+    number: int, blocker_numbers: list[int], repo_slug: str = "acme/repo"
+) -> TaskContext:
+    return _blocked_task(
+        number,
+        LABEL_BUILD,
+        repo_slug=repo_slug,
+        blockers=[
+            IssueBlocker(issue_number=b, repo_slug=repo_slug, state="OPEN")
+            for b in blocker_numbers
+        ],
+    )
+
+
+@pytest.mark.parametrize(
+    ("blocker_slug", "blocker_state"),
+    [
+        ("acme/repo", "OPEN"),
+        (None, None),
+        ("acme/lib", "OPEN"),
+        ("acme/lib", None),
+    ],
+    ids=[
+        "same_repo_open",
+        "same_repo_unknown",
+        "cross_repo_open",
+        "cross_repo_unknown",
+    ],
+)
+def test_build_repo_admission_blocker_gates_all_stages(
+    blocker_slug: str | None, blocker_state: str | None
+) -> None:
+    """AC-1: OPEN or unknown same/cross-repo blockers withhold runnable admission."""
+    blocked = _blocked_task(
+        10,
+        LABEL_SPEC,
+        blockers=[
+            IssueBlocker(issue_number=9, repo_slug=blocker_slug, state=blocker_state)
+        ],
+    )
+    unblocked = _blocked_task(11, LABEL_SPEC)
+    admission = build_repo_admission("acme/repo", [blocked, unblocked])
+
+    assert [t.issue_number for t in admission.actionable_issues] == [11]
+    assert [b.task.issue_number for b in admission.blocked_issues] == [10]
+    assert [bl.issue_number for bl in admission.blocked_issues[0].blockers] == [9]
+    assert admission.dependency_cycles == []
+
+
+def test_build_repo_admission_blocker_preserves_branch_slot() -> None:
+    """AC-1: a blocked lower-numbered build issue cannot starve the next branch slot."""
+    blocked = _blocked_task(
+        10,
+        LABEL_BUILD,
+        blockers=[IssueBlocker(issue_number=9, repo_slug="acme/repo", state="OPEN")],
+    )
+    unblocked = _blocked_task(11, LABEL_BUILD)
+    admission = build_repo_admission(
+        "acme/repo", [blocked, unblocked], max_active_branches_per_repo=1
+    )
+
+    assert [t.issue_number for t in admission.build_review_issues] == [11]
+    assert [t.issue_number for t in admission.actionable_issues] == [11]
+    assert [b.task.issue_number for b in admission.blocked_issues] == [10]
+
+
+def test_build_repo_admission_blocker_retains_pr_ready() -> None:
+    """AC-1: pr-ready gate issues stay in pr_ready_issues even when blocked."""
+    pr_ready = _blocked_task(
+        10,
+        LABEL_PR_READY,
+        blockers=[IssueBlocker(issue_number=9, repo_slug="acme/repo", state="OPEN")],
+    )
+    build = _blocked_task(11, LABEL_BUILD)
+    admission = build_repo_admission("acme/repo", [pr_ready, build])
+
+    assert [t.issue_number for t in admission.pr_ready_issues] == [10]
+    assert admission.has_pr_ready is True
+    assert [t.issue_number for t in admission.build_review_issues] == [11]
+
+
+def test_build_repo_admission_blocker_exempts_done() -> None:
+    """AC-1: orchestrator-only cleanup stages ignore blockers so worktrees are reclaimed."""
+    done = _blocked_task(
+        10,
+        LABEL_DONE,
+        state="CLOSED",
+        blockers=[IssueBlocker(issue_number=9, repo_slug="acme/repo", state="OPEN")],
+    )
+    admission = build_repo_admission("acme/repo", [done], config=FactoryConfig())
+
+    assert [t.issue_number for t in admission.actionable_issues] == [10]
+    assert admission.blocked_issues == []
+
+
+@pytest.mark.parametrize("resolution", ["native", "in_batch", "known_states"])
+def test_build_repo_admission_closed_blocker_unblocks(resolution: str) -> None:
+    """AC-2: only CLOSED blockers unblock, via payload, batch state, or hydration."""
+    tasks: list[TaskContext]
+    known_states: dict[tuple[str | None, int], str] | None = None
+    if resolution == "native":
+        tasks = [
+            _blocked_task(
+                10,
+                LABEL_BUILD,
+                blockers=[
+                    IssueBlocker(issue_number=9, repo_slug="acme/lib", state="CLOSED")
+                ],
+            )
+        ]
+    elif resolution == "in_batch":
+        tasks = [
+            _blocked_task(
+                10,
+                LABEL_BUILD,
+                blockers=[IssueBlocker(issue_number=9, repo_slug="acme/repo")],
+            ),
+            _blocked_task(9, LABEL_COMPLETED, state="CLOSED", repo_slug="acme/repo"),
+        ]
+    else:
+        tasks = [
+            _blocked_task(
+                10,
+                LABEL_BUILD,
+                blockers=[IssueBlocker(issue_number=9, repo_slug="acme/lib")],
+            )
+        ]
+        known_states = {("acme/lib", 9): "CLOSED"}
+
+    admission = build_repo_admission(
+        "acme/repo", tasks, known_blocker_states=known_states
+    )
+
+    assert [t.issue_number for t in admission.actionable_issues] == [10]
+    assert [t.issue_number for t in admission.build_review_issues] == [10]
+    assert admission.blocked_issues == []
+
+
+@pytest.mark.parametrize(
+    ("edges", "expected_cycles"),
+    [
+        ({10: [10]}, [["acme/repo#10", "acme/repo#10"]]),
+        (
+            {10: [11], 11: [10]},
+            [["acme/repo#10", "acme/repo#11", "acme/repo#10"]],
+        ),
+        (
+            {10: [11], 11: [12], 12: [10]},
+            [
+                [
+                    "acme/repo#10",
+                    "acme/repo#11",
+                    "acme/repo#12",
+                    "acme/repo#10",
+                ]
+            ],
+        ),
+    ],
+    ids=["self_loop", "two_node", "three_node"],
+)
+def test_build_repo_admission_cycle_detection(
+    edges: dict[int, list[int]], expected_cycles: list[list[str]]
+) -> None:
+    """AC-3: self, two-node, and three-node cycles are canonicalized and excluded."""
+    tasks = [_cycle_task(number, blockers) for number, blockers in edges.items()]
+    admission = build_repo_admission("acme/repo", tasks)
+
+    assert admission.dependency_cycles == expected_cycles
+    assert admission.actionable_issues == []
+    assert admission.build_review_issues == []
+    assert {b.task.issue_number for b in admission.blocked_issues} == set(edges)
+
+
+def test_build_repo_admission_cycle_closed_edge_not_reported() -> None:
+    """AC-3: a CLOSED edge breaks the cycle and creates no false positive."""
+    dependent = _cycle_task(10, [11])
+    closed_edge = _blocked_task(
+        11,
+        LABEL_BUILD,
+        blockers=[IssueBlocker(issue_number=10, repo_slug="acme/repo", state="CLOSED")],
+    )
+    admission = build_repo_admission("acme/repo", [dependent, closed_edge])
+
+    assert admission.dependency_cycles == []
+    assert [t.issue_number for t in admission.actionable_issues] == [11]
+    assert [b.task.issue_number for b in admission.blocked_issues] == [10]
+
+
+def _outcome() -> FactoryRunOutcome:
+    return FactoryRunOutcome(
+        succeeded=True, exit_code=0, attempts_used=1, total_duration_seconds=0.0
+    )
+
+
+@pytest.mark.parametrize(
+    ("args", "expected_numbers"),
+    [
+        ([], [11]),
+        (["--limit", "1"], [11]),
+        (["--all"], [11, 12]),
+    ],
+    ids=["default_first", "explicit_limit", "all"],
+)
+def test_next_blocker_skips_to_unblocked_issue(
+    tmp_path: Path, args: list[str], expected_numbers: list[int]
+) -> None:
+    """AC-4: single-repo next skips blocked issues and respects limit/all slicing."""
+    from typer.testing import CliRunner
+
+    from acp_factory.cli import app
+
+    blocked = _blocked_task(
+        10,
+        LABEL_SPEC,
+        blockers=[IssueBlocker(issue_number=9, repo_slug="acme/repo", state="OPEN")],
+    )
+    tasks = [blocked, _blocked_task(11, LABEL_SPEC), _blocked_task(12, LABEL_SPEC)]
+    run_stage = AsyncMock(return_value=_outcome())
+
+    with (
+        patch(
+            "acp_factory.cli.list_actionable_issues",
+            new=AsyncMock(return_value=tasks),
+        ),
+        patch(
+            "acp_factory.cli.hydrate_blocker_states",
+            new=AsyncMock(return_value={}),
+        ),
+        patch("acp_factory.cli.run_issue_stage", new=run_stage),
+    ):
+        result = CliRunner().invoke(app, ["next", "--workspace", str(tmp_path), *args])
+
+    assert result.exit_code == 0, result.output
+    assert [call.args[1] for call in run_stage.await_args_list] == expected_numbers
+
+
+def test_next_blocker_reports_all_blocked_without_running(tmp_path: Path) -> None:
+    """AC-4: when every actionable issue is blocked, report them and exit 0."""
+    from typer.testing import CliRunner
+
+    from acp_factory.cli import app
+
+    blocked = _blocked_task(
+        10,
+        LABEL_SPEC,
+        blockers=[IssueBlocker(issue_number=9, repo_slug="acme/repo", state="OPEN")],
+    )
+    run_stage = AsyncMock(return_value=_outcome())
+
+    with (
+        patch(
+            "acp_factory.cli.list_actionable_issues",
+            new=AsyncMock(return_value=[blocked]),
+        ),
+        patch(
+            "acp_factory.cli.hydrate_blocker_states",
+            new=AsyncMock(return_value={}),
+        ),
+        patch("acp_factory.cli.run_issue_stage", new=run_stage),
+    ):
+        result = CliRunner().invoke(app, ["next", "--workspace", str(tmp_path)])
+
+    assert result.exit_code == 0, result.output
+    run_stage.assert_not_awaited()
+    output = " ".join(result.output.split())
+    assert "1 actionable issue(s) blocked by open prerequisites" in output
+    assert "#10" in output
+    assert "acme/repo#9" in output
+
+
+def test_next_cycle_warns_and_skips(tmp_path: Path) -> None:
+    """AC-4: cyclic issues are surfaced with a warning and never run."""
+    from typer.testing import CliRunner
+
+    from acp_factory.cli import app
+
+    tasks = [_cycle_task(10, [11]), _cycle_task(11, [10])]
+    run_stage = AsyncMock(return_value=_outcome())
+
+    with (
+        patch(
+            "acp_factory.cli.list_actionable_issues",
+            new=AsyncMock(return_value=tasks),
+        ),
+        patch(
+            "acp_factory.cli.hydrate_blocker_states",
+            new=AsyncMock(return_value={}),
+        ),
+        patch("acp_factory.cli.run_issue_stage", new=run_stage),
+    ):
+        result = CliRunner().invoke(app, ["next", "--workspace", str(tmp_path)])
+
+    assert result.exit_code == 0, result.output
+    run_stage.assert_not_awaited()
+    output = " ".join(result.output.split())
+    assert "Dependency cycle detected:" in output
+    assert "acme/repo#10 -> acme/repo#11 -> acme/repo#10" in output
+
+
+async def test_run_fleet_next_blocker_skips_prep_issue(tmp_path: Path) -> None:
+    """AC-5: fleet prep skips blocked triage/spec issues for the next unblocked one."""
+    from acp_factory.runner.loop import run_fleet_next
+
+    cfg = FactoryConfig.model_validate(
+        {"fleet": {"repositories": {"acme/repo": str(tmp_path)}}}
+    )
+    tasks = [
+        _blocked_task(
+            10,
+            LABEL_SPEC,
+            blockers=[
+                IssueBlocker(issue_number=9, repo_slug="acme/repo", state="OPEN")
+            ],
+        ),
+        _blocked_task(11, LABEL_SPEC),
+    ]
+    run_stage = AsyncMock(return_value=_outcome())
+
+    with (
+        patch(
+            "acp_factory.runner.loop.ensure_fleet_repo_checkout",
+            new=AsyncMock(return_value=tmp_path),
+        ),
+        patch(
+            "acp_factory.runner.loop.list_actionable_issues",
+            new=AsyncMock(return_value=tasks),
+        ),
+        patch(
+            "acp_factory.runner.loop.hydrate_blocker_states",
+            new=AsyncMock(return_value={}),
+        ),
+        patch("acp_factory.runner.loop.run_issue_stage", new=run_stage),
+    ):
+        results = await run_fleet_next(cfg)
+
+    assert [call.args[1] for call in run_stage.await_args_list] == [11]
+    admission = results[0].admission
+    assert admission is not None
+    assert [b.task.issue_number for b in admission.blocked_issues] == [10]
+
+
+async def test_run_fleet_next_blocker_skips_build_issue(tmp_path: Path) -> None:
+    """AC-5: fleet branch-contending phase admits the next unblocked build/review issue."""
+    from acp_factory.runner.loop import run_fleet_next
+
+    cfg = FactoryConfig.model_validate(
+        {"fleet": {"repositories": {"acme/repo": str(tmp_path)}}}
+    )
+    tasks = [
+        _blocked_task(
+            10,
+            LABEL_BUILD,
+            blockers=[
+                IssueBlocker(issue_number=9, repo_slug="acme/repo", state="OPEN")
+            ],
+        ),
+        _blocked_task(11, LABEL_BUILD),
+    ]
+    run_stage = AsyncMock(return_value=_outcome())
+
+    with (
+        patch(
+            "acp_factory.runner.loop.ensure_fleet_repo_checkout",
+            new=AsyncMock(return_value=tmp_path),
+        ),
+        patch(
+            "acp_factory.runner.loop.list_actionable_issues",
+            new=AsyncMock(return_value=tasks),
+        ),
+        patch(
+            "acp_factory.runner.loop.hydrate_blocker_states",
+            new=AsyncMock(return_value={}),
+        ),
+        patch(
+            "acp_factory.runner.loop.detect_default_branch",
+            new=AsyncMock(return_value="main"),
+        ),
+        patch("acp_factory.runner.loop.run_issue_stage", new=run_stage),
+    ):
+        results = await run_fleet_next(cfg)
+
+    assert [call.args[1] for call in run_stage.await_args_list] == [11]
+    admission = results[0].admission
+    assert admission is not None
+    assert [t.issue_number for t in admission.build_review_issues] == [11]
+
+
+async def test_run_fleet_next_cycle_surfaces_admission(tmp_path: Path) -> None:
+    """AC-5: fleet cycles are attached to the result without hanging the pass."""
+    from acp_factory.runner.loop import run_fleet_next
+
+    cfg = FactoryConfig.model_validate(
+        {"fleet": {"repositories": {"acme/repo": str(tmp_path)}}}
+    )
+    tasks = [_cycle_task(10, [11]), _cycle_task(11, [10])]
+    run_stage = AsyncMock(return_value=_outcome())
+
+    with (
+        patch(
+            "acp_factory.runner.loop.ensure_fleet_repo_checkout",
+            new=AsyncMock(return_value=tmp_path),
+        ),
+        patch(
+            "acp_factory.runner.loop.list_actionable_issues",
+            new=AsyncMock(return_value=tasks),
+        ),
+        patch(
+            "acp_factory.runner.loop.hydrate_blocker_states",
+            new=AsyncMock(return_value={}),
+        ),
+        patch("acp_factory.runner.loop.run_issue_stage", new=run_stage),
+    ):
+        results = await run_fleet_next(cfg)
+
+    run_stage.assert_not_awaited()
+    admission = results[0].admission
+    assert admission is not None
+    assert admission.dependency_cycles == [
+        ["acme/repo#10", "acme/repo#11", "acme/repo#10"]
+    ]
+
+
+def test_cli_next_cycle_fleet_warns_without_aborting(tmp_path: Path) -> None:
+    """AC-5: `next --fleet` prints cycle warnings but still exits 0."""
+    from typer.testing import CliRunner
+
+    from acp_factory.cli import app
+    from acp_factory.github import RepoAdmission
+    from acp_factory.runner.loop import FleetRepoResult
+
+    cfg = FactoryConfig.model_validate(
+        {"fleet": {"repositories": {"acme/repo": str(tmp_path)}}}
+    )
+    admission = RepoAdmission(
+        repo_slug="acme/repo",
+        dependency_cycles=[["acme/repo#10", "acme/repo#11", "acme/repo#10"]],
+    )
+
+    with (
+        patch("acp_factory.config.FactoryConfig.discover", return_value=cfg),
+        patch(
+            "acp_factory.runner.loop.run_fleet_next",
+            new=AsyncMock(
+                return_value=[
+                    FleetRepoResult(repo_slug="acme/repo", admission=admission)
+                ]
+            ),
+        ),
+    ):
+        result = CliRunner().invoke(app, ["next", "--fleet"])
+
+    assert result.exit_code == 0, result.output
+    output = " ".join(result.output.split())
+    assert "Dependency cycle detected:" in output
+    assert "acme/repo#10 -> acme/repo#11 -> acme/repo#10" in output
