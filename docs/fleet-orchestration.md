@@ -103,6 +103,8 @@ Admission is also gated on dependency blockers, not just branch contention:
 - Only an explicit `CLOSED` state resolves a blocker. Eligibility is derived statelessly from live/hydrated blocker states, so once all prerequisites merge the dependent issue becomes runnable automatically with no label edits.
 - Withheld issues are reported on `RepoAdmission.blocked_issues` alongside the unresolved `IssueBlocker` references, and branch slots are sliced **after** filtering so a blocked lower-numbered issue cannot starve the next unblocked `build`/`review` issue. `publish_pr` gate labels (e.g. `factory:pr-ready`) are always retained in `pr_ready_issues` so branch-slot accounting stays accurate, while orchestrator-only cleanup stages (e.g. `done`) remain exempt.
 - Dependency cycles (e.g. `#10 -> #11 -> #10`) among the admission batch are detected without hanging and canonicalized on `RepoAdmission.dependency_cycles`. Cyclic issues stay blocked, a warning is printed, and the command still exits `0` so unrelated unblocked issues and repositories continue to advance.
+- `acp-factory status` and `acp-factory status --fleet` render open blockers inline in the `State / Gate` column (`Blocked (<stage>; blocked by #N, owner/repo#N)`) and print `⚠ Dependency cycle detected:` warnings below the table, giving operators the same admission view that `next` uses.
+- A manual `acp-factory issue <N>` run is guarded by the same blocker check: it exits with `Issue Stage Error` listing the unresolved blockers unless `--force` is passed. Orchestrator-only cleanup stages (e.g. `done`) stay exempt, and `--force` also bypasses the `--stage` mismatch/CLOSED sanity guard.
 
 ---
 
