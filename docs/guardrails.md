@@ -63,6 +63,12 @@ To prevent the orchestrator's own virtualenv, runtime, or host credentials from 
 - **Ruby / Bundler:** `BUNDLE_GEMFILE`, `BUNDLE_BIN_PATH`, `GEM_HOME`, `GEM_PATH`, `RUBYOPT`
 - **Sensitive credential patterns (case-insensitive):** `TOKEN`, `API_?KEY`, `SECRET`, `PASS(?:WORD|WD)`, `CREDENTIAL`, `^AWS_`, `PRIVATE_?KEY`, `ACCESS_?KEY`
 
+### Automatic Secret Redaction
+
+Even with environment isolation, agents or checks can print credentials that would otherwise persist in plaintext. `runner/redact.py` masks values of sensitive environment variables (same `DEFAULT_SENSITIVE_ENV_PATTERNS`, values of at least 8 characters) and known token formats—GitHub (`ghp_`, `github_pat_`, `gho_`), OpenAI/Anthropic `sk-` keys, AWS access key IDs, Slack and Google API tokens, `Bearer` credentials, and PEM private keys—replacing them with `[REDACTED]`.
+
+Redaction runs at the persistence boundary, so `transcript.md`, `transcript.json`, `transcript.summary.json`, `check-<n>-<slug>.log`, `setup.log`, `report.md`, `implementation-notes.md`, and `--export-transcript` output never contain the raw values. In-memory verdict and check evaluation still uses the original text.
+
 ### Allowlisting with `keep_env`
 
 Sensitive-pattern and `DEFAULT_HOST_ENV_STRIP` variables are stripped unless their exact name is listed in `keep_env` (global or per-stage, merged in insertion order). `strip_env` always takes precedence over `keep_env`, and explicit `env` / `extra_env` values are applied after filtering.

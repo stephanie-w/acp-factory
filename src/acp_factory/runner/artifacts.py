@@ -15,6 +15,7 @@ from ..acp.events import UsageTotals
 from ..config import FactoryConfig
 from ..verdict import _clean_markdown_stage_body, _find_terminal_status_or_verdict
 from .checks import CheckResult
+from .redact import redact_json_value, redact_secrets
 
 logger = logging.getLogger(__name__)
 
@@ -111,15 +112,17 @@ def _write_session_attempts(
         attempt_dir.mkdir(parents=True, exist_ok=True)
         if idx - 1 < len(turn_transcripts):
             (attempt_dir / "transcript.md").write_text(
-                turn_transcripts[idx - 1], encoding="utf-8"
+                redact_secrets(turn_transcripts[idx - 1]), encoding="utf-8"
             )
         if turn_summaries and idx - 1 < len(turn_summaries):
             (attempt_dir / "transcript.json").write_text(
-                json.dumps(turn_summaries[idx - 1], indent=2), encoding="utf-8"
+                json.dumps(redact_json_value(turn_summaries[idx - 1]), indent=2),
+                encoding="utf-8",
             )
         if turn_condensed and idx - 1 < len(turn_condensed):
             (attempt_dir / "transcript.summary.json").write_text(
-                json.dumps(turn_condensed[idx - 1], indent=2), encoding="utf-8"
+                json.dumps(redact_json_value(turn_condensed[idx - 1]), indent=2),
+                encoding="utf-8",
             )
 
     for idx, attempt_checks in enumerate(check_history or [], start=1):
@@ -128,7 +131,7 @@ def _write_session_attempts(
         for chk_idx, chk_res in enumerate(attempt_checks, start=1):
             slug = _slugify(chk_res.name)
             log_file = attempt_dir / f"check-{chk_idx}-{slug}.log"
-            log_file.write_text(chk_res.raw_output, encoding="utf-8")
+            log_file.write_text(redact_secrets(chk_res.raw_output), encoding="utf-8")
 
 
 def _build_review_report(response_text: str) -> str:
@@ -327,7 +330,7 @@ class RunArtifactStore:
 
         if setup_logs:
             (run_dir / "setup.log").write_text(
-                "\n\n".join(setup_logs), encoding="utf-8"
+                redact_secrets("\n\n".join(setup_logs)), encoding="utf-8"
             )
 
         branch_list = list(branches or [])
@@ -458,7 +461,7 @@ class RunArtifactStore:
 
         stage_caps = config.stage_capabilities(config.active_stage)
         if stage_caps.delta_review and last_response_text.strip():
-            report_text = _build_review_report(last_response_text)
+            report_text = redact_secrets(_build_review_report(last_response_text))
             if report_text:
                 (run_dir / "report.md").write_text(report_text, encoding="utf-8")
                 for filename in _artifact_pointer_filenames(
@@ -475,6 +478,7 @@ class RunArtifactStore:
         if stage_caps.worktree and not stage_caps.delta_review:
             notes_text = _extract_implementation_notes(last_response_text)
             if notes_text:
+                notes_text = redact_secrets(notes_text)
                 (run_dir / "implementation-notes.md").write_text(
                     notes_text, encoding="utf-8"
                 )
