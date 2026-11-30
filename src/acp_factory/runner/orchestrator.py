@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import re
 import tempfile
@@ -215,8 +216,15 @@ async def _run_session_loop(
     spill_dir: Path | None = None,
     spawner: ProcessSpawner | None = None,
     export_transcript: Path | None = None,
+    exit_stack: contextlib.AsyncExitStack | None = None,
 ) -> _SessionLoopOutcome:
-    """Run one ACP session through its isolated attempt/check loop."""
+    """Run one ACP session through its isolated attempt/check loop.
+
+    Args:
+        exit_stack: Stack that owns the client teardown. Callers pass one to
+            defer cleanup past this loop (e.g. keeping the prime session alive
+            while branches fork from it); None tears down when the loop returns.
+    """
     outcome = _SessionLoopOutcome(turns_used=turns_used)
     resolved_res_dirs = config.resolved_resource_dirs
     resolved_res_dir = resolved_res_dirs[0] if resolved_res_dirs else None
@@ -235,27 +243,31 @@ async def _run_session_loop(
     is_retro = config.active_stage == "retro"
 
     try:
-        async with FactoryACPClient(
-            workspace=active_cwd,
-            agent_config=agent_config,
-            config_dir=config.config_dir,
-            resource_dirs=resolved_res_dirs,
-            instructions=merged_instructions,
-            discover_apm_resources=effective_discover,
-            guardrails=config.guardrails,
-            runs_dir=config.resolve_runs_dir(active_cwd),
-            deny_runs=bool(config.active_stage and not is_retro),
-            allow_runs=is_retro,
-            verbose=verbose,
-            silent=ui.quiet,
-            extra_env=config.env or None,
-            strip_env=config.strip_env or None,
-            keep_env=config.keep_env or None,
-            thought_max_chars=config.thought_max_chars,
-            fork_from=fork_from,
-            read_only=effective_read_only,
-            spawner=spawner,
-        ) as acp_client:
+        async with contextlib.AsyncExitStack() as local_stack:
+            client_stack = exit_stack if exit_stack is not None else local_stack
+            acp_client = await client_stack.enter_async_context(
+                FactoryACPClient(
+                    workspace=active_cwd,
+                    agent_config=agent_config,
+                    config_dir=config.config_dir,
+                    resource_dirs=resolved_res_dirs,
+                    instructions=merged_instructions,
+                    discover_apm_resources=effective_discover,
+                    guardrails=config.guardrails,
+                    runs_dir=config.resolve_runs_dir(active_cwd),
+                    deny_runs=bool(config.active_stage and not is_retro),
+                    allow_runs=is_retro,
+                    verbose=verbose,
+                    silent=ui.quiet,
+                    extra_env=config.env or None,
+                    strip_env=config.strip_env or None,
+                    keep_env=config.keep_env or None,
+                    thought_max_chars=config.thought_max_chars,
+                    fork_from=fork_from,
+                    read_only=effective_read_only,
+                    spawner=spawner,
+                )
+            )
             outcome.session_id = _clean_session_id(
                 getattr(acp_client, "session_id", None)
             )
@@ -645,149 +657,151 @@ async def run_factory(
             turn_summaries = session.turn_summaries
             turn_condensed = session.turn_condensed
         else:
-            base_session_id: str | None = None
-            prime_response_text = ""
-            prime_failure_reason: str | None = None
+            async with contextlib.AsyncExitStack() as prime_cleanup:
+                base_session_id: str | None = None
+                prime_response_text = ""
+                prime_failure_reason: str | None = None
 
-            prime_breach = check_turn_cap(run_turns_used, config.budget)
-            if prime_breach is not None:
-                failure_reason = prime_breach
-                budget_breached = True
-            else:
-                prime_agent = config.agent.model_copy(update={"read_only": True})
-                prime = await _run_session_loop(
-                    config=config,
-                    agent_config=prime_agent,
-                    task=config.task,
-                    checks=[],
-                    active_cwd=active_cwd,
-                    ui=ui,
-                    run_id=run_id,
-                    run_usage=run_usage,
-                    cumulative_usage=cumulative_usage,
-                    turns_used=run_turns_used,
-                    context_tag=context_tag,
-                    verbose=verbose,
-                    max_attempts=1,
-                    read_only=True,
-                    spill_dir=spill_dir,
-                    spawner=spawner,
-                )
-                run_turns_used = prime.turns_used
-                prime_response_text = prime.last_response_text
-                prime_failure_reason = prime.failure_reason
-                session_id = _clean_session_id(prime.session_id)
-                base_session_id = session_id
-                session_title = prime.session_title
-                prime_artifacts = PrimeArtifacts(
-                    session_id=session_id,
-                    session_title=prime.session_title,
-                    agent=prime_agent.name,
-                    succeeded=prime.succeeded,
-                    attempts_used=prime.attempts_used,
-                    failure_reason=prime.failure_reason,
-                    turn_transcripts=prime.turn_transcripts,
-                    turn_summaries=prime.turn_summaries,
-                    turn_condensed=prime.turn_condensed,
-                    usage=prime.usage,
-                )
-
-                if prime.budget_breached:
-                    failure_reason = prime.failure_reason
+                prime_breach = check_turn_cap(run_turns_used, config.budget)
+                if prime_breach is not None:
+                    failure_reason = prime_breach
                     budget_breached = True
-                elif not prime.succeeded:
-                    failure_reason = f"Prime turn failed: {prime.failure_reason}"
-
-            if not budget_breached and prime_failure_reason is None:
-                for stage_branch in config.branches:
-                    branch_breach = check_turn_cap(run_turns_used, config.budget)
-                    if branch_breach is not None:
-                        failure_reason = branch_breach
-                        budget_breached = True
-                        break
-
-                    branch_agent = _branch_agent_config(config, stage_branch)
-                    agent_overridden = branch_agent.name != config.agent.name
-                    requested_fork_from = (
-                        base_session_id
-                        if base_session_id is not None and not agent_overridden
-                        else None
-                    )
-                    if agent_overridden and base_session_id is not None:
-                        logger.warning(
-                            "Branch '%s' overrides the agent to '%s'; starting a "
-                            "fresh session instead of forking '%s'.",
-                            stage_branch.name,
-                            branch_agent.name,
-                            base_session_id,
-                        )
-
-                    branch_context = (
-                        f"{context_tag} · {stage_branch.name}"
-                        if context_tag
-                        else stage_branch.name
-                    )
-                    branch_session = await _run_session_loop(
+                else:
+                    prime_agent = config.agent.model_copy(update={"read_only": True})
+                    prime = await _run_session_loop(
                         config=config,
-                        agent_config=branch_agent,
-                        task=_branch_task_resolver(stage_branch, config.task),
-                        checks=_branch_checks(stage_branch),
+                        agent_config=prime_agent,
+                        task=config.task,
+                        checks=[],
                         active_cwd=active_cwd,
                         ui=ui,
                         run_id=run_id,
                         run_usage=run_usage,
                         cumulative_usage=cumulative_usage,
                         turns_used=run_turns_used,
-                        context_tag=branch_context,
+                        context_tag=context_tag,
                         verbose=verbose,
-                        fork_from=requested_fork_from,
-                        read_only=branch_agent.read_only,
-                        check_env_extra={"FACTORY_BRANCH": stage_branch.name},
+                        max_attempts=1,
+                        read_only=True,
                         spill_dir=spill_dir,
                         spawner=spawner,
+                        exit_stack=prime_cleanup,
                     )
-                    run_turns_used = branch_session.turns_used
-                    check_history.extend(branch_session.check_history)
-                    branch_artifacts.append(
-                        BranchArtifacts(
-                            name=stage_branch.name,
-                            agent=branch_agent.name,
-                            succeeded=branch_session.succeeded,
-                            attempts_used=branch_session.attempts_used,
-                            title=stage_branch.title,
-                            session_id=branch_session.session_id,
-                            parent_session_id=(
-                                base_session_id if branch_session.forked else None
-                            ),
-                            forked=branch_session.forked,
-                            failure_reason=branch_session.failure_reason,
-                            turn_transcripts=branch_session.turn_transcripts,
-                            turn_summaries=branch_session.turn_summaries,
-                            turn_condensed=branch_session.turn_condensed,
-                            check_history=branch_session.check_history,
-                            usage=branch_session.usage,
-                        )
-                    )
-                    branch_outcomes.append(
-                        BranchRunOutcome(
-                            name=stage_branch.name,
-                            agent=branch_agent.name,
-                            succeeded=branch_session.succeeded,
-                            attempts_used=branch_session.attempts_used,
-                            title=stage_branch.title,
-                            last_response_text=branch_session.last_response_text,
-                            check_history=branch_session.check_history,
-                            failure_reason=branch_session.failure_reason,
-                            session_id=branch_session.session_id,
-                            forked=branch_session.forked,
-                            usage=branch_session.usage,
-                        )
+                    run_turns_used = prime.turns_used
+                    prime_response_text = prime.last_response_text
+                    prime_failure_reason = prime.failure_reason
+                    session_id = _clean_session_id(prime.session_id)
+                    base_session_id = session_id
+                    session_title = prime.session_title
+                    prime_artifacts = PrimeArtifacts(
+                        session_id=session_id,
+                        session_title=prime.session_title,
+                        agent=prime_agent.name,
+                        succeeded=prime.succeeded,
+                        attempts_used=prime.attempts_used,
+                        failure_reason=prime.failure_reason,
+                        turn_transcripts=prime.turn_transcripts,
+                        turn_summaries=prime.turn_summaries,
+                        turn_condensed=prime.turn_condensed,
+                        usage=prime.usage,
                     )
 
-                    if branch_session.budget_breached:
-                        failure_reason = branch_session.failure_reason
+                    if prime.budget_breached:
+                        failure_reason = prime.failure_reason
                         budget_breached = True
-                        break
+                    elif not prime.succeeded:
+                        failure_reason = f"Prime turn failed: {prime.failure_reason}"
+
+                if not budget_breached and prime_failure_reason is None:
+                    for stage_branch in config.branches:
+                        branch_breach = check_turn_cap(run_turns_used, config.budget)
+                        if branch_breach is not None:
+                            failure_reason = branch_breach
+                            budget_breached = True
+                            break
+
+                        branch_agent = _branch_agent_config(config, stage_branch)
+                        agent_overridden = branch_agent.name != config.agent.name
+                        requested_fork_from = (
+                            base_session_id
+                            if base_session_id is not None and not agent_overridden
+                            else None
+                        )
+                        if agent_overridden and base_session_id is not None:
+                            logger.warning(
+                                "Branch '%s' overrides the agent to '%s'; starting a "
+                                "fresh session instead of forking '%s'.",
+                                stage_branch.name,
+                                branch_agent.name,
+                                base_session_id,
+                            )
+
+                        branch_context = (
+                            f"{context_tag} · {stage_branch.name}"
+                            if context_tag
+                            else stage_branch.name
+                        )
+                        branch_session = await _run_session_loop(
+                            config=config,
+                            agent_config=branch_agent,
+                            task=_branch_task_resolver(stage_branch, config.task),
+                            checks=_branch_checks(stage_branch),
+                            active_cwd=active_cwd,
+                            ui=ui,
+                            run_id=run_id,
+                            run_usage=run_usage,
+                            cumulative_usage=cumulative_usage,
+                            turns_used=run_turns_used,
+                            context_tag=branch_context,
+                            verbose=verbose,
+                            fork_from=requested_fork_from,
+                            read_only=branch_agent.read_only,
+                            check_env_extra={"FACTORY_BRANCH": stage_branch.name},
+                            spill_dir=spill_dir,
+                            spawner=spawner,
+                        )
+                        run_turns_used = branch_session.turns_used
+                        check_history.extend(branch_session.check_history)
+                        branch_artifacts.append(
+                            BranchArtifacts(
+                                name=stage_branch.name,
+                                agent=branch_agent.name,
+                                succeeded=branch_session.succeeded,
+                                attempts_used=branch_session.attempts_used,
+                                title=stage_branch.title,
+                                session_id=branch_session.session_id,
+                                parent_session_id=(
+                                    base_session_id if branch_session.forked else None
+                                ),
+                                forked=branch_session.forked,
+                                failure_reason=branch_session.failure_reason,
+                                turn_transcripts=branch_session.turn_transcripts,
+                                turn_summaries=branch_session.turn_summaries,
+                                turn_condensed=branch_session.turn_condensed,
+                                check_history=branch_session.check_history,
+                                usage=branch_session.usage,
+                            )
+                        )
+                        branch_outcomes.append(
+                            BranchRunOutcome(
+                                name=stage_branch.name,
+                                agent=branch_agent.name,
+                                succeeded=branch_session.succeeded,
+                                attempts_used=branch_session.attempts_used,
+                                title=stage_branch.title,
+                                last_response_text=branch_session.last_response_text,
+                                check_history=branch_session.check_history,
+                                failure_reason=branch_session.failure_reason,
+                                session_id=branch_session.session_id,
+                                forked=branch_session.forked,
+                                usage=branch_session.usage,
+                            )
+                        )
+
+                        if branch_session.budget_breached:
+                            failure_reason = branch_session.failure_reason
+                            budget_breached = True
+                            break
 
             succeeded = bool(branch_outcomes) and all(
                 branch_outcome.succeeded for branch_outcome in branch_outcomes

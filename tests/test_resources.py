@@ -1011,6 +1011,7 @@ def _fork_test_client(
     agent.start = AsyncMock()
     agent.stop = AsyncMock()
     agent.close_session = AsyncMock()
+    agent.delete_session = AsyncMock(return_value=True)
     agent.set_config_option = AsyncMock()
     spawner = spawner_cls(agent, handshake)
     client = FactoryACPClient(
@@ -1023,6 +1024,69 @@ def _fork_test_client(
         spawner=spawner,
     )
     return client, agent, spawner
+
+
+_TEARDOWN_METHODS = ("close_session", "delete_session", "stop")
+
+
+async def test_client_stop_deletes_session_before_stopping(tmp_path: Path) -> None:
+    """AC-1: teardown closes, deletes, then stops the agent exactly once."""
+    client, agent, _ = _fork_test_client(tmp_path)
+    await client.start()
+    agent.reset_mock()
+
+    await client.stop()
+
+    assert [name for name, *_ in agent.mock_calls] == list(_TEARDOWN_METHODS)
+    assert client._agent is None
+
+    await client.stop()
+
+    assert [name for name, *_ in agent.mock_calls] == list(_TEARDOWN_METHODS)
+
+
+async def test_client_stop_before_start_is_noop(tmp_path: Path) -> None:
+    """AC-1: stop() before start() touches no agent."""
+    client, agent, _ = _fork_test_client(tmp_path)
+
+    await client.stop()
+
+    assert agent.mock_calls == []
+    assert client._agent is None
+
+
+@pytest.mark.parametrize("failing", _TEARDOWN_METHODS)
+async def test_client_stop_suppresses_teardown_errors(
+    tmp_path: Path, failing: str
+) -> None:
+    """AC-2: a failing teardown step never blocks the remaining steps."""
+    client, agent, _ = _fork_test_client(tmp_path)
+    await client.start()
+    agent.reset_mock()
+    getattr(agent, failing).side_effect = RuntimeError(f"{failing} boom")
+
+    await client.stop()
+
+    for method in _TEARDOWN_METHODS:
+        getattr(agent, method).assert_awaited_once()
+    assert client._agent is None
+
+
+async def test_client_stop_handles_unsupported_delete(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """AC-3: agents without session/delete tear down cleanly and silently."""
+    client, agent, _ = _fork_test_client(tmp_path)
+    await client.start()
+    agent.delete_session = AsyncMock(return_value=False)
+
+    with caplog.at_level(logging.WARNING, logger="acp_factory.acp.client"):
+        await client.stop()
+
+    agent.delete_session.assert_awaited_once()
+    agent.stop.assert_awaited_once()
+    assert caplog.records == []
+    assert client._agent is None
 
 
 @pytest.mark.parametrize(
@@ -1121,35 +1185,60 @@ async def test_client_fork_fallback_failure_cleans_up_and_reraises(
 class _OrchestratedAgent:
     """ACP agent fake used through the real FactoryACPClient fork lifecycle."""
 
-    def __init__(self, session_id: str, recorder: Any) -> None:
+    def __init__(
+        self,
+        session_id: str,
+        recorder: Any,
+        events: list[str],
+        *,
+        fail_prompt: bool = False,
+    ) -> None:
         self.session_id = session_id
         self._recorder = recorder
+        self._events = events
+        self._fail_prompt = fail_prompt
         self.prompts: list[str] = []
 
     async def start(self, *, fork_from: str | None = None, **_kwargs: object) -> None:
         self.fork_from = fork_from
+        self._events.append(f"start:{self.session_id}")
 
     async def send_prompt(self, prompt: str, *, resources: object = None) -> str:
         _ = resources
+        if self._fail_prompt:
+            raise RuntimeError(f"agent {self.session_id} failed")
         self.prompts.append(prompt)
         self._recorder.add_message("done")
         self._recorder.usage = {"total_tokens": 1}
         return "end_turn"
 
     async def close_session(self) -> None:
-        pass
+        self._events.append(f"close:{self.session_id}")
+
+    async def delete_session(self) -> bool:
+        self._events.append(f"delete:{self.session_id}")
+        return True
 
     async def stop(self) -> None:
-        pass
+        self._events.append(f"stop:{self.session_id}")
 
 
 class _OrchestratedSpawner(_FakeSpawner):
     """Spawner fake that can reject ``session/fork`` and records every spec."""
 
-    def __init__(self, *, unsupported_fork: bool = False) -> None:
+    def __init__(
+        self,
+        *,
+        unsupported_fork: bool = False,
+        fail_prime: bool = False,
+        fail_branch: bool = False,
+    ) -> None:
         self.unsupported_fork = unsupported_fork
+        self.fail_prime = fail_prime
+        self.fail_branch = fail_branch
         self.specs: list[SpawnSpec] = []
         self.agents: list[_OrchestratedAgent] = []
+        self.events: list[str] = []
         self.create_agent_kwargs: list[dict[str, Any]] = []
 
     def resolve_command(self, agent_cfg: AgentConfig) -> list[str]:
@@ -1163,7 +1252,12 @@ class _OrchestratedSpawner(_FakeSpawner):
         self.create_agent_kwargs.append(kwargs)
         index = len(self.agents) + 1
         session_id = "prime-session" if index == 1 else f"branch-session-{index}"
-        agent = _OrchestratedAgent(session_id, kwargs["transcript_recorder"])
+        agent = _OrchestratedAgent(
+            session_id,
+            kwargs["transcript_recorder"],
+            self.events,
+            fail_prompt=self.fail_prime if index == 1 else self.fail_branch,
+        )
         self.agents.append(agent)
         return agent
 
@@ -1236,3 +1330,45 @@ async def test_branch_agent_override_fallback(
     assert "base-binary" not in spawner.specs[1].command
     assert "## Task Context" in spawner.agents[1].prompts[0]
     assert "fresh session" in caplog.text
+
+
+async def test_branch_teardown_runs_before_prime_cleanup(tmp_path: Path) -> None:
+    """AC-4: branches fork first and tear down before the deferred prime cleanup."""
+    spawner = _OrchestratedSpawner()
+
+    outcome = await run_factory(_focused_branch_config(), tmp_path, spawner=spawner)
+
+    assert outcome.succeeded is True
+    branch_teardown = [
+        "close:branch-session-2",
+        "delete:branch-session-2",
+        "stop:branch-session-2",
+    ]
+    prime_teardown = [
+        "close:prime-session",
+        "delete:prime-session",
+        "stop:prime-session",
+    ]
+    assert spawner.events[-6:] == [*branch_teardown, *prime_teardown]
+    assert spawner.events.index("start:branch-session-2") < spawner.events.index(
+        "close:prime-session"
+    )
+
+
+@pytest.mark.parametrize("failing", ["prime", "branch"])
+async def test_failed_session_still_tears_down_prime(
+    tmp_path: Path, failing: str
+) -> None:
+    """AC-5: deferred prime cleanup runs even when a session fails mid-loop."""
+    spawner = _OrchestratedSpawner(
+        fail_prime=failing == "prime", fail_branch=failing == "branch"
+    )
+
+    outcome = await run_factory(_focused_branch_config(), tmp_path, spawner=spawner)
+
+    assert outcome.succeeded is False
+    assert spawner.events[-3:] == [
+        "close:prime-session",
+        "delete:prime-session",
+        "stop:prime-session",
+    ]
