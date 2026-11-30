@@ -2,15 +2,18 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from pathlib import Path
+from typing import Any, cast
 from unittest.mock import AsyncMock, patch
 
 import pytest
 
-from acp_factory.acp.client import TurnResult
+from acp_factory.acp.client import FactoryACPClient, TurnResult
 from acp_factory.acp.events import TurnSummary, UsageTotals, extract_usage_metrics
 from acp_factory.config import (
+    AgentConfig,
     BudgetConfig,
     CheckConfig,
     FactoryConfig,
@@ -22,7 +25,11 @@ from acp_factory.runner.loop import (
     check_usage_cap,
     run_issue_stage,
 )
-from acp_factory.runner.orchestrator import FactoryRunOutcome, run_factory
+from acp_factory.runner.orchestrator import (
+    FactoryRunOutcome,
+    _run_session_loop,
+    run_factory,
+)
 from acp_factory.task import (
     LABEL_BUILD,
     LABEL_NEEDS_HUMAN,
@@ -32,6 +39,7 @@ from acp_factory.task import (
     render_budget_escalation,
     set_factory_meta,
 )
+from acp_factory.ui.display import FactoryDisplay
 
 _FAIL_CHECK = "python3 -c 'import sys; sys.exit(1)'"
 
@@ -561,3 +569,360 @@ async def test_stage_with_prior_turns_meta_respects_per_run_turn_cap(
     assert outcome.usage.turns == 4
     assert outcome.usage.tokens == 50
     assert outcome.usage.cost_usd == 0.1
+
+
+class _StreamingAgent:
+    """Minimal ACP agent double that streams usage through the real transcript recorder."""
+
+    def __init__(
+        self, usage_updates: list[dict[str, Any]], *, honor_cancel: bool = True
+    ) -> None:
+        self.session_id = "test-session"
+        self._usage_updates = usage_updates
+        self.honor_cancel = honor_cancel
+        self.recorder: Any = None
+        self.cancel_calls = 0
+        self.send_prompt_calls = 0
+        self.task_cancelled = False
+        self.stop_calls = 0
+        self._cancelled = asyncio.Event()
+        self._never = asyncio.Event()
+
+    async def send_prompt(self, prompt: str, *, resources: Any = None) -> str:
+        self.send_prompt_calls += 1
+        for update in self._usage_updates:
+            self.recorder.set_usage(update)
+            await asyncio.sleep(0)
+        try:
+            if self.honor_cancel:
+                await self._cancelled.wait()
+                return "cancelled"
+            await self._never.wait()
+        except asyncio.CancelledError:
+            self.task_cancelled = True
+            raise
+        return "end_turn"
+
+    async def cancel(self) -> bool:
+        self.cancel_calls += 1
+        if self.honor_cancel:
+            self._cancelled.set()
+        return True
+
+    async def close_session(self) -> None:
+        pass
+
+    async def stop(self) -> None:
+        self.stop_calls += 1
+
+
+def _streaming_client(
+    tmp_path: Path,
+    usage_updates: list[dict[str, Any]],
+    *,
+    honor_cancel: bool = True,
+) -> tuple[FactoryACPClient, _StreamingAgent]:
+    client = FactoryACPClient(
+        tmp_path,
+        AgentConfig(timeout=10, discover_apm_resources=False),
+    )
+    agent = _StreamingAgent(usage_updates, honor_cancel=honor_cancel)
+    agent.recorder = client.tracker.recorder
+    client._agent = cast(Any, agent)
+    return client, agent
+
+
+def _token_budget(limit: int):
+    return lambda tokens, cost: check_usage_cap(
+        tokens, cost, BudgetConfig(max_tokens_per_run=limit)
+    )
+
+
+async def test_cancel_on_token_cap(tmp_path: Path) -> None:
+    """AC-1: a streamed token breach cancels the in-flight turn before it finishes."""
+    client, agent = _streaming_client(
+        tmp_path, [{"total_tokens": 40}, {"total_tokens": 120}]
+    )
+
+    result = await client.send_prompt(
+        "do work",
+        timeout=5,
+        budget_check=_token_budget(100),
+        cancel_grace_seconds=1,
+    )
+
+    assert agent.cancel_calls == 1
+    assert result.stop_reason == "cancelled"
+    assert result.budget_breach is not None
+    assert "max_tokens_per_run" in result.budget_breach
+    assert result.summary.tokens == 120
+    assert client.tracker.history[-1].stop_reason == "cancelled"
+    await client.stop()
+
+
+async def test_cancel_on_token_cap_halts_run(tmp_path: Path) -> None:
+    """AC-1: a mid-turn token breach cancels the turn and skips post-turn checks/retries."""
+    created: list[_StreamingAgent] = []
+
+    class NoSpawnClient(FactoryACPClient):
+        async def start(
+            self, *, load_existing: bool = False, fork_from: str | None = None
+        ) -> None:
+            return None
+
+    def factory(**kwargs: Any) -> FactoryACPClient:
+        client = NoSpawnClient(**kwargs)
+        agent = _StreamingAgent([{"total_tokens": 40}, {"total_tokens": 120}])
+        agent.recorder = client.tracker.recorder
+        client._agent = cast(Any, agent)
+        created.append(agent)
+        return client
+
+    cfg = FactoryConfig(
+        task="do work",
+        budget=BudgetConfig(max_tokens_per_run=100),
+        checks=[CheckConfig(name="always-fail", cmd=_FAIL_CHECK)],
+        retry=RetryConfig(max_attempts=3),
+    )
+    with patch("acp_factory.runner.orchestrator.FactoryACPClient", factory):
+        outcome = await run_factory(cfg, tmp_path)
+
+    agent = created[0]
+    assert agent.send_prompt_calls == 1
+    assert agent.cancel_calls == 1
+    assert outcome.attempts_used == 1
+    assert outcome.check_history == []
+    assert outcome.budget_breached is True
+    assert "max_tokens_per_run" in (outcome.failure_reason or "")
+    assert outcome.run_usage.tokens == 120
+    assert agent.stop_calls == 1
+
+
+async def test_cancel_on_cost_cap(tmp_path: Path) -> None:
+    """AC-2: a streamed cost breach cancels the turn and preserves partial usage."""
+    client, agent = _streaming_client(
+        tmp_path,
+        [{"cost": {"amount": 0.02}}, {"cost": {"amount": 0.08}}],
+    )
+
+    result = await client.send_prompt(
+        "do work",
+        timeout=5,
+        budget_check=lambda tokens, cost: check_usage_cap(
+            tokens, cost, BudgetConfig(max_cost_usd=0.05)
+        ),
+        cancel_grace_seconds=1,
+    )
+
+    assert agent.cancel_calls == 1
+    assert result.stop_reason == "cancelled"
+    assert result.budget_breach is not None
+    assert "max_cost_usd" in result.budget_breach
+    assert result.summary.cost_usd == pytest.approx(0.08)
+    await client.stop()
+
+
+async def test_cancel_on_cost_cap_across_prior_turns(tmp_path: Path) -> None:
+    """AC-2: live-turn cost is added to completed turns in the same run."""
+    prompts: list[str] = []
+    payloads = [{"cost": {"amount": 0.25}}, {"cost": {"amount": 0.30}}]
+
+    class FakeClient:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            self.tracker = AsyncMock()
+            self.tracker.history = []
+
+        async def __aenter__(self) -> FakeClient:
+            return self
+
+        async def __aexit__(self, *args: object) -> None:
+            pass
+
+        async def send_prompt(
+            self,
+            prompt: str,
+            *,
+            timeout: float | None = None,
+            budget_check: Any = None,
+        ) -> TurnResult:
+            prompts.append(prompt)
+            usage = payloads[len(prompts) - 1]
+            tokens, cost = extract_usage_metrics(usage)
+            breach = budget_check(tokens, cost) if budget_check is not None else None
+            return TurnResult(
+                stop_reason="cancelled" if breach else "end_turn",
+                summary=TurnSummary(
+                    prompt=prompt,
+                    response_text="ok",
+                    thought_text="",
+                    stop_reason="cancelled" if breach else "end_turn",
+                    duration_seconds=0.01,
+                    tool_call_count=0,
+                    usage=dict(usage),
+                ),
+                budget_breach=breach,
+            )
+
+    cfg = FactoryConfig(
+        task="do work",
+        budget=BudgetConfig(max_cost_usd=0.40),
+        checks=[CheckConfig(name="always-fail", cmd=_FAIL_CHECK)],
+        retry=RetryConfig(max_attempts=3),
+    )
+    with patch("acp_factory.runner.orchestrator.FactoryACPClient", FakeClient):
+        outcome = await run_factory(cfg, tmp_path)
+
+    assert len(prompts) == 2
+    assert len(outcome.check_history) == 1
+    assert outcome.budget_breached is True
+    assert "max_cost_usd" in (outcome.failure_reason or "")
+    assert outcome.run_usage.cost_usd == pytest.approx(0.55)
+
+
+async def test_cancel_on_timeout(tmp_path: Path) -> None:
+    """AC-3: a turn timeout sends session/cancel and finalizes the partial transcript."""
+    client, agent = _streaming_client(tmp_path, [])
+
+    with pytest.raises(TimeoutError, match=r"Timed out after 0\.01s"):
+        await client.send_prompt("do work", timeout=0.01, cancel_grace_seconds=1)
+
+    assert agent.cancel_calls == 1
+    assert client.tracker.history[-1].stop_reason == "cancelled"
+    await client.stop()
+
+
+async def test_cancel_on_timeout_preserves_partial_transcript(tmp_path: Path) -> None:
+    """AC-3: run_factory records the timeout reason and partial transcript before stop()."""
+    partial = TurnSummary(
+        prompt="do work",
+        response_text="partial",
+        thought_text="",
+        stop_reason="cancelled",
+        duration_seconds=0.01,
+        tool_call_count=0,
+        usage={"total_tokens": 12},
+        transcript_markdown="# partial transcript",
+    )
+    exits: list[bool] = []
+
+    class TimeoutClient:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            self.tracker = AsyncMock()
+            self.tracker.history = [partial]
+
+        async def __aenter__(self) -> TimeoutClient:
+            return self
+
+        async def __aexit__(self, *args: object) -> None:
+            exits.append(True)
+
+        async def send_prompt(self, prompt: str, **kwargs: object) -> TurnResult:
+            raise TimeoutError("Timed out after 1s")
+
+    cfg = FactoryConfig(task="do work", retry=RetryConfig(max_attempts=1))
+    with patch("acp_factory.runner.orchestrator.FactoryACPClient", TimeoutClient):
+        outcome = await _run_session_loop(
+            config=cfg,
+            agent_config=cfg.agent,
+            task="do work",
+            checks=[],
+            active_cwd=tmp_path,
+            ui=FactoryDisplay(quiet=True),
+            run_id="run-timeout",
+            run_usage=UsageTotals(),
+            cumulative_usage=UsageTotals(),
+            turns_used=0,
+            context_tag="",
+        )
+
+    assert outcome.failure_reason is not None
+    assert "timed out" in outcome.failure_reason.lower()
+    assert outcome.turn_transcripts == ["# partial transcript"]
+    assert exits == [True]
+
+
+async def test_cancel_grace_fallback(tmp_path: Path) -> None:
+    """AC-4: an agent ignoring session/cancel is force-cancelled after the grace window."""
+    client, agent = _streaming_client(
+        tmp_path,
+        [{"total_tokens": 40}, {"total_tokens": 120}],
+        honor_cancel=False,
+    )
+
+    result = await client.send_prompt(
+        "do work",
+        timeout=5,
+        budget_check=_token_budget(100),
+        cancel_grace_seconds=0.01,
+    )
+
+    assert agent.cancel_calls == 1
+    assert agent.task_cancelled is True
+    assert result.stop_reason == "cancelled"
+    assert result.budget_breach is not None
+    await client.__aexit__(None, None, None)
+    assert agent.stop_calls == 1
+
+
+async def test_cancel_without_agent_returns_false(tmp_path: Path) -> None:
+    """cancel() is a no-op when no agent is connected or it lacks cancel()."""
+    client = FactoryACPClient(
+        tmp_path, AgentConfig(timeout=10, discover_apm_resources=False)
+    )
+    assert await client.cancel() is False
+
+    client._agent = cast(Any, object())
+    assert await client.cancel() is False
+
+
+async def test_max_turns_halts_before_dispatch(tmp_path: Path) -> None:
+    """AC-5: an already-reached turn cap dispatches no prompt and sends no cancel."""
+    instances: list[Any] = []
+
+    class NoTurnClient:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            self.tracker = AsyncMock()
+            self.tracker.history = []
+            self.send_prompt_called = False
+            self.cancel_calls = 0
+            instances.append(self)
+
+        async def __aenter__(self) -> NoTurnClient:
+            return self
+
+        async def __aexit__(self, *args: object) -> None:
+            pass
+
+        async def send_prompt(self, prompt: str, **kwargs: object) -> TurnResult:
+            self.send_prompt_called = True
+            raise AssertionError("send_prompt must not run once max_turns is reached")
+
+        async def cancel(self) -> bool:
+            self.cancel_calls += 1
+            return True
+
+    cfg = FactoryConfig(
+        task="do work",
+        budget=BudgetConfig(max_turns=1),
+        retry=RetryConfig(max_attempts=2),
+    )
+    with patch("acp_factory.runner.orchestrator.FactoryACPClient", NoTurnClient):
+        outcome = await _run_session_loop(
+            config=cfg,
+            agent_config=cfg.agent,
+            task="do work",
+            checks=[],
+            active_cwd=tmp_path,
+            ui=FactoryDisplay(quiet=True),
+            run_id="run-test",
+            run_usage=UsageTotals(),
+            cumulative_usage=UsageTotals(),
+            turns_used=1,
+            context_tag="",
+        )
+
+    assert outcome.budget_breached is True
+    assert "max_turns" in (outcome.failure_reason or "")
+    assert outcome.usage.turns == 0
+    assert instances[0].send_prompt_called is False
+    assert instances[0].cancel_calls == 0

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -275,6 +276,13 @@ class _TurnTranscriptRecorder(TranscriptRecorder):
     def __init__(self, prompt: str, resources: list[Path] | None = None) -> None:
         super().__init__(prompt=prompt, resources=resources)
         self.final_messages: list[str] = []
+        self.on_usage_update: Callable[[dict[str, Any]], None] | None = None
+
+    def set_usage(self, usage: dict[str, Any]) -> None:
+        """Merge usage metadata and notify the live usage observer, if one is set."""
+        super().set_usage(usage)
+        if self.on_usage_update is not None and self.usage is not None:
+            self.on_usage_update(self.usage)
 
     def add_message(self, text: str) -> None:
         """Record a message chunk in both the full transcript and the post-tool buffer."""
@@ -335,6 +343,12 @@ class TurnEventTracker:
         self.thought_max_chars = thought_max_chars
         self._turn_start: float = 0.0
         self.history: list[TurnSummary] = []
+
+    def set_usage_callback(
+        self, callback: Callable[[dict[str, Any]], None] | None
+    ) -> None:
+        """Register a synchronous observer for streamed usage updates."""
+        self.recorder.on_usage_update = callback
 
     def begin_turn(self, prompt: str) -> None:
         """Reset per-turn buffers on the shared TranscriptRecorder before sending a prompt."""

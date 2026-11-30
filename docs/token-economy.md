@@ -34,6 +34,7 @@ This prevents prompt-cached tool loops from falsely tripping `max_tokens_per_run
 ## 3. Per-Run Caps vs. Cross-Stage Auditing
 
 - **Enforcement (`[budget]`)**: `max_tokens_per_run`, `max_cost_usd`, and `max_turns` are all evaluated **per run** (`run_usage`), so prior stages (`triage`, `spec`) on an issue do not eat into a `build` or `review` run's budget.
+- **Mid-turn cancellation**: token and cost caps are also checked on each streamed `usage_update` (adding prior turns' `run_usage` to the live turn). On breach, the runner sends ACP `session/cancel` and falls back to `$/cancel_request` if the agent does not stop within the grace window, avoiding post-breach token spend. Turn timeouts use the same cancellation path.
 - **Auditing (`<!-- factory:meta -->`)**: Cumulative tokens, cost, and turns across all stages of an issue are still persisted in the issue's `<!-- factory:meta -->` block for visibility.
 
 When a per-run cap is breached, execution halts deterministically and (in GitHub issue mode) transitions the issue to `factory:needs-human` with a `## Budget Escalation` summary.
