@@ -29,6 +29,11 @@ from .verdict import StageVerdict
 
 ISSUE_JSON_FIELDS = "number,title,state,body,labels,comments,url,blockedBy"
 
+# Body markers are attacker-influenceable, so bound how many blocker lookups a
+# single hydration batch may spawn and how long each `gh` call may run.
+MAX_BLOCKER_STATE_LOOKUPS = 100
+BLOCKER_STATE_LOOKUP_TIMEOUT_SECONDS = 30.0
+
 
 @dataclass
 class DryRunPlan:
@@ -62,8 +67,13 @@ async def run_gh(
     cwd: Path,
     *,
     input_text: str | None = None,
+    timeout: float | None = None,
 ) -> str:
-    """Execute a `gh` CLI command asynchronously and return stdout."""
+    """Execute a `gh` CLI command asynchronously and return stdout.
+
+    When `timeout` is set, a subprocess still running after that many seconds is
+    killed and a `GitHubError` is raised so a hung `gh` call cannot stall a batch.
+    """
     proc = await asyncio.create_subprocess_exec(
         "gh",
         *args,
@@ -74,7 +84,15 @@ async def run_gh(
         stderr=asyncio.subprocess.PIPE,
     )
     stdin_bytes = input_text.encode("utf-8") if input_text is not None else None
-    stdout_bytes, stderr_bytes = await proc.communicate(input=stdin_bytes)
+    try:
+        stdout_bytes, stderr_bytes = await asyncio.wait_for(
+            proc.communicate(input=stdin_bytes), timeout=timeout
+        )
+    except TimeoutError:
+        if proc.returncode is None:
+            proc.kill()
+        await proc.wait()
+        raise GitHubError(f"gh {' '.join(args)} timed out after {timeout}s") from None
     stdout = stdout_bytes.decode("utf-8", errors="replace").strip()
     stderr = stderr_bytes.decode("utf-8", errors="replace").strip()
 
@@ -114,14 +132,20 @@ async def hydrate_blocker_states(
     cwd: Path,
     *,
     repo_slug: str | None = None,
+    max_lookups: int = MAX_BLOCKER_STATE_LOOKUPS,
 ) -> dict[tuple[str | None, int], str]:
     """Resolve unknown blocker states with read-only `gh issue view` lookups.
 
     Blockers whose state is already known (native payloads or in-batch tasks) are
     skipped, so an entirely-known batch performs zero `gh` calls. A failed or
     malformed lookup for one blocker omits that key so callers treat it as
-    unresolved instead of failing the whole batch.
+    unresolved instead of failing the whole batch. `max_lookups` bounds the
+    subprocesses spawned for attacker-influenceable cross-repo markers; lookups
+    beyond the cap stay unresolved rather than being guessed.
     """
+    if max_lookups < 0:
+        raise ValueError("max_lookups must be non-negative")
+
     task_keys: set[tuple[str | None, int]] = set()
     for task in tasks:
         task_keys.add((extract_repo_slug(task.url), task.issue_number))
@@ -140,13 +164,15 @@ async def hydrate_blocker_states(
             pending.append(key)
 
     states: dict[tuple[str | None, int], str] = {}
-    for target_repo, issue_number in pending:
+    for target_repo, issue_number in pending[:max_lookups]:
         cmd = ["issue", "view", str(issue_number), "--json", "state"]
         lookup_repo = target_repo or repo_slug
         if lookup_repo:
             cmd.extend(["--repo", lookup_repo])
         try:
-            out = await run_gh(cmd, cwd=cwd)
+            out = await run_gh(
+                cmd, cwd=cwd, timeout=BLOCKER_STATE_LOOKUP_TIMEOUT_SECONDS
+            )
             data = json.loads(out) if out else {}
         except (GitHubError, json.JSONDecodeError):
             continue

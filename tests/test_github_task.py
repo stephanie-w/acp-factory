@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import subprocess
 import sys
@@ -1515,6 +1516,36 @@ async def test_run_gh_factory_token_override(tmp_path: Path) -> None:
     assert captured.get("env") is None
 
 
+async def test_run_gh_timeout_kills_subprocess_and_raises(tmp_path: Path) -> None:
+    class _StuckProc:
+        returncode: int | None = None
+        killed = False
+
+        async def communicate(self, input: bytes | None = None) -> tuple[bytes, bytes]:
+            await asyncio.sleep(10)
+            return b"", b""
+
+        def kill(self) -> None:
+            self.killed = True
+            self.returncode = -9
+
+        async def wait(self) -> int:
+            return self.returncode or 0
+
+    proc = _StuckProc()
+
+    async def fake_exec(*args: object, **kwargs: Any) -> _StuckProc:
+        return proc
+
+    with (
+        patch("acp_factory.github.asyncio.create_subprocess_exec", new=fake_exec),
+        pytest.raises(GitHubError, match="timed out"),
+    ):
+        await run_gh(["issue", "view", "1"], cwd=tmp_path, timeout=0.01)
+
+    assert proc.killed is True
+
+
 def test_render_pr_body_preserves_external_text() -> None:
     from acp_factory.task import (
         FACTORY_REVIEW_END,
@@ -2854,6 +2885,30 @@ def test_resolve_open_blockers_uses_batch_and_known_states_without_mutation() ->
     assert tasks[0].blocked_by[3].state is None
 
 
+def test_resolve_open_blockers_does_not_borrow_cross_repo_number_states() -> None:
+    tasks = [
+        TaskContext(
+            issue_number=1,
+            title="",
+            state="OPEN",
+            url="https://github.com/acme/api/issues/1",
+            blocked_by=[IssueBlocker(issue_number=5, repo_slug="other/lib")],
+        ),
+        TaskContext(
+            issue_number=5,
+            title="",
+            state="CLOSED",
+            url="https://github.com/acme/api/issues/5",
+        ),
+    ]
+
+    unresolved = resolve_open_blockers(tasks)
+
+    blockers = unresolved[("acme/api", 1)]
+    assert [b.ref for b in blockers] == ["other/lib#5"]
+    assert blockers[0].state is None
+
+
 async def test_hydrate_blocker_states_makes_zero_calls_when_known(
     tmp_path: Path,
 ) -> None:
@@ -2906,7 +2961,11 @@ async def test_hydrate_blocker_states_queries_each_unknown_blocker_once(
     commands: list[list[str]] = []
 
     async def fake_run_gh(
-        args: list[str], cwd: Path, *, input_text: str | None = None
+        args: list[str],
+        cwd: Path,
+        *,
+        input_text: str | None = None,
+        timeout: float | None = None,
     ) -> str:
         commands.append(args)
         number = int(args[2])
@@ -2946,7 +3005,11 @@ async def test_hydrate_blocker_states_omits_failed_and_malformed_lookups(
     ]
 
     async def fake_run_gh(
-        args: list[str], cwd: Path, *, input_text: str | None = None
+        args: list[str],
+        cwd: Path,
+        *,
+        input_text: str | None = None,
+        timeout: float | None = None,
     ) -> str:
         number = int(args[2])
         if number == 20:
@@ -2959,3 +3022,43 @@ async def test_hydrate_blocker_states_omits_failed_and_malformed_lookups(
         states = await hydrate_blocker_states(tasks, tmp_path, repo_slug="acme/api")
 
     assert states == {("acme/api", 22): "CLOSED"}
+
+
+async def test_hydrate_blocker_states_caps_lookups(tmp_path: Path) -> None:
+    tasks = [
+        TaskContext(
+            issue_number=1,
+            title="",
+            url="https://github.com/acme/api/issues/1",
+            blocked_by=[
+                IssueBlocker(issue_number=number, repo_slug="acme/api")
+                for number in range(10, 14)
+            ],
+        )
+    ]
+    commands: list[list[str]] = []
+
+    async def fake_run_gh(
+        args: list[str],
+        cwd: Path,
+        *,
+        input_text: str | None = None,
+        timeout: float | None = None,
+    ) -> str:
+        commands.append(args)
+        return json.dumps({"state": "open"})
+
+    with patch("acp_factory.github.run_gh", new=AsyncMock(side_effect=fake_run_gh)):
+        states = await hydrate_blocker_states(
+            tasks, tmp_path, repo_slug="acme/api", max_lookups=2
+        )
+
+    assert [args[2] for args in commands] == ["10", "11"]
+    assert states == {("acme/api", 10): "OPEN", ("acme/api", 11): "OPEN"}
+
+
+async def test_hydrate_blocker_states_rejects_negative_max_lookups(
+    tmp_path: Path,
+) -> None:
+    with pytest.raises(ValueError, match="max_lookups"):
+        await hydrate_blocker_states([], tmp_path, max_lookups=-1)

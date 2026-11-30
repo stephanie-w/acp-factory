@@ -726,8 +726,6 @@ def resolve_open_blockers(
             effective = blocker.state
             if effective is None:
                 effective = state_index.get(blocker.canonical_key)
-            if effective is None:
-                effective = state_index.get((None, blocker.issue_number))
             if effective == "CLOSED":
                 continue
             pending.append(
