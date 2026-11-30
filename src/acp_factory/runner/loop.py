@@ -10,11 +10,13 @@ from pathlib import Path
 
 from ..config import FactoryConfig, FlowConfig
 from ..github import (
+    RepoAdmission,
     build_dry_run_gh_plan,
     build_dry_run_standalone_pr_plan,
     build_issue_pr_body,
     build_repo_admission,
     fetch_issue,
+    hydrate_blocker_states,
     list_actionable_issues,
     list_all_factory_issues,
     push_and_create_or_update_pr,
@@ -785,6 +787,7 @@ class FleetRepoResult:
     checkout: Path | None = None
     issues_processed: int = 0
     error: str | None = None
+    admission: RepoAdmission | None = None
 
 
 def _fleet_repos(config: FactoryConfig) -> dict[str, str]:
@@ -860,7 +863,11 @@ async def _advance_fleet_repo(
             tasks,
             max_active_branches_per_repo=max_branches,
             config=config,
+            known_blocker_states=await hydrate_blocker_states(
+                tasks, checkout, repo_slug=repo_slug
+            ),
         )
+        result.admission = admission
 
         # Non-branch-contending stages (e.g. triage, spec, refactor-plan, read-only audits)
         # can always advance up to their human gate without consuming a branch slot.

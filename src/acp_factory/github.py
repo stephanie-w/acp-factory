@@ -7,13 +7,14 @@ import json
 import os
 import re
 import shlex
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from .config import FactoryConfig, resolve_runs_dir
 from .task import (
     LABEL_PR_READY,
+    IssueBlocker,
     TaskContext,
     clean_spec_block,
     extract_pr_description_section,
@@ -23,6 +24,7 @@ from .task import (
     render_pr_body_with_managed_sections,
     render_pr_body_with_review,
     render_pr_description_section,
+    resolve_open_blockers,
     strip_pr_review_section,
 )
 from .verdict import StageVerdict
@@ -33,6 +35,12 @@ ISSUE_JSON_FIELDS = "number,title,state,body,labels,comments,url,blockedBy"
 # single hydration batch may spawn and how long each `gh` call may run.
 MAX_BLOCKER_STATE_LOOKUPS = 100
 BLOCKER_STATE_LOOKUP_TIMEOUT_SECONDS = 30.0
+
+# Blocker edges are attacker-influenceable too, so cycle detection caps its
+# traversal instead of enumerating every elementary cycle on a dense graph.
+MAX_DEPENDENCY_CYCLES = 100
+MAX_CYCLE_SEARCH_STEPS = 10_000
+MAX_CYCLE_LENGTH = 100
 
 
 @dataclass
@@ -352,6 +360,102 @@ async def list_all_factory_issues(
     )
 
 
+def _normalize_repo_slug(repo_slug: str | None) -> str | None:
+    if not isinstance(repo_slug, str):
+        return None
+    normalized = repo_slug.strip().lower()
+    return normalized or None
+
+
+def _cycle_node_ref(repo_slug: str | None, issue_number: int) -> str:
+    if repo_slug:
+        return f"{repo_slug}#{issue_number}"
+    return f"#{issue_number}"
+
+
+def _canonicalize_cycle(path: Sequence[str]) -> list[str]:
+    """Rotate a cycle to its lexicographically smallest node and close the loop."""
+    start = min(range(len(path)), key=path.__getitem__)
+    rotated = list(path[start:]) + list(path[:start])
+    return [*rotated, rotated[0]]
+
+
+def detect_blocker_cycles(
+    tasks: Sequence[TaskContext],
+    *,
+    unresolved_blockers: Mapping[tuple[str | None, int], Sequence[IssueBlocker]],
+    default_repo_slug: str | None = None,
+) -> list[list[str]]:
+    """Return canonicalized dependency cycles among the batch's unresolved blocker edges.
+
+    Only edges whose target is also present in `tasks` are walked, so detection needs
+    no extra `gh` calls. Resolved (`CLOSED`) blockers are absent from
+    `unresolved_blockers` and therefore cannot create false-positive cycles.
+
+    Because blocker edges derive from attacker-influenceable issue content, the
+    traversal is capped by `MAX_CYCLE_SEARCH_STEPS`, `MAX_CYCLE_LENGTH`, and
+    `MAX_DEPENDENCY_CYCLES`. Cyclic issues remain excluded from admission even when
+    reporting truncates early; only the reported path list may be incomplete.
+    """
+    default_slug = _normalize_repo_slug(default_repo_slug)
+    node_keys: dict[tuple[str | None, int], str] = {}
+    for task in tasks:
+        slug = _normalize_repo_slug(extract_repo_slug(task.url)) or default_slug
+        node_keys[(slug, task.issue_number)] = _cycle_node_ref(slug, task.issue_number)
+
+    adjacency: dict[str, list[str]] = {ref: [] for ref in node_keys.values()}
+    for task in tasks:
+        task_slug = _normalize_repo_slug(extract_repo_slug(task.url))
+        slug = task_slug or default_slug
+        source = _cycle_node_ref(slug, task.issue_number)
+        for blocker in unresolved_blockers.get(
+            (extract_repo_slug(task.url), task.issue_number), ()
+        ):
+            target_slug = _normalize_repo_slug(blocker.repo_slug) or default_slug
+            if (target_slug, blocker.issue_number) not in node_keys:
+                continue
+            adjacency[source].append(_cycle_node_ref(target_slug, blocker.issue_number))
+    for node, neighbors in adjacency.items():
+        adjacency[node] = sorted(set(neighbors))
+
+    # Enumerating from the smallest member keeps each elementary cycle to a single
+    # traversal and avoids unbounded revisits of shared nodes.
+    cycles: set[tuple[str, ...]] = set()
+    steps = 0
+    truncated = False
+    for start in sorted(adjacency):
+        if truncated:
+            break
+        stack: list[tuple[str, list[str]]] = [(start, [start])]
+        while stack and not truncated:
+            node, path = stack.pop()
+            for neighbor in adjacency[node]:
+                steps += 1
+                if (
+                    steps > MAX_CYCLE_SEARCH_STEPS
+                    or len(cycles) >= MAX_DEPENDENCY_CYCLES
+                ):
+                    truncated = True
+                    break
+                if neighbor == start:
+                    cycles.add(tuple(_canonicalize_cycle(path)))
+                elif (
+                    neighbor > start
+                    and neighbor not in path
+                    and len(path) < MAX_CYCLE_LENGTH
+                ):
+                    stack.append((neighbor, [*path, neighbor]))
+    return [list(cycle) for cycle in sorted(cycles)]
+
+
+@dataclass(frozen=True)
+class BlockedIssue:
+    """An actionable issue withheld from admission by unresolved blockers."""
+
+    task: TaskContext
+    blockers: list[IssueBlocker] = field(default_factory=list)
+
+
 @dataclass
 class RepoAdmission:
     """Stage-aware per-repo admission decision for the fleet runner."""
@@ -360,6 +464,8 @@ class RepoAdmission:
     pr_ready_issues: list[TaskContext] = field(default_factory=list)
     build_review_issues: list[TaskContext] = field(default_factory=list)
     actionable_issues: list[TaskContext] = field(default_factory=list)
+    blocked_issues: list[BlockedIssue] = field(default_factory=list)
+    dependency_cycles: list[list[str]] = field(default_factory=list)
 
     @property
     def has_pr_ready(self) -> bool:
@@ -373,42 +479,84 @@ def build_repo_admission(
     *,
     max_active_branches_per_repo: int = 1,
     config: FactoryConfig | None = None,
+    known_blocker_states: Mapping[tuple[str | None, int], str] | None = None,
 ) -> RepoAdmission:
-    """Classify a repository's issues for stage-aware admission control.
+    """Classify a repository's issues for stage-aware, blocker-gated admission control.
 
     Branch-contending stages (those with `worktree = true`) and `publish_pr` gate labels
     (e.g. `factory:pr-ready`) are mutually exclusive per repo. A PR-ready issue awaiting
     Human Gate 2 merge blocks any new branch-contending stage regardless of issue-number
     order, while non-worktree stages/flows (e.g. `triage`, `spec`, `refactor-plan`, audits)
     never consume a branch slot.
+
+    Any issue with an unresolved (`OPEN` or unknown) blocker is withheld from runnable
+    admission across all stages and recorded in `blocked_issues`. Only an explicit
+    `CLOSED` state resolves a blocker, so issues become eligible automatically once their
+    prerequisites close. Orchestrator-only cleanup stages (e.g. `done`) stay exempt so
+    leftover worktrees are always reclaimed.
     """
+    normalized_repo = _normalize_repo_slug(repo_slug)
+    seeded_states: dict[tuple[str | None, int], str] = {}
+    for task in tasks:
+        if extract_repo_slug(task.url) is None:
+            seeded_states[(normalized_repo, task.issue_number)] = (
+                task.state.strip().upper()
+            )
+    if known_blocker_states:
+        seeded_states.update(known_blocker_states)
+    unresolved = resolve_open_blockers(tasks, known_states=seeded_states)
+
     pr_ready: list[TaskContext] = []
     build_review: list[TaskContext] = []
     actionable: list[TaskContext] = []
+    blocked: list[BlockedIssue] = []
     pr_gate_labels = (
         config.publish_pr_labels() if config is not None else {LABEL_PR_READY}
     )
     for task in tasks:
         stage = task.stage_for_config(config)
+        exempt = (
+            config.stage_capabilities(stage).orchestrator_only
+            if config is not None
+            else stage == "done"
+        )
+        pending = (
+            []
+            if exempt
+            else list(
+                unresolved.get((extract_repo_slug(task.url), task.issue_number), ())
+            )
+        )
         if any(lbl in pr_gate_labels for lbl in task.labels):
             pr_ready.append(task)
         elif (
             config.is_branch_contending_stage(stage)
             if config is not None
             else stage in ("build", "review")
-        ):
+        ) and not pending:
             build_review.append(task)
         if stage is not None:
-            actionable.append(task)
+            if pending:
+                blocked.append(BlockedIssue(task=task, blockers=pending))
+            else:
+                actionable.append(task)
 
     pr_ready.sort(key=lambda t: t.issue_number)
     build_review.sort(key=lambda t: t.issue_number)
+    actionable.sort(key=lambda t: t.issue_number)
+    blocked.sort(key=lambda b: b.task.issue_number)
     build_review = build_review[:max_active_branches_per_repo]
     return RepoAdmission(
         repo_slug=repo_slug,
         pr_ready_issues=pr_ready,
         build_review_issues=build_review,
         actionable_issues=actionable,
+        blocked_issues=blocked,
+        dependency_cycles=detect_blocker_cycles(
+            tasks,
+            unresolved_blockers=unresolved,
+            default_repo_slug=normalized_repo,
+        ),
     )
 
 
