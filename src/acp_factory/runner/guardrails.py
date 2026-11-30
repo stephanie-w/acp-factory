@@ -341,18 +341,35 @@ def _python_code_dumps_environ(code: str) -> bool:
     except SyntaxError:
         return "os.environ" in code
 
+    module_aliases = {"os"}
+    environ_names: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "os":
+                    module_aliases.add(alias.asname or alias.name)
+        elif isinstance(node, ast.ImportFrom) and node.module == "os":
+            for alias in node.names:
+                if alias.name in ("environ", "environb"):
+                    environ_names.add(alias.asname or alias.name)
+
     parents: dict[ast.AST, ast.AST] = {}
     for parent in ast.walk(tree):
         for child in ast.iter_child_nodes(parent):
             parents[child] = parent
 
     for node in ast.walk(tree):
-        if not (
-            isinstance(node, ast.Attribute)
-            and node.attr in ("environ", "environb")
-            and isinstance(node.value, ast.Name)
-            and node.value.id == "os"
-        ):
+        if isinstance(node, ast.Attribute):
+            if not (
+                node.attr in ("environ", "environb")
+                and isinstance(node.value, ast.Name)
+                and node.value.id in module_aliases
+            ):
+                continue
+        elif isinstance(node, ast.Name):
+            if not (isinstance(node.ctx, ast.Load) and node.id in environ_names):
+                continue
+        else:
             continue
         parent = parents.get(node)
         if isinstance(parent, ast.Attribute) and parent.attr == "get":
@@ -407,10 +424,18 @@ def _split_command_text(cmd_str: str) -> list[list[str]]:
     return _iter_command_segments(_strip_redirections(_tokenize_command(cmd_str)))
 
 
+def _is_bundled_short_flag(arg: str, flag: str) -> bool:
+    """Return True when *flag* is bundled in a short option cluster such as ``-lc``."""
+    if not arg.startswith("-") or arg.startswith("--"):
+        return False
+    cluster = arg[1:]
+    return bool(cluster) and cluster.isalpha() and flag in cluster
+
+
 def _shell_wrapper_payload(args: Sequence[str]) -> str | None:
     """Return the command string passed to a shell wrapper's ``-c`` option."""
     for index, arg in enumerate(args):
-        if arg == "-c":
+        if _is_bundled_short_flag(arg, "c"):
             return args[index + 1] if index + 1 < len(args) else None
         if not arg.startswith("-"):
             return None

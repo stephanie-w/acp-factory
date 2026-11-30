@@ -534,6 +534,45 @@ def test_python_os_environ_probe_blocked(cmd: str) -> None:
 @pytest.mark.parametrize(
     "cmd",
     [
+        'python -c "import os as o; print(o.environ)"',
+        'python3 -c "import os as o; print(dict(o.environ))"',
+        'python3 -c "import os as o, pprint; pprint.pprint(dict(o.environ))"',
+        'python3 -c "import os as o; print(list(o.environ.items()))"',
+        'python3 -c "import os as o; print(o.environb)"',
+        'python3 -c "from os import environ; print(environ)"',
+        'python3 -c "from os import environ; print(dict(environ))"',
+        'python3 -c "from os import environ; print(environ.items())"',
+        'python3 -c "from os import environ as e; print(e)"',
+        'python3 -c "from os import environ as e; print(dict(e))"',
+        'python3 -c "from os import environb as e; print(e)"',
+        '/usr/bin/python3 -c "import os as o; print(o.environ)"',
+        'uv run python -c "import os as o; print(o.environ)"',
+    ],
+)
+def test_python_environ_alias_probe_blocked(cmd: str) -> None:
+    safe, reason = is_command_safe(cmd)
+    assert safe is False
+    assert "environment" in (reason or "").lower()
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        "python -c \"import os as o; print(o.environ.get('USER'))\"",
+        "python3 -c \"from os import environ; print(environ['HOME'])\"",
+        "python3 -c \"from os import environ as e; print(e.get('HOME'))\"",
+        "python3 -c \"print('from os import environ')\"",
+    ],
+)
+def test_python_environ_alias_reads_pass(cmd: str) -> None:
+    safe, reason = is_command_safe(cmd)
+    assert safe is True, reason
+    assert reason is None
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
         "env FOO=bar pytest",
         "/usr/bin/env python3 -m unittest",
         "env -u TOKEN pytest",
@@ -583,6 +622,37 @@ def test_env_dump_wrapper_bypasses_blocked(cmd: str) -> None:
     safe, reason = is_command_safe(cmd)
     assert safe is False
     assert "environment" in (reason or "").lower()
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        "bash -lc 'env'",
+        "bash -ilc 'env'",
+        "sh -ec 'printenv'",
+        "bash -lc printenv",
+        "zsh -lc 'export -p'",
+    ],
+)
+def test_bundled_shell_flag_env_dump_blocked(cmd: str) -> None:
+    safe, reason = is_command_safe(cmd)
+    assert safe is False
+    assert "environment" in (reason or "").lower()
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        "bash -n script.sh",
+        "bash -x script.sh",
+        "sh -l",
+        "bash -lc 'echo env'",
+    ],
+)
+def test_bundled_shell_flag_safe_commands_pass(cmd: str) -> None:
+    safe, reason = is_command_safe(cmd)
+    assert safe is True, reason
+    assert reason is None
 
 
 @pytest.mark.parametrize(
