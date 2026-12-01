@@ -286,3 +286,9 @@ acp-factory issue 42 --max-turns 5
 - **[Stateless Fleet Orchestration & Review Hardening (`docs/fleet-orchestration.md`)](docs/fleet-orchestration.md)**: Architecture and invariants for multi-repo admission control, delta-focused review rounds, 3-round circuit breakers, and `REVIEWED_AT == HEAD` publish guards.
 - **[Unattended Scheduling (`docs/scheduling.md`)](docs/scheduling.md)**: Running `acp-factory next` on a cron or systemd timer, with environment requirements, overlap protection, and ready-to-use recipes.
 - **[Implementation Roadmap (`TODO.md`)](TODO.md)**: Current status and upcoming milestones.
+
+---
+
+## License
+
+This project is licensed under the [MIT License](LICENSE).
