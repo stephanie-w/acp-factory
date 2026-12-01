@@ -1,0 +1,144 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg viewBox="0 0 960 760" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="pr-flow-title pr-flow-desc" id="pr-flow-root">
+        <title id="pr-flow-title">Issue to reviewed pull request</title>
+        <desc id="pr-flow-desc">Simplified state machine of the acp-factory PR flow: an issue moves through triage, spec, build, and review agent stages, paused at two human gates for spec approval and PR merge.</desc>
+        <defs>
+      <style>@import url('https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&amp;family=Geist:wght@400;500;600&amp;family=Geist+Mono:wght@400;500;600&amp;family=Noto+Serif:ital@0;1&amp;family=Noto+Sans+KR:wght@400;500;600&amp;family=Noto+Serif+KR:wght@400&amp;family=Noto+Sans+TC:wght@400;500;600&amp;family=Noto+Serif+TC:wght@400&amp;display=swap');
+      #pr-flow-root { --color-paper:   #f5f5f5;
+      --color-ink:     #2d3142;
+      --color-muted:   #4f5d75;
+      --color-soft:    #5a6580;
+      --color-accent:  #bf4520;
+      --font-sans:     'Geist', system-ui, sans-serif;
+      --font-serif:    'Instrument Serif', serif;
+      --font-mono:     'Geist Mono', ui-monospace, monospace; }
+      #pr-flow-root { font-family: var(--font-sans); color: var(--color-ink); }
+      #pr-flow-root .diagram-container { width: 100%; overflow-x: auto; }</style>
+          <marker id="pr-flow-arrow" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#4f5d75"/></marker>
+          <marker id="pr-flow-arrow-accent" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#bf4520"/></marker>
+        </defs>
+
+        <rect width="100%" height="100%" fill="#f5f5f5"/>
+
+        <!-- Zones -->
+        <rect x="112" y="88" width="300" height="620" rx="8" fill="#2d3142" stroke="#2d3142" stroke-width="0.8" fill-opacity="0.02" stroke-opacity="0.10"/>
+        <rect x="124" y="92" width="112" height="12" rx="2" fill="#f5f5f5"/>
+        <text x="180" y="101" fill="#5a6580" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.14em">AGENT STAGES</text>
+
+        <rect x="620" y="88" width="220" height="620" rx="8" fill="#2d3142" stroke="#2d3142" stroke-width="0.8" fill-opacity="0.02" stroke-opacity="0.10" />
+        <rect x="632" y="92" width="112" height="12" rx="2" fill="#f5f5f5"/>
+        <text x="688" y="101" fill="#5a6580" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.14em">HUMAN GATES</text>
+
+        <!-- EDGES -->
+
+        <!-- start -> Triage -->
+        <line x1="266" y1="118" x2="266" y2="146" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#pr-flow-arrow)"/>
+
+        <!-- Triage -> Spec -->
+        <line x1="266" y1="210" x2="266" y2="238" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#pr-flow-arrow)"/>
+
+        <!-- Spec -> Gate1 (right) -->
+        <path d="M 392,270 H 640" fill="none" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#pr-flow-arrow)"/>
+
+        <!-- Gate1 -> Build (exit bottom, down to spine) -->
+        <path d="M 730,302 V 332 H 266 V 362" fill="none" stroke="#bf4520" stroke-width="1.4" marker-end="url(#pr-flow-arrow-accent)"/>
+
+        <!-- Build -> Review -->
+        <line x1="266" y1="426" x2="266" y2="454" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#pr-flow-arrow)"/>
+
+        <!-- Review -> Gate2 (right) -->
+        <path d="M 392,470 H 640" fill="none" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#pr-flow-arrow)"/>
+
+        <!-- Gate2 -> Done (exit bottom, route around Review) -->
+        <path d="M 730,518 V 546 H 266 V 562" fill="none" stroke="#bf4520" stroke-width="1.4" marker-end="url(#pr-flow-arrow-accent)"/>
+
+        <!-- Done -> end -->
+        <line x1="266" y1="626" x2="266" y2="654" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#pr-flow-arrow)"/>
+
+        <!-- ARROW LABELS -->
+
+        <rect x="246" y="130" width="72" height="12" rx="2" fill="#f5f5f5"/>
+        <text x="282" y="140" fill="#4f5d75" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.06em">TRIAGE</text>
+
+        <rect x="246" y="222" width="72" height="12" rx="2" fill="#f5f5f5"/>
+        <text x="282" y="232" fill="#4f5d75" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.06em">OK · SPEC</text>
+
+        <rect x="470" y="258" width="80" height="12" rx="2" fill="#f5f5f5"/>
+        <text x="510" y="268" fill="#4f5d75" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.06em">SPEC READY</text>
+
+        <rect x="474" y="320" width="52" height="12" rx="2" fill="#f5f5f5"/>
+        <text x="500" y="330" fill="#bf4520" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.06em">BUILD</text>
+
+        <rect x="246" y="438" width="96" height="12" rx="2" fill="#f5f5f5"/>
+        <text x="294" y="448" fill="#4f5d75" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.06em">PASS · REVIEW</text>
+
+        <rect x="470" y="458" width="80" height="12" rx="2" fill="#f5f5f5"/>
+        <text x="510" y="468" fill="#4f5d75" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.06em">ACCEPTED</text>
+
+        <rect x="474" y="534" width="52" height="12" rx="2" fill="#f5f5f5"/>
+        <text x="500" y="544" fill="#bf4520" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.06em">MERGED</text>
+
+        <!-- NODES -->
+
+        <circle cx="266" cy="110" r="6" fill="#2d3142"/>
+
+        <!-- Triage -->
+        <rect x="140" y="146" width="252" height="64" rx="6" fill="#f5f5f5"/>
+        <rect x="140" y="146" width="252" height="64" rx="6" fill="#4f5d75" stroke="#5a6580" stroke-width="1" fill-opacity="0.10"/>
+        <text x="266" y="182" fill="#2d3142" font-size="14" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Triage</text>
+        <text x="266" y="200" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">agent · read-only</text>
+
+        <!-- Spec -->
+        <rect x="140" y="238" width="252" height="64" rx="6" fill="#f5f5f5"/>
+        <rect x="140" y="238" width="252" height="64" rx="6" fill="#4f5d75" stroke="#5a6580" stroke-width="1" fill-opacity="0.10"/>
+        <text x="266" y="274" fill="#2d3142" font-size="14" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Spec</text>
+        <text x="266" y="292" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">agent · read-only</text>
+
+        <!-- Build -->
+        <rect x="140" y="362" width="252" height="64" rx="6" fill="#f5f5f5"/>
+        <rect x="140" y="362" width="252" height="64" rx="6" fill="#4f5d75" stroke="#5a6580" stroke-width="1" fill-opacity="0.10"/>
+        <text x="266" y="398" fill="#2d3142" font-size="14" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Build</text>
+        <text x="266" y="416" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">worktree · checks</text>
+
+        <!-- Review -->
+        <rect x="140" y="454" width="252" height="64" rx="6" fill="#f5f5f5"/>
+        <rect x="140" y="454" width="252" height="64" rx="6" fill="#4f5d75" stroke="#5a6580" stroke-width="1" fill-opacity="0.10"/>
+        <text x="266" y="490" fill="#2d3142" font-size="14" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Review</text>
+        <text x="266" y="508" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">skeptical · secure</text>
+
+        <!-- Done -->
+        <rect x="140" y="562" width="252" height="64" rx="6" fill="#f5f5f5"/>
+        <rect x="140" y="562" width="252" height="64" rx="6" fill="#2d3142" stroke="#4f5d75" stroke-width="1" fill-opacity="0.05"/>
+        <text x="266" y="598" fill="#2d3142" font-size="14" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Done</text>
+        <text x="266" y="616" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">cleanup</text>
+
+        <!-- Gate 1 -->
+        <rect x="640" y="238" width="180" height="64" rx="6" fill="#f5f5f5"/>
+        <rect x="640" y="238" width="180" height="64" rx="6" fill="#bf4520" stroke="#bf4520" stroke-width="1" fill-opacity="0.08"/>
+        <text x="730" y="274" fill="#2d3142" font-size="14" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Gate 1 · Spec Ready</text>
+        <text x="730" y="292" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">HUMAN GATE</text>
+
+        <!-- Gate 2 -->
+        <rect x="640" y="454" width="180" height="64" rx="6" fill="#f5f5f5"/>
+        <rect x="640" y="454" width="180" height="64" rx="6" fill="#bf4520" stroke="#bf4520" stroke-width="1" fill-opacity="0.08"/>
+        <text x="730" y="490" fill="#2d3142" font-size="14" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Gate 2 · PR Ready</text>
+        <text x="730" y="508" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">HUMAN GATE</text>
+
+        <circle cx="266" cy="662" r="8" fill="none" stroke="#2d3142" stroke-width="1.5"/>
+        <circle cx="266" cy="662" r="5" fill="#2d3142"/>
+
+        <!-- Legend -->
+        <line x1="140" y1="700" x2="820" y2="700" stroke="#2d3142" stroke-width="0.8" stroke-opacity="0.10"/>
+
+        <line x1="140" y1="714" x2="168" y2="714" stroke="#bf4520" stroke-width="1.4" marker-end="url(#pr-flow-arrow-accent)"/>
+        <text x="176" y="717" fill="#4f5d75" font-size="8.5" font-family="'Geist', sans-serif">Approval / accepted</text>
+
+        <line x1="400" y1="714" x2="428" y2="714" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#pr-flow-arrow)"/>
+        <text x="436" y="717" fill="#4f5d75" font-size="8.5" font-family="'Geist', sans-serif">Advance</text>
+
+        <rect x="600" y="709" width="14" height="10" rx="2" fill="#bf4520" stroke="#bf4520" stroke-width="1" fill-opacity="0.08"/>
+        <text x="620" y="717" fill="#4f5d75" font-size="8.5" font-family="'Geist', sans-serif">Human gate</text>
+
+        <rect x="730" y="709" width="14" height="10" rx="2" fill="#4f5d75" stroke="#5a6580" stroke-width="1" fill-opacity="0.10"/>
+        <text x="750" y="717" fill="#4f5d75" font-size="8.5" font-family="'Geist', sans-serif">Agent stage</text>
+      </svg>
