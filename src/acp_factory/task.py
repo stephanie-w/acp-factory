@@ -12,15 +12,14 @@ from typing import TYPE_CHECKING, Any
 from pydantic import BaseModel, Field, field_validator
 
 from .acp.events import UsageTotals
+from .env import FACTORY_BOT_EMAIL as FACTORY_BOT_EMAIL
+from .env import FACTORY_BOT_NAME as FACTORY_BOT_NAME
 
 if TYPE_CHECKING:
     from .config import FactoryConfig
 
 FACTORY_BLOCK_START = "<!-- factory:start -->"
 FACTORY_BLOCK_END = "<!-- factory:end -->"
-
-FACTORY_BOT_NAME = "acp-factory[bot]"
-FACTORY_BOT_EMAIL = "acp-factory[bot]@users.noreply.github.com"
 
 _ATTRIBUTION_BANNER_RE = re.compile(
     r"^[ \t]*>\s*🤖\s*\*\*acp-factory\*\*\s*\|[^\n]*\n*",

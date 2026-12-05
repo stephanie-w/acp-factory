@@ -936,7 +936,7 @@ async def test_run_issue_stage_dry_run_never_mutates_github(tmp_path: Path) -> N
 async def test_readonly_gh_shim_blocks_mutating_commands(tmp_path: Path) -> None:
     import asyncio
 
-    from acp_factory.runner.checks import build_workspace_env
+    from acp_factory.env import build_workspace_env
 
     env = build_workspace_env(tmp_path, restrict_gh_writes=True)
     proc = await asyncio.create_subprocess_exec(

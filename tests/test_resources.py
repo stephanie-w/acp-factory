@@ -21,6 +21,7 @@ from acp_factory.config import (
     FactoryConfig,
     StageBranchConfig,
 )
+from acp_factory.env import build_workspace_env
 from acp_factory.resources import (
     get_bundled_resources_dir,
     load_bundled_text,
@@ -28,7 +29,7 @@ from acp_factory.resources import (
     resolve_resource_dirs,
     resolve_resources,
 )
-from acp_factory.runner.checks import build_workspace_env, run_single_check
+from acp_factory.runner.checks import run_single_check
 from acp_factory.runner.guardrails import is_path_contained
 from acp_factory.runner.orchestrator import run_factory
 

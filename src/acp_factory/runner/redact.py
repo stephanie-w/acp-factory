@@ -7,7 +7,7 @@ import re
 from collections.abc import Mapping
 from typing import Any
 
-from .checks import is_sensitive_env
+from ..env import is_sensitive_env
 
 REDACTED_PLACEHOLDER = "[REDACTED]"
 DEFAULT_MIN_ENV_VALUE_LEN = 8
