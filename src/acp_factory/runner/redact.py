@@ -11,6 +11,10 @@ from ..env import is_sensitive_env
 
 REDACTED_PLACEHOLDER = "[REDACTED]"
 DEFAULT_MIN_ENV_VALUE_LEN = 8
+# Known non-secret AWS configuration vars matched by the broad `^AWS_` pattern.
+_NON_SECRET_ENV_NAMES: frozenset[str] = frozenset(
+    {"AWS_REGION", "AWS_DEFAULT_REGION", "AWS_PROFILE"}
+)
 
 # Ordered token formats observed in agent output, shell checks, and tool logs.
 _TOKEN_PATTERNS: tuple[re.Pattern[str], ...] = (
@@ -31,11 +35,13 @@ _PEM_PRIVATE_KEY_RE = re.compile(
 def _sensitive_env_values(env: Mapping[str, str] | None, min_env_len: int) -> list[str]:
     """Return distinct sensitive environment values, longest first."""
     source = os.environ if env is None else env
-    values = {
-        value
-        for key, value in source.items()
-        if is_sensitive_env(key) and len(value) >= min_env_len and value.strip()
-    }
+    values: set[str] = set()
+    for key, value in source.items():
+        if key.upper() in _NON_SECRET_ENV_NAMES or not is_sensitive_env(key):
+            continue
+        stripped = value.strip()
+        if len(stripped) >= min_env_len:
+            values.add(stripped)
     return sorted(values, key=len, reverse=True)
 
 

@@ -147,3 +147,42 @@ def test_redact_json_value_recurses_and_preserves_shape() -> None:
     assert redacted["nested"][1]["ok"] is True
     assert redacted["tuple"][1:] == (1.5, None)
     assert json.loads(dumped)["nested"][0] == f"value {REDACTED_PLACEHOLDER}"
+
+
+@pytest.mark.parametrize(
+    ("text", "env", "expected"),
+    [
+        (
+            "region=us-east-1 default=eu-central-1 profile=my-dev-profile",
+            {
+                "AWS_REGION": "us-east-1",
+                "AWS_DEFAULT_REGION": "eu-central-1",
+                "AWS_PROFILE": "my-dev-profile",
+            },
+            "region=us-east-1 default=eu-central-1 profile=my-dev-profile",
+        ),
+        (
+            f"region=us-east-1 secret={LONG_SECRET}",
+            {
+                "aws_region": "us-east-1",
+                "AWS_SECRET_ACCESS_KEY": LONG_SECRET,
+            },
+            f"region=us-east-1 secret={REDACTED_PLACEHOLDER}",
+        ),
+        (
+            f"trimmed={LONG_SECRET}",
+            {"MY_API_TOKEN": f"  {LONG_SECRET}  "},
+            f"trimmed={REDACTED_PLACEHOLDER}",
+        ),
+        (
+            "short=abc123",
+            {"MY_API_TOKEN": "   abc123   "},
+            "short=abc123",
+        ),
+    ],
+)
+def test_redact_secrets_aws_allowlist_and_stripped_env_values(
+    text: str, env: dict[str, str], expected: str
+) -> None:
+    """Non-secret AWS vars stay readable; padded secrets redact trimmed form with length guard on stripped length."""
+    assert redact_secrets(text, env=env) == expected

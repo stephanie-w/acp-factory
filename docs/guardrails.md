@@ -65,9 +65,9 @@ To prevent the orchestrator's own virtualenv, runtime, or host credentials from 
 
 ### Automatic Secret Redaction
 
-Even with environment isolation, agents or checks can print credentials that would otherwise persist in plaintext. `runner/redact.py` masks values of sensitive environment variables (same `DEFAULT_SENSITIVE_ENV_PATTERNS`, values of at least 8 characters) and known token formats—GitHub (`ghp_`, `github_pat_`, `gho_`), OpenAI/Anthropic `sk-` keys, AWS access key IDs, Slack and Google API tokens, `Bearer` credentials, and PEM private keys—replacing them with `[REDACTED]`.
+Even with environment isolation, agents or checks can print credentials that would otherwise persist in plaintext. `runner/redact.py` masks values of sensitive environment variables (same `DEFAULT_SENSITIVE_ENV_PATTERNS`, excluding non-secret `AWS_REGION`, `AWS_DEFAULT_REGION`, and `AWS_PROFILE`, with stripped values of at least 8 characters) and known token formats—GitHub (`ghp_`, `github_pat_`, `gho_`), OpenAI/Anthropic `sk-` keys, AWS access key IDs, Slack and Google API tokens, `Bearer` credentials, and PEM private keys—replacing them with `[REDACTED]`.
 
-Redaction runs at the persistence boundary, so `transcript.md`, `transcript.json`, `transcript.summary.json`, `check-<n>-<slug>.log`, `setup.log`, `report.md`, `implementation-notes.md`, and `--export-transcript` output never contain the raw values. In-memory verdict and check evaluation still uses the original text.
+Redaction runs at the persistence boundary, so `transcript.md`, `transcript.json`, `transcript.summary.json`, `check-<n>-<slug>.log`, `setup.log`, `report.md`, `implementation-notes.md`, and `--export-transcript` output never contain the raw values. In-memory verdict and check evaluation still uses the original text. Note that JSON dictionary keys are intentionally preserved to keep persisted schemas intact, and arbitrary plaintext secrets that neither match a sensitive environment variable nor a known token format are not masked.
 
 ### Allowlisting with `keep_env`
 
