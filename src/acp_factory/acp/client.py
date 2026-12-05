@@ -17,7 +17,6 @@ from typing import Any
 
 from acpterm import agent_cache as acpterm_agent_cache
 from acpterm.acp_agent import ACPAgent
-from acpterm.config import Config as AcptermConfig
 from rich.console import Console
 from rich.markup import escape as escape_markup
 
@@ -228,7 +227,6 @@ class FactoryACPClient:
         self, *, load_existing: bool = False, fork_from: str | None = None
     ) -> None:
         """Spawn the ACP agent process in the target workspace and initialize a session."""
-        acpterm_cfg = AcptermConfig.load()
         effective_fork_from = fork_from if fork_from is not None else self.fork_from
         self.forked = False
 
@@ -260,7 +258,6 @@ class FactoryACPClient:
                     run=hook_cmd,
                 )
             )
-        hooks.extend(acpterm_cfg.hooks)
 
         self._agent = self.spawner.create_agent(
             workspace=self.workspace,
