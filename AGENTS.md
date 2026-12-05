@@ -118,6 +118,7 @@ Before signaling completion, verify:
 ### Codebase Map (`src/acp_factory/`)
 - `cli.py`: Typer CLI entrypoints (`run`, `issue`, `next`, `review`, `status`, `init`).
 - `config.py`: `FactoryConfig`, `StageConfig`, `CheckConfig`, `FleetConfig`, and `resolve_resources_dir`.
+- `env.py`: Workspace subprocess environment isolation (`build_workspace_env`), sensitive-env detection, bot identity, ripgrep config, and read-only `gh` shim.
 - `acp/client.py`: `FactoryACPClient` wrapping `acpterm.acp_agent.ACPAgent`, `resolve_persona_text`, and `resolve_skill_paths`.
 - `acp/spawn.py`: Process-spawn adapter sealing `acpterm` command resolution, workspace env, and stdio transport spawn.
 - `acp/events.py`: `TurnEventTracker` and Markdown transcript recorder.
@@ -126,7 +127,7 @@ Before signaling completion, verify:
 - `runner/integrity.py`: Pre/post review integrity snapshots (`ReviewSnapshot`), publish drift detection (`IntegrityDrift`), and failure-verdict projection shared by issue and branch reviews.
 - `runner/artifacts.py`: `RunArtifactStore` for persisting `run.json`, transcripts, reports, build notes, and `latest*` pointers.
 - `runner/prompts.py`: Initial/retry/revision/delta-review prompt builders and budget-cap checks.
-- `runner/checks.py`: Sequential shell & agent review check runner (`$FACTORY_SKILLS_DIR`, `$FACTORY_RESPONSE_FILE`, read-only `gh` shim).
+- `runner/checks.py`: Sequential shell & agent review check runner (`$FACTORY_RESPONSE_FILE`) with output truncation and verdict parsing.
 - `runner/worktree.py`: Git worktree lifecycle (`.worktrees/issue-<id>`) and fleet checkout validation.
 - `task.py`: `TaskContext`, `<!-- factory:start/end -->` and `<!-- factory:meta -->` parsers, and markdown renderers.
 - `verdict.py`: `StageVerdict`, `parse_stage_verdict`, and the status/verdict state machine that maps stage responses to label transitions.

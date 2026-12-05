@@ -44,9 +44,9 @@ For `execute` / `command` / `bash` requests, commands are checked against:
 
 ---
 
-## 2. Read-Only `gh` CLI Shim (`runner/checks.py`)
+## 2. Read-Only `gh` CLI Shim (`env.py`)
 
-[`build_workspace_env()`](../src/acp_factory/runner/checks.py) prepends a generated `gh` wrapper (`_GH_READONLY_SHIM_SCRIPT`) to `PATH` for ACP agents and check subprocesses:
+[`build_workspace_env()`](../src/acp_factory/env.py) prepends a generated `gh` wrapper (`_GH_READONLY_SHIM_SCRIPT`) to `PATH` for ACP agents and check subprocesses:
 
 - **Allowed:** Read-only queries (`gh issue view`, `gh pr view`, `gh pr diff`, `gh api` reads, etc.) are forwarded to the real `gh` binary.
 - **Blocked (exit 1):** Mutating subcommands—`edit`, `create`, `comment`, `close`, `reopen`, `delete`, `merge`, `lock`, `unlock`, `transfer`, `pin`, `unpin`, `ready`, `review`—are rejected.
@@ -54,7 +54,7 @@ For `execute` / `command` / `bash` requests, commands are checked against:
 
 ---
 
-## 3. Subprocess Environment Isolation (`runner/checks.py`)
+## 3. Subprocess Environment Isolation (`env.py`)
 
 To prevent the orchestrator's own virtualenv, runtime, or host credentials from leaking into target repositories, `build_workspace_env()` strips `DEFAULT_HOST_ENV_STRIP` variables and any host variable whose name matches `DEFAULT_SENSITIVE_ENV_PATTERNS` before spawning setup commands, checks, or ACP agents:
 

@@ -24,6 +24,7 @@ from acpterm.acp_agent import ACPAgent
 from acpterm.config import Config as AcptermConfig
 
 from ..config import AgentConfig
+from ..env import build_workspace_env
 
 _FORK_UNSUPPORTED_MESSAGE = "does not support session/fork"
 
@@ -181,8 +182,6 @@ class AcptermProcessSpawner:
 
     def build_env(self, spec: SpawnSpec) -> dict[str, str]:
         """Build the workspace environment, including the read-only ``gh`` shim."""
-        from ..runner.checks import build_workspace_env
-
         return build_workspace_env(
             spec.workspace,
             restrict_gh_writes=True,
