@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import re
 import shlex
@@ -11,7 +12,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .config import FactoryConfig, resolve_runs_dir
+from .config import BlockedByMode, FactoryConfig, resolve_runs_dir
 from .repo import resolve_main_repo_root
 from .task import (
     LABEL_PR_READY,
@@ -31,6 +32,115 @@ from .task import (
 from .verdict import StageVerdict
 
 ISSUE_JSON_FIELDS = "number,title,state,body,labels,comments,url,blockedBy"
+ISSUE_JSON_FIELDS_WITHOUT_BLOCKED_BY = "number,title,state,body,labels,comments,url"
+
+logger = logging.getLogger(__name__)
+
+# Capability detection is process/session-scoped: one probe failure per host is
+# enough to skip `blockedBy` for the rest of this batch command.
+_BLOCKED_BY_UNSUPPORTED_HOSTS: set[str] = set()
+_BLOCKED_BY_WARNED_HOSTS: set[str] = set()
+
+_UNSUPPORTED_BLOCKED_BY_PATTERNS = (
+    re.compile(r"unknown json field:\s*[\"']?blockedby[\"']?", re.IGNORECASE),
+    re.compile(r"field\s+[\"']?blockedby[\"']?\s+doesn't exist", re.IGNORECASE),
+    re.compile(r"cannot query field\s+[\"']?blockedby[\"']?", re.IGNORECASE),
+)
+
+
+def reset_blocked_by_cache() -> None:
+    """Clear the per-process `blockedBy` capability cache (test isolation helper)."""
+    _BLOCKED_BY_UNSUPPORTED_HOSTS.clear()
+    _BLOCKED_BY_WARNED_HOSTS.clear()
+
+
+def _resolve_github_host(repo_slug: str | None) -> str:
+    """Derive a cache key for the GitHub host targeted by `repo_slug` or `GH_HOST`."""
+    if repo_slug:
+        parts = repo_slug.split("/")
+        if len(parts) >= 3:
+            for part in parts:
+                if "." in part or ":" in part:
+                    return part.lower()
+    env_host = os.environ.get("GH_HOST", "").strip()
+    if env_host:
+        return env_host.lower()
+    return "default"
+
+
+def _is_unsupported_blocked_by_error(exc: GitHubError) -> bool:
+    """Return True only when `gh` reports that the `blockedBy` field is unsupported."""
+    message = str(exc)
+    return any(pattern.search(message) for pattern in _UNSUPPORTED_BLOCKED_BY_PATTERNS)
+
+
+async def _run_issue_json_gh(
+    args: list[str],
+    cwd: Path,
+    *,
+    repo_slug: str | None = None,
+    blocked_by_mode: BlockedByMode = "auto",
+    extra_args: Sequence[str] = (),
+) -> str:
+    """Run a `gh issue` JSON query honoring the configured `blockedBy` policy.
+
+    `args` carries the subcommand and non-JSON flags; this helper appends `--json`
+    plus the appropriate field list. Unsupported-field failures in `auto` mode are
+    cached per host and retried once without `blockedBy`, while every other
+    `GitHubError` propagates unchanged.
+    """
+    if blocked_by_mode not in ("auto", "required", "off"):
+        raise ValueError(f"unsupported blocked_by mode: {blocked_by_mode!r}")
+
+    host_key = _resolve_github_host(repo_slug)
+
+    def command(fields: str) -> list[str]:
+        cmd = [*args, "--json", fields]
+        if repo_slug:
+            cmd.extend(["--repo", repo_slug])
+        cmd.extend(extra_args)
+        return cmd
+
+    def warn_once() -> None:
+        if host_key in _BLOCKED_BY_WARNED_HOSTS:
+            return
+        _BLOCKED_BY_WARNED_HOSTS.add(host_key)
+        logger.warning(
+            "GitHub host %r does not support native `blockedBy` issue dependencies; "
+            "dependency gating is disabled for this session. Upgrade the `gh` CLI or "
+            'set `[github] blocked_by = "off"` in .factory/config.toml to skip the probe.',
+            host_key,
+        )
+
+    if blocked_by_mode == "off":
+        return await run_gh(command(ISSUE_JSON_FIELDS_WITHOUT_BLOCKED_BY), cwd=cwd)
+
+    if blocked_by_mode == "required":
+        try:
+            return await run_gh(command(ISSUE_JSON_FIELDS), cwd=cwd)
+        except GitHubError as exc:
+            if _is_unsupported_blocked_by_error(exc):
+                raise GitHubError(
+                    "Native `blockedBy` issue dependencies are required "
+                    '(`[github] blocked_by = "required"`) but this GitHub host or '
+                    "`gh` CLI does not support them. Upgrade `gh` or set "
+                    '`[github] blocked_by = "auto"` / "off" in '
+                    ".factory/config.toml for GitHub Enterprise Server."
+                ) from exc
+            raise
+
+    # auto
+    if host_key in _BLOCKED_BY_UNSUPPORTED_HOSTS:
+        return await run_gh(command(ISSUE_JSON_FIELDS_WITHOUT_BLOCKED_BY), cwd=cwd)
+    try:
+        return await run_gh(command(ISSUE_JSON_FIELDS), cwd=cwd)
+    except GitHubError as exc:
+        if not _is_unsupported_blocked_by_error(exc):
+            raise
+        _BLOCKED_BY_UNSUPPORTED_HOSTS.add(host_key)
+        warn_once()
+        return await run_gh(command(ISSUE_JSON_FIELDS_WITHOUT_BLOCKED_BY), cwd=cwd)
+
 
 # Blocker edges are attacker-influenceable, so cycle detection caps its
 # traversal instead of enumerating every elementary cycle on a dense graph.
@@ -108,19 +218,19 @@ async def run_gh(
 
 
 async def fetch_issue(
-    issue_number: int, cwd: Path, *, repo_slug: str | None = None
+    issue_number: int,
+    cwd: Path,
+    *,
+    repo_slug: str | None = None,
+    blocked_by_mode: BlockedByMode = "auto",
 ) -> TaskContext:
     """Fetch a single GitHub Issue and parse its body, factory block, labels, and human comments."""
-    cmd = [
-        "issue",
-        "view",
-        str(issue_number),
-        "--json",
-        ISSUE_JSON_FIELDS,
-    ]
-    if repo_slug:
-        cmd.extend(["--repo", repo_slug])
-    out = await run_gh(cmd, cwd=cwd)
+    out = await _run_issue_json_gh(
+        ["issue", "view", str(issue_number)],
+        cwd,
+        repo_slug=repo_slug,
+        blocked_by_mode=blocked_by_mode,
+    )
     data = json.loads(out)
     task = TaskContext.from_gh_json(data, repo_slug=repo_slug)
     try:
@@ -188,6 +298,7 @@ async def _list_issues_with_worktrees(
     repo_slug: str | None = None,
     scan_worktrees: bool = True,
     include_worktree: Callable[[TaskContext], bool] | None = None,
+    blocked_by_mode: BlockedByMode = "auto",
 ) -> list[TaskContext]:
     """Fetch open issues, admit them via `include`, then append unseen local worktree issues.
 
@@ -202,15 +313,15 @@ async def _list_issues_with_worktrees(
         "open",
         "--limit",
         str(limit),
-        "--json",
-        ISSUE_JSON_FIELDS,
     ]
-    if repo_slug:
-        cmd.extend(["--repo", repo_slug])
-    if label:
-        cmd.extend(["--label", label])
 
-    out = await run_gh(cmd, cwd=cwd)
+    out = await _run_issue_json_gh(
+        cmd,
+        cwd,
+        repo_slug=repo_slug,
+        blocked_by_mode=blocked_by_mode,
+        extra_args=("--label", label) if label else (),
+    )
     items = json.loads(out) if out else []
     tasks: list[TaskContext] = []
     seen_numbers: set[int] = set()
@@ -231,7 +342,10 @@ async def _list_issues_with_worktrees(
                     if issue_num not in seen_numbers:
                         try:
                             wt_task = await fetch_issue(
-                                issue_num, cwd=cwd, repo_slug=repo_slug
+                                issue_num,
+                                cwd=cwd,
+                                repo_slug=repo_slug,
+                                blocked_by_mode=blocked_by_mode,
                             )
                         except GitHubError:
                             continue
@@ -252,6 +366,7 @@ async def list_actionable_issues(
     repo_slug: str | None = None,
     include_branch_contending: bool = False,
     config: FactoryConfig | None = None,
+    blocked_by_mode: BlockedByMode | None = None,
 ) -> list[TaskContext]:
     """List GitHub Issues that have an actionable `factory:*` stage (including closed issues with leftover worktrees).
 
@@ -259,6 +374,9 @@ async def list_actionable_issues(
     gate issues (such as `pr-ready`) whose active stage is None but that still occupy a
     branch/PR slot.
     """
+    effective_mode: BlockedByMode = blocked_by_mode or (
+        config.github.blocked_by if config is not None else "auto"
+    )
     return await _list_issues_with_worktrees(
         cwd,
         include=lambda task: (
@@ -273,6 +391,7 @@ async def list_actionable_issues(
         repo_slug=repo_slug,
         scan_worktrees=not stage_label,
         include_worktree=lambda task: task.stage_for_config(config) == "done",
+        blocked_by_mode=effective_mode,
     )
 
 
@@ -282,18 +401,24 @@ async def list_all_factory_issues(
     limit: int = 50,
     repo_slug: str | None = None,
     scan_worktrees: bool = True,
+    config: FactoryConfig | None = None,
+    blocked_by_mode: BlockedByMode | None = None,
 ) -> list[TaskContext]:
     """Return open GitHub Issues carrying any `factory:*` label plus any closed issues that still have a local worktree.
 
     `scan_worktrees` is False when `cwd` is only a valid spawn directory (e.g. a missing
     fleet checkout falls back to `Path.cwd()`), so unrelated `.worktrees/` dirs are ignored.
     """
+    effective_mode: BlockedByMode = blocked_by_mode or (
+        config.github.blocked_by if config is not None else "auto"
+    )
     return await _list_issues_with_worktrees(
         cwd,
         include=lambda task: any(lbl.startswith("factory:") for lbl in task.labels),
         limit=limit,
         repo_slug=repo_slug,
         scan_worktrees=scan_worktrees,
+        blocked_by_mode=effective_mode,
     )
 
 

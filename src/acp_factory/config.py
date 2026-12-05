@@ -1049,6 +1049,22 @@ class GuardrailsConfig(BaseModel):
     )
 
 
+BlockedByMode = Literal["auto", "required", "off"]
+
+
+class GitHubConfig(BaseModel):
+    """GitHub Issue dependency (`blockedBy`) query policy."""
+
+    blocked_by: BlockedByMode = Field(
+        default="auto",
+        description=(
+            "How to request native `blockedBy` dependency edges: 'auto' probes and "
+            "falls back when unsupported, 'required' fails closed, 'off' omits the "
+            "field entirely (useful on GHES without Issue Dependencies)."
+        ),
+    )
+
+
 class FleetConfig(BaseModel):
     """Fleet orchestration configuration (multi-repo runs)."""
 
@@ -1216,6 +1232,7 @@ class FactoryConfig(BaseModel):
     retry: RetryConfig = Field(default_factory=RetryConfig)
     budget: BudgetConfig = Field(default_factory=BudgetConfig)
     guardrails: GuardrailsConfig = Field(default_factory=GuardrailsConfig)
+    github: GitHubConfig = Field(default_factory=GitHubConfig)
     fleet: FleetConfig | None = Field(
         default=None,
         description="Optional [fleet] multi-repo/organization orchestration section.",

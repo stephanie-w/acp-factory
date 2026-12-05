@@ -351,7 +351,7 @@ def test_scaffolded_config_files_come_from_bundled_templates(tmp_path: Path) -> 
     # template content drift that would silently change `init` output.
     expected_sha256 = {
         "factory.yaml": "e8aac907dbc7b310bb9bad1562021e439bda21712c5b266686328a07da576c3f",
-        ".factory/config.toml": "91af5b051ed21df9ccff2dd9751c7f6112b45ec7b4ad08fb83e39ce44c94be59",
+        ".factory/config.toml": "e9e0908d94424f069726eb6a39c3de681cedc66f95cf4a86d7e30a739f2b53c2",
         "apm.yml": "95140312db2d7109299f321c36662e74b322085d784d549b60d251b673b6f1ce",
     }
     for relative_path, expected_digest in expected_sha256.items():

@@ -1698,3 +1698,50 @@ async def test_collect_fleet_status_attaches_admission(tmp_path: Path) -> None:
     assert admission.dependency_cycles == [
         ["acme/repo#10", "acme/repo#11", "acme/repo#10"]
     ]
+
+
+# --- Issue #152: `[github] blocked_by` fleet plumbing -------------------------
+
+
+async def test_collect_fleet_status_forwards_blocked_by_config(tmp_path: Path) -> None:
+    from acp_factory.runner.loop import collect_fleet_status
+
+    cfg = FactoryConfig.model_validate(
+        {
+            "github": {"blocked_by": "off"},
+            "fleet": {"repositories": {"acme/core": str(tmp_path / "core")}},
+        }
+    )
+    with patch(
+        "acp_factory.runner.loop.list_all_factory_issues",
+        new=AsyncMock(return_value=[]),
+    ) as mock_list:
+        await collect_fleet_status(cfg)
+
+    forwarded = mock_list.call_args.kwargs["config"]
+    assert forwarded.github.blocked_by == "off"
+
+
+async def test_run_fleet_next_forwards_blocked_by_config(tmp_path: Path) -> None:
+    from acp_factory.runner.loop import run_fleet_next
+
+    cfg = FactoryConfig.model_validate(
+        {
+            "github": {"blocked_by": "off"},
+            "fleet": {"repositories": {"acme/core": str(tmp_path / "core")}},
+        }
+    )
+    with (
+        patch(
+            "acp_factory.runner.loop.ensure_fleet_repo_checkout",
+            new=AsyncMock(return_value=tmp_path),
+        ),
+        patch(
+            "acp_factory.runner.loop.list_actionable_issues",
+            new=AsyncMock(return_value=[]),
+        ) as mock_list,
+    ):
+        await run_fleet_next(cfg)
+
+    forwarded = mock_list.call_args.kwargs["config"]
+    assert forwarded.github.blocked_by == "off"
