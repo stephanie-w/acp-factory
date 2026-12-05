@@ -1292,11 +1292,11 @@ async def test_run_issue_stage_review_publish_sha_guard(
             "acp_factory.runner.loop.run_factory", new=AsyncMock(return_value=outcome)
         ),
         patch(
-            "acp_factory.runner.loop.get_head_sha",
+            "acp_factory.runner.integrity.get_head_sha",
             new=AsyncMock(side_effect=head_shas),
         ),
         patch(
-            "acp_factory.runner.loop.is_worktree_clean",
+            "acp_factory.runner.integrity.is_worktree_clean",
             new=AsyncMock(return_value=True),
         ),
         patch("acp_factory.runner.loop.update_issue_factory_block", new=AsyncMock()),
@@ -1773,11 +1773,11 @@ async def test_review_accept_with_existing_pr_embeds_section_without_double_edit
             "acp_factory.runner.loop.run_factory", new=AsyncMock(return_value=outcome)
         ),
         patch(
-            "acp_factory.runner.loop.get_head_sha",
+            "acp_factory.runner.integrity.get_head_sha",
             new=AsyncMock(return_value="pre-sha"),
         ),
         patch(
-            "acp_factory.runner.loop.is_worktree_clean",
+            "acp_factory.runner.integrity.is_worktree_clean",
             new=AsyncMock(return_value=True),
         ),
         patch("acp_factory.runner.loop.update_issue_factory_block", new=AsyncMock()),
@@ -1831,11 +1831,11 @@ async def test_review_maintains_issue_meta(tmp_path: Path) -> None:
             "acp_factory.runner.loop.run_factory", new=AsyncMock(return_value=outcome)
         ),
         patch(
-            "acp_factory.runner.loop.get_head_sha",
+            "acp_factory.runner.integrity.get_head_sha",
             new=AsyncMock(return_value="pre-sha"),
         ),
         patch(
-            "acp_factory.runner.loop.is_worktree_clean",
+            "acp_factory.runner.integrity.is_worktree_clean",
             new=AsyncMock(return_value=True),
         ),
         patch(

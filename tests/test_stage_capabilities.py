@@ -283,12 +283,12 @@ async def test_dirty_worktree_on_custom_review_stage_bounces_to_flow_apply_label
             return_value=wt_path,
         ),
         patch(
-            "acp_factory.runner.loop.get_head_sha",
+            "acp_factory.runner.integrity.get_head_sha",
             new_callable=AsyncMock,
             return_value="abc1234",
         ),
         patch(
-            "acp_factory.runner.loop.is_worktree_clean",
+            "acp_factory.runner.integrity.is_worktree_clean",
             new_callable=AsyncMock,
             return_value=False,
         ),
