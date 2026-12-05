@@ -1,0 +1,569 @@
+"""Unit and seam tests for post-run verdict application behind the GitHub-adapter seam."""
+
+from __future__ import annotations
+
+import ast
+from pathlib import Path
+from unittest.mock import AsyncMock, patch
+
+import pytest
+
+from acp_factory.acp.events import UsageTotals
+from acp_factory.config import FactoryConfig, FlowConfig, TransitionConfig
+from acp_factory.runner.integrity import ReviewSnapshot
+from acp_factory.runner.loop import run_issue_stage
+from acp_factory.runner.orchestrator import FactoryRunOutcome
+from acp_factory.runner.verdict_applier import (
+    apply_dirty_worktree_abort,
+    apply_orchestrator_stage,
+    apply_stage_outcome,
+)
+from acp_factory.task import (
+    LABEL_BUILD,
+    LABEL_COMPLETED,
+    LABEL_NEEDS_HUMAN,
+    LABEL_PR_READY,
+    LABEL_SPEC,
+    LABEL_SPEC_READY,
+    TaskContext,
+    parse_factory_meta,
+)
+from acp_factory.ui.display import FactoryDisplay
+
+VERDICT_APPLIER_PATH = (
+    Path(__file__).resolve().parents[1]
+    / "src"
+    / "acp_factory"
+    / "runner"
+    / "verdict_applier.py"
+)
+
+
+class _FakeGitHubAdapter:
+    """In-memory GitHub adapter recording mutations without any CLI calls."""
+
+    def __init__(self, task: TaskContext | None = None) -> None:
+        self.task = task
+        self.fetched: list[int] = []
+        self.updated_blocks: list[str] = []
+        self.transitions: list[str] = []
+        self.pushed_prs: list[str] = []
+        self.review_sections: list[str] = []
+
+    async def fetch_issue(
+        self,
+        issue_number: int,
+        *,
+        cwd: Path,
+        repo_slug: str | None = None,
+    ) -> TaskContext:
+        self.fetched.append(issue_number)
+        assert self.task is not None
+        return self.task
+
+    async def update_issue_factory_block(
+        self,
+        task: TaskContext,
+        new_factory_block: str,
+        *,
+        cwd: Path,
+        repo_slug: str | None = None,
+    ) -> str:
+        self.updated_blocks.append(new_factory_block)
+        return new_factory_block
+
+    async def transition_issue_label(
+        self,
+        task: TaskContext,
+        target_label: str,
+        *,
+        cwd: Path,
+        repo_slug: str | None = None,
+    ) -> list[str]:
+        self.transitions.append(target_label)
+        return [*task.labels, target_label]
+
+    async def push_and_create_or_update_pr(
+        self,
+        task: TaskContext,
+        *,
+        pr_body: str,
+        cwd: Path,
+        repo_slug: str | None = None,
+    ) -> str:
+        self.pushed_prs.append(pr_body)
+        return "https://example.test/pr/1"
+
+    async def update_pr_review_section(
+        self,
+        task: TaskContext,
+        review_report: str,
+        *,
+        cwd: Path,
+        repo_slug: str | None = None,
+    ) -> str:
+        self.review_sections.append(review_report)
+        return review_report
+
+
+def _success(response: str) -> FactoryRunOutcome:
+    return FactoryRunOutcome(
+        succeeded=True,
+        exit_code=0,
+        attempts_used=1,
+        total_duration_seconds=0.1,
+        last_response_text=response,
+    )
+
+
+async def test_apply_orchestrator_stage_live_transitions_and_cleans_worktree(
+    tmp_path: Path,
+) -> None:
+    """Live orchestrator stages remove the worktree and transition the label."""
+    task = TaskContext(
+        issue_number=9, title="Cleanup", labels=["factory:review", LABEL_BUILD]
+    )
+    fake = _FakeGitHubAdapter(task)
+    flow = FactoryConfig().get_flow("pr")
+
+    with patch(
+        "acp_factory.runner.worktree.WorktreeManager.remove_issue_worktree",
+        new=AsyncMock(return_value=True),
+    ) as mock_remove:
+        outcome = await apply_orchestrator_stage(
+            task=task,
+            stage="done",
+            flow=flow,
+            workspace=tmp_path,
+            issue_number=9,
+            repo_slug=None,
+            repo_label=tmp_path.name,
+            dry_run=False,
+            runs_dir=tmp_path / "runs",
+            display=FactoryDisplay(),
+            github=fake,
+        )
+
+    assert outcome.succeeded is True
+    assert outcome.stage_verdict is not None
+    assert outcome.stage_verdict.target_label == LABEL_COMPLETED
+    assert fake.transitions == [LABEL_COMPLETED]
+    mock_remove.assert_awaited_once_with(tmp_path, 9)
+
+
+async def test_apply_orchestrator_stage_dry_run_plans_without_mutation(
+    tmp_path: Path,
+) -> None:
+    """Dry-run orchestrator stages return a plan without mutating GitHub or worktrees."""
+    task = TaskContext(issue_number=10, title="Cleanup", labels=[LABEL_BUILD])
+    fake = _FakeGitHubAdapter(task)
+
+    with patch(
+        "acp_factory.runner.worktree.WorktreeManager.remove_issue_worktree",
+        new=AsyncMock(return_value=True),
+    ) as mock_remove:
+        outcome = await apply_orchestrator_stage(
+            task=task,
+            stage="done",
+            flow=FactoryConfig().get_flow("pr"),
+            workspace=tmp_path,
+            issue_number=10,
+            repo_slug=None,
+            repo_label=tmp_path.name,
+            dry_run=True,
+            runs_dir=tmp_path / "runs",
+            display=FactoryDisplay(),
+            github=fake,
+        )
+
+    assert outcome.dry_run_plan is not None
+    assert fake.transitions == []
+    mock_remove.assert_not_awaited()
+
+
+async def test_apply_dirty_worktree_abort_bounces_to_findings_label(
+    tmp_path: Path,
+) -> None:
+    """A dirty live review bounces to the flow's findings transition label."""
+    task = TaskContext(issue_number=11, title="Review", labels=["factory:review"])
+    fake = _FakeGitHubAdapter(task)
+    flow = FlowConfig(
+        entry="review",
+        transitions={
+            "review": {
+                "DEFAULT": TransitionConfig(
+                    label=LABEL_BUILD,
+                    action="update_issue_block",
+                    block_mode="findings",
+                )
+            }
+        },
+    )
+
+    outcome = await apply_dirty_worktree_abort(
+        task=task,
+        stage="review",
+        flow=flow,
+        workspace=tmp_path,
+        repo_slug=None,
+        dry_run=False,
+        failure_reason="dirty",
+        github=fake,
+    )
+
+    assert outcome.succeeded is False
+    assert outcome.exit_code == 1
+    assert outcome.failure_reason == "dirty"
+    assert fake.transitions == [LABEL_BUILD]
+
+
+async def test_apply_dirty_worktree_abort_dry_run_does_not_transition(
+    tmp_path: Path,
+) -> None:
+    """A dry-run dirty worktree reports failure without label mutation."""
+    task = TaskContext(issue_number=12, title="Review", labels=["factory:review"])
+    fake = _FakeGitHubAdapter(task)
+
+    outcome = await apply_dirty_worktree_abort(
+        task=task,
+        stage="review",
+        flow=FactoryConfig().get_flow("pr"),
+        workspace=tmp_path,
+        repo_slug=None,
+        dry_run=True,
+        failure_reason="dirty",
+        github=fake,
+    )
+
+    assert outcome.succeeded is False
+    assert fake.transitions == []
+
+
+async def test_apply_stage_outcome_success_updates_block_and_transitions(
+    tmp_path: Path,
+) -> None:
+    """A successful spec run persists meta and transitions to `spec-ready`."""
+    task = TaskContext(
+        issue_number=13,
+        title="Spec",
+        labels=[LABEL_SPEC],
+        factory_block="## Problem\nNeed it.",
+    )
+    fake = _FakeGitHubAdapter(task)
+    outcome = _success("## Behavior\nReturn 200 OK.\nSTATUS: SPEC_READY")
+
+    result = await apply_stage_outcome(
+        task=task,
+        stage="spec",
+        flow_name="pr",
+        flow=FactoryConfig().get_flow("pr"),
+        outcome=outcome,
+        caps=FactoryConfig().stage_capabilities("spec"),
+        cfg=FactoryConfig(),
+        base_cfg=FactoryConfig(),
+        workspace=tmp_path,
+        issue_number=13,
+        repo_slug=None,
+        dry_run=False,
+        display=FactoryDisplay(),
+        github=fake,
+        pre_review_sha=None,
+        review_snapshot=None,
+        review_wt_path=None,
+    )
+
+    assert result.stage_verdict is not None
+    assert result.stage_verdict.target_label == LABEL_SPEC_READY
+    assert fake.transitions == [LABEL_SPEC_READY]
+    assert len(fake.updated_blocks) == 1
+    assert "tokens=0" in fake.updated_blocks[0]
+
+
+async def test_apply_stage_outcome_accepted_review_publishes_pr(
+    tmp_path: Path,
+) -> None:
+    """An accepted review publishes the PR through the adapter and moves to pr-ready."""
+    task = TaskContext(issue_number=14, title="Review", labels=["factory:review"])
+    fake = _FakeGitHubAdapter(task)
+    outcome = _success("### Findings\n- None.\n\nSTATUS: ACCEPTED")
+
+    result = await apply_stage_outcome(
+        task=task,
+        stage="review",
+        flow_name="pr",
+        flow=FactoryConfig().get_flow("pr"),
+        outcome=outcome,
+        caps=FactoryConfig().stage_capabilities("review"),
+        cfg=FactoryConfig(),
+        base_cfg=FactoryConfig(),
+        workspace=tmp_path,
+        issue_number=14,
+        repo_slug=None,
+        dry_run=False,
+        display=FactoryDisplay(),
+        github=fake,
+        pre_review_sha=None,
+        review_snapshot=None,
+        review_wt_path=None,
+    )
+
+    assert result.stage_verdict is not None
+    assert result.stage_verdict.target_label == LABEL_PR_READY
+    assert len(fake.pushed_prs) == 1
+    assert fake.transitions == [LABEL_PR_READY]
+
+
+async def test_apply_stage_outcome_review_revision_updates_pr_section(
+    tmp_path: Path,
+) -> None:
+    """A non-publish review splices its report into the existing PR body."""
+    task = TaskContext(
+        issue_number=15,
+        title="Review",
+        labels=["factory:review"],
+        pr_url="https://github.com/acme/repo/pull/15",
+    )
+    fake = _FakeGitHubAdapter(task)
+    outcome = _success("### Findings\n- Fix null guard.\n\nSTATUS: REVISION_NEEDED")
+
+    result = await apply_stage_outcome(
+        task=task,
+        stage="review",
+        flow_name="pr",
+        flow=FactoryConfig().get_flow("pr"),
+        outcome=outcome,
+        caps=FactoryConfig().stage_capabilities("review"),
+        cfg=FactoryConfig(),
+        base_cfg=FactoryConfig(),
+        workspace=tmp_path,
+        issue_number=15,
+        repo_slug=None,
+        dry_run=False,
+        display=FactoryDisplay(),
+        github=fake,
+        pre_review_sha=None,
+        review_snapshot=None,
+        review_wt_path=None,
+    )
+
+    assert result.stage_verdict is not None
+    assert result.stage_verdict.target_label == LABEL_BUILD
+    assert fake.pushed_prs == []
+    assert len(fake.review_sections) == 1
+    assert "Fix null guard." in fake.review_sections[0]
+    assert fake.transitions == [LABEL_BUILD]
+
+
+async def test_apply_stage_outcome_review_integrity_drift_blocks_publish(
+    tmp_path: Path,
+) -> None:
+    """Pre-publish drift projects a needs-human verdict instead of publishing."""
+    task = TaskContext(issue_number=16, title="Review", labels=["factory:review"])
+    fake = _FakeGitHubAdapter(task)
+    outcome = _success("### Findings\n- None.\n\nSTATUS: ACCEPTED")
+    snapshot = ReviewSnapshot(path=tmp_path, head_sha="pre-sha", clean=True)
+
+    with (
+        patch(
+            "acp_factory.runner.integrity.get_head_sha",
+            new=AsyncMock(return_value="post-sha"),
+        ),
+        patch(
+            "acp_factory.runner.integrity.is_worktree_clean",
+            new=AsyncMock(return_value=True),
+        ),
+    ):
+        result = await apply_stage_outcome(
+            task=task,
+            stage="review",
+            flow_name="pr",
+            flow=FactoryConfig().get_flow("pr"),
+            outcome=outcome,
+            caps=FactoryConfig().stage_capabilities("review"),
+            cfg=FactoryConfig(),
+            base_cfg=FactoryConfig(),
+            workspace=tmp_path,
+            issue_number=16,
+            repo_slug=None,
+            dry_run=False,
+            display=FactoryDisplay(),
+            github=fake,
+            pre_review_sha="pre-sha",
+            review_snapshot=snapshot,
+            review_wt_path=tmp_path,
+        )
+
+    assert result.stage_verdict is not None
+    assert result.stage_verdict.target_label == LABEL_NEEDS_HUMAN
+    assert fake.pushed_prs == []
+    assert fake.transitions == [LABEL_NEEDS_HUMAN]
+    assert any("Publish Integrity Failure" in block for block in fake.updated_blocks)
+
+
+async def test_apply_stage_outcome_budget_breach_escalates(
+    tmp_path: Path,
+) -> None:
+    """Budget breaches persist escalation meta and transition to needs-human."""
+    task = TaskContext(
+        issue_number=17,
+        title="Budget",
+        labels=[LABEL_BUILD],
+        factory_block="## Problem\nRunaway.",
+    )
+    fake = _FakeGitHubAdapter(task)
+    outcome = FactoryRunOutcome(
+        succeeded=False,
+        exit_code=1,
+        attempts_used=2,
+        total_duration_seconds=1.0,
+        failure_reason="Budget cap breached",
+        budget_breached=True,
+        usage=UsageTotals(tokens=100, cost_usd=0.5, turns=2),
+    )
+
+    result = await apply_stage_outcome(
+        task=task,
+        stage="build",
+        flow_name="pr",
+        flow=FactoryConfig().get_flow("pr"),
+        outcome=outcome,
+        caps=FactoryConfig().stage_capabilities("build"),
+        cfg=FactoryConfig(),
+        base_cfg=FactoryConfig(),
+        workspace=tmp_path,
+        issue_number=17,
+        repo_slug=None,
+        dry_run=False,
+        display=FactoryDisplay(),
+        github=fake,
+        pre_review_sha=None,
+        review_snapshot=None,
+        review_wt_path=None,
+    )
+
+    assert result is outcome
+    assert fake.transitions == [LABEL_NEEDS_HUMAN]
+    assert len(fake.updated_blocks) == 1
+    updated = fake.updated_blocks[0]
+    assert "## Budget Escalation" in updated
+    meta = parse_factory_meta(updated)
+    assert meta["stage"] == "needs-human"
+    assert meta["tokens"] == "100"
+
+
+async def test_apply_stage_outcome_generic_failure_transitions_needs_human(
+    tmp_path: Path,
+) -> None:
+    """Generic failures transition to needs-human without editing the block."""
+    task = TaskContext(issue_number=18, title="Failure", labels=[LABEL_BUILD])
+    fake = _FakeGitHubAdapter(task)
+    outcome = FactoryRunOutcome(
+        succeeded=False,
+        exit_code=1,
+        attempts_used=1,
+        total_duration_seconds=0.1,
+        failure_reason="Agent crashed",
+    )
+
+    result = await apply_stage_outcome(
+        task=task,
+        stage="build",
+        flow_name="pr",
+        flow=FactoryConfig().get_flow("pr"),
+        outcome=outcome,
+        caps=FactoryConfig().stage_capabilities("build"),
+        cfg=FactoryConfig(),
+        base_cfg=FactoryConfig(),
+        workspace=tmp_path,
+        issue_number=18,
+        repo_slug=None,
+        dry_run=False,
+        display=FactoryDisplay(),
+        github=fake,
+        pre_review_sha=None,
+        review_snapshot=None,
+        review_wt_path=None,
+    )
+
+    assert result is outcome
+    assert fake.updated_blocks == []
+    assert fake.transitions == [LABEL_NEEDS_HUMAN]
+
+
+async def test_apply_stage_outcome_dry_run_returns_plan_without_mutation(
+    tmp_path: Path,
+) -> None:
+    """Dry-run success produces a plan and performs no GitHub mutations."""
+    task = TaskContext(issue_number=19, title="Spec", labels=[LABEL_SPEC])
+    fake = _FakeGitHubAdapter(task)
+    outcome = _success("## Behavior\nReturn 200 OK.\nSTATUS: SPEC_READY")
+
+    result = await apply_stage_outcome(
+        task=task,
+        stage="spec",
+        flow_name="pr",
+        flow=FactoryConfig().get_flow("pr"),
+        outcome=outcome,
+        caps=FactoryConfig().stage_capabilities("spec"),
+        cfg=FactoryConfig(),
+        base_cfg=FactoryConfig(),
+        workspace=tmp_path,
+        issue_number=19,
+        repo_slug=None,
+        dry_run=True,
+        display=FactoryDisplay(),
+        github=fake,
+        pre_review_sha=None,
+        review_snapshot=None,
+        review_wt_path=None,
+    )
+
+    assert result.dry_run_plan is not None
+    assert fake.updated_blocks == []
+    assert fake.transitions == []
+
+
+async def test_run_issue_stage_dispatches_through_injected_adapter(
+    tmp_path: Path,
+) -> None:
+    """`run_issue_stage(github=...)` dispatches without patching GitHub functions."""
+    task = TaskContext(
+        issue_number=20,
+        title="Dispatch",
+        labels=[LABEL_SPEC],
+    )
+    fake = _FakeGitHubAdapter(task)
+    outcome = _success("## Behavior\nReturn 200 OK.\nSTATUS: SPEC_READY")
+
+    with patch(
+        "acp_factory.runner.loop.run_factory",
+        new=AsyncMock(return_value=outcome),
+    ):
+        result = await run_issue_stage(
+            tmp_path,
+            20,
+            github=fake,
+            offline=True,
+        )
+
+    assert result.stage_verdict is not None
+    assert result.stage_verdict.target_label == LABEL_SPEC_READY
+    assert fake.fetched == [20]
+    assert fake.transitions == [LABEL_SPEC_READY]
+    assert len(fake.updated_blocks) == 1
+
+
+@pytest.mark.parametrize("module_name", ["verdict_applier", "stage_config"])
+def test_extracted_modules_do_not_import_loop(module_name: str) -> None:
+    """Neither extracted seam may import the dispatcher back (acyclic direction)."""
+    path = VERDICT_APPLIER_PATH.parent / f"{module_name}.py"
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    imported_modules = {
+        node.module
+        for node in ast.walk(tree)
+        if isinstance(node, ast.ImportFrom) and node.module is not None
+    }
+
+    assert "loop" not in imported_modules
+    assert "acp_factory.runner.loop" not in imported_modules
+    assert not any(module.endswith(".loop") for module in imported_modules)

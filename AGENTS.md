@@ -124,7 +124,9 @@ Before signaling completion, verify:
 - `acp/spawn.py`: Process-spawn adapter sealing `acpterm` command resolution, workspace env, and stdio transport spawn.
 - `acp/events.py`: `TurnEventTracker` and Markdown transcript recorder.
 - `runner/orchestrator.py`: Top-level `run_factory` execution loop and `FactoryRunOutcome`.
-- `runner/loop.py`: Issue, branch, and fleet stage dispatchers (`run_issue_stage`, `run_fleet_next`, `run_branch_review`).
+- `runner/loop.py`: Issue, branch, and fleet stage dispatchers (`run_issue_stage`, `run_fleet_next`, `run_branch_review`), plus the default `_LoopGitHubAdapter` preserving patch compatibility.
+- `runner/stage_config.py`: Pure four-way `FactoryConfig` stage resolver (`resolve_stage_config`) for fleet, configured-stage, fallback, and budget-override paths.
+- `runner/verdict_applier.py`: Post-run verdict state machine (`IssueGitHubAdapter` seam, orchestrator/dirty-abort/failure escalation, integrity drift, dry-run planning, and live GitHub/worktree mutations).
 - `runner/integrity.py`: Pre/post review integrity snapshots (`ReviewSnapshot`), publish drift detection (`IntegrityDrift`), and failure-verdict projection shared by issue and branch reviews.
 - `runner/artifacts.py`: `RunArtifactStore` for persisting `run.json`, transcripts, reports, build notes, and `latest*` pointers.
 - `runner/prompts.py`: Initial/retry/revision/delta-review prompt builders and budget-cap checks.
