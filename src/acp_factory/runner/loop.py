@@ -7,7 +7,7 @@ import logging
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from ..config import FactoryConfig
+from ..config import BlockedByMode, FactoryConfig
 from ..github import (
     RepoAdmission,
     build_dry_run_standalone_pr_plan,
@@ -76,6 +76,9 @@ class _LoopGitHubAdapter:
     requiring the new seam to import this module back.
     """
 
+    def __init__(self, *, blocked_by_mode: BlockedByMode = "auto") -> None:
+        self._blocked_by_mode = blocked_by_mode
+
     async def fetch_issue(
         self,
         issue_number: int,
@@ -84,7 +87,12 @@ class _LoopGitHubAdapter:
         repo_slug: str | None = None,
     ) -> TaskContext:
         """Fetch the issue via the loop module binding."""
-        return await fetch_issue(issue_number, cwd=cwd, repo_slug=repo_slug)
+        return await fetch_issue(
+            issue_number,
+            cwd=cwd,
+            repo_slug=repo_slug,
+            blocked_by_mode=self._blocked_by_mode,
+        )
 
     async def update_issue_factory_block(
         self,
@@ -173,7 +181,7 @@ async def run_issue_stage(
     await ensure_workspace_git_sync(resolved_workspace, offline=offline, display=ui)
     base_cfg = base_config or FactoryConfig.discover(resolved_workspace, config_file)
     effective_dry_run = base_cfg.dry_run if dry_run is None else dry_run
-    gh = github or _LoopGitHubAdapter()
+    gh = github or _LoopGitHubAdapter(blocked_by_mode=base_cfg.github.blocked_by)
 
     task: TaskContext = await gh.fetch_issue(
         issue_number, cwd=resolved_workspace, repo_slug=repo_slug
@@ -822,6 +830,7 @@ async def collect_fleet_status(
                 repo_slug=repo_slug,
                 scan_worktrees=scan_worktrees,
                 limit=limit,
+                config=config,
             )
             admission = build_repo_admission(repo_slug, tasks, config=config)
         except Exception as exc:

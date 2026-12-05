@@ -1,6 +1,15 @@
 # .factory/config.toml — Multi-stage acp-factory configuration
 version = "1"
 
+# Native `blockedBy` issue dependency policy.
+# auto: probe `blockedBy`; fall back with a one-time warning when `gh`/GHES lacks it.
+# required: fail closed when `blockedBy` is unsupported (upgrade `gh` or switch to auto/off).
+# off: omit `blockedBy` from every `gh --json` query (avoids the probe on GHES).
+# Dependency gating always uses native GitHub relationships only; issue-body
+# "Blocked by #N" text is never parsed.
+[github]
+blocked_by = "auto"
+
 [agent]
 name = "opencode"
 timeout = 600

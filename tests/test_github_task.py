@@ -7,7 +7,7 @@ import json
 import subprocess
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -63,6 +63,16 @@ from acp_factory.verdict import (
     _clean_markdown_stage_body,
     parse_stage_verdict,
 )
+
+
+@pytest.fixture(autouse=True)
+def _isolate_blocked_by_cache() -> Any:
+    """Keep the process-level `blockedBy` capability cache deterministic per test."""
+    from acp_factory.github import reset_blocked_by_cache
+
+    reset_blocked_by_cache()
+    yield
+    reset_blocked_by_cache()
 
 
 def _fake_git(cwd: Path, *args: str) -> tuple[int, str, str]:
@@ -3166,3 +3176,349 @@ async def test_run_issue_stage_done_exempt_from_open_blocker(tmp_path: Path) -> 
     assert outcome.stage_verdict is not None
     assert outcome.stage_verdict.target_label == LABEL_COMPLETED
     mock_rm_wt.assert_awaited_once_with(tmp_path.resolve(), 54)
+
+
+# --- Issue #152: configurable `blockedBy` compatibility -----------------------
+
+_OLD_GH_BLOCKED_BY_ERROR = 'Unknown JSON field: "blockedBy"'
+_GHES_BLOCKED_BY_ERROR = "Field 'blockedBy' doesn't exist on type 'Issue'"
+
+
+def _blocked_by_issue(
+    number: int = 42,
+    *,
+    body: str = "",
+    labels: list[dict[str, str]] | None = None,
+) -> dict[str, Any]:
+    return {
+        "number": number,
+        "title": f"Issue {number}",
+        "state": "OPEN",
+        "body": body,
+        "url": f"https://github.com/acme/api/issues/{number}",
+        "labels": labels or [],
+        "comments": [],
+    }
+
+
+def _blocked_by_fake_gh(
+    commands: list[list[str]],
+    *,
+    unsupported_error: str | None = None,
+    list_items: list[dict[str, Any]] | None = None,
+) -> Any:
+    """Record `gh` commands and raise `unsupported_error` only for `blockedBy` queries."""
+
+    async def fake_gh(args: list[str], cwd: Path, **_kwargs: Any) -> str:
+        commands.append(list(args))
+        fields = args[args.index("--json") + 1]
+        if unsupported_error is not None and "blockedBy" in fields:
+            raise GitHubError(
+                f"gh {' '.join(args)} failed (exit 1): {unsupported_error}"
+            )
+        if args[:2] == ["issue", "list"]:
+            return json.dumps(list_items or [])
+        if args[:2] == ["issue", "view"]:
+            return json.dumps(_blocked_by_issue(int(args[2]), body="Blocked by #99"))
+        return "[]"
+
+    return fake_gh
+
+
+def _issue_commands(commands: list[list[str]]) -> list[list[str]]:
+    return [
+        cmd for cmd in commands if cmd[:2] in (["issue", "view"], ["issue", "list"])
+    ]
+
+
+def _json_fields(cmd: list[str]) -> str:
+    return cmd[cmd.index("--json") + 1]
+
+
+def test_blocked_by_config_default_and_validation() -> None:
+    from pydantic import ValidationError
+
+    from acp_factory.config import FactoryConfig
+
+    assert FactoryConfig().github.blocked_by == "auto"
+    for mode in ("auto", "required", "off"):
+        cfg = FactoryConfig.model_validate({"github": {"blocked_by": mode}})
+        assert cfg.github.blocked_by == mode
+
+    with pytest.raises(ValidationError):
+        FactoryConfig.model_validate({"github": {"blocked_by": "sometimes"}})
+
+
+@pytest.mark.parametrize(
+    "unsupported_error",
+    [_OLD_GH_BLOCKED_BY_ERROR, _GHES_BLOCKED_BY_ERROR],
+    ids=["old_gh", "ghes_graphql"],
+)
+async def test_blocked_by_auto_fetch_retries_without_body_text_fallback(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, unsupported_error: str
+) -> None:
+    commands: list[list[str]] = []
+    fake = _blocked_by_fake_gh(commands, unsupported_error=unsupported_error)
+    with (
+        caplog.at_level("WARNING", logger="acp_factory.github"),
+        patch("acp_factory.github.run_gh", new=AsyncMock(side_effect=fake)),
+    ):
+        task = await fetch_issue(42, tmp_path, repo_slug="acme/api")
+
+    view_commands = [cmd for cmd in commands if cmd[:2] == ["issue", "view"]]
+    assert len(view_commands) == 2
+    assert "blockedBy" in _json_fields(view_commands[0])
+    assert "blockedBy" not in _json_fields(view_commands[1])
+    # `Blocked by #99` in the issue body must never be parsed as a dependency.
+    assert task.blocked_by == []
+    warnings = [
+        record
+        for record in caplog.records
+        if "dependency gating is disabled" in record.getMessage()
+    ]
+    assert len(warnings) == 1
+
+
+@pytest.mark.parametrize(
+    "unsupported_error",
+    [_OLD_GH_BLOCKED_BY_ERROR, _GHES_BLOCKED_BY_ERROR],
+    ids=["old_gh", "ghes_graphql"],
+)
+async def test_blocked_by_auto_list_retries_without_body_text_fallback(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, unsupported_error: str
+) -> None:
+    from acp_factory.github import list_all_factory_issues
+
+    commands: list[list[str]] = []
+    payload = _blocked_by_issue(
+        42, body="Blocked by #99", labels=[{"name": LABEL_BUILD}]
+    )
+    fake = _blocked_by_fake_gh(
+        commands, unsupported_error=unsupported_error, list_items=[payload]
+    )
+    with (
+        caplog.at_level("WARNING", logger="acp_factory.github"),
+        patch("acp_factory.github.run_gh", new=AsyncMock(side_effect=fake)),
+    ):
+        tasks = await list_all_factory_issues(
+            tmp_path, repo_slug="acme/api", scan_worktrees=False
+        )
+
+    list_commands = [cmd for cmd in commands if cmd[:2] == ["issue", "list"]]
+    assert len(list_commands) == 2
+    assert "blockedBy" in _json_fields(list_commands[0])
+    assert "blockedBy" not in _json_fields(list_commands[1])
+    assert [task.blocked_by for task in tasks] == [[]]
+    warnings = [
+        record
+        for record in caplog.records
+        if "dependency gating is disabled" in record.getMessage()
+    ]
+    assert len(warnings) == 1
+
+
+async def test_blocked_by_cache_skips_reprobe_and_is_scoped_per_host(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from acp_factory.config import FactoryConfig
+    from acp_factory.github import list_actionable_issues, list_all_factory_issues
+
+    monkeypatch.delenv("GH_HOST", raising=False)
+    cfg = FactoryConfig.model_validate({"github": {"blocked_by": "auto"}})
+    commands: list[list[str]] = []
+    fake = _blocked_by_fake_gh(commands, unsupported_error=_OLD_GH_BLOCKED_BY_ERROR)
+
+    with patch("acp_factory.github.run_gh", new=AsyncMock(side_effect=fake)):
+        await fetch_issue(42, tmp_path, repo_slug="acme/api")
+        commands.clear()
+        caplog.clear()
+        await fetch_issue(42, tmp_path, repo_slug="acme/api")
+        await list_actionable_issues(tmp_path, repo_slug="acme/api", config=cfg)
+        await list_all_factory_issues(tmp_path, repo_slug="acme/api", config=cfg)
+
+        same_host = _issue_commands(commands)
+        assert len(same_host) == 3
+        assert all("blockedBy" not in _json_fields(cmd) for cmd in same_host)
+        assert not [
+            record
+            for record in caplog.records
+            if "dependency gating is disabled" in record.getMessage()
+        ]
+
+        commands.clear()
+        caplog.clear()
+        await fetch_issue(
+            42,
+            tmp_path,
+            repo_slug="ghe.example.com/acme/api",
+        )
+
+    new_host = [cmd for cmd in commands if cmd[:2] == ["issue", "view"]]
+    assert len(new_host) == 2
+    assert "blockedBy" in _json_fields(new_host[0])
+    assert "blockedBy" not in _json_fields(new_host[1])
+    assert (
+        len(
+            [
+                record
+                for record in caplog.records
+                if "dependency gating is disabled" in record.getMessage()
+            ]
+        )
+        == 1
+    )
+
+
+@pytest.mark.parametrize("mode", ["auto", "required"], ids=["auto", "required"])
+@pytest.mark.parametrize(
+    "unrelated_error",
+    [
+        "gh: authentication required",
+        "gh issue view 42 timed out after 30s",
+        "API rate limit exceeded",
+        "Could not resolve to a Repository with the name 'acme/api'",
+        'Unknown JSON field: "milestone"',
+    ],
+    ids=["auth", "timeout", "rate_limit", "unknown_repo", "other_json_field"],
+)
+async def test_blocked_by_unrelated_error_propagates_without_poisoning_cache(
+    tmp_path: Path, mode: Literal["auto", "required"], unrelated_error: str
+) -> None:
+    commands: list[list[str]] = []
+    state = {"fail": True}
+
+    async def fake_gh(args: list[str], cwd: Path, **_kwargs: Any) -> str:
+        commands.append(list(args))
+        if state["fail"]:
+            raise GitHubError(unrelated_error)
+        if args[:2] == ["issue", "view"]:
+            return json.dumps(_blocked_by_issue(int(args[2])))
+        return "[]"
+
+    with patch("acp_factory.github.run_gh", new=AsyncMock(side_effect=fake_gh)):
+        with pytest.raises(GitHubError, match=unrelated_error.replace('"', r"\"")):
+            await fetch_issue(42, tmp_path, repo_slug="acme/api", blocked_by_mode=mode)
+
+        failed_view = [cmd for cmd in commands if cmd[:2] == ["issue", "view"]]
+        assert len(failed_view) == 1
+        assert "blockedBy" in _json_fields(failed_view[0])
+
+        state["fail"] = False
+        commands.clear()
+        await fetch_issue(42, tmp_path, repo_slug="acme/api", blocked_by_mode=mode)
+
+    next_view = [cmd for cmd in commands if cmd[:2] == ["issue", "view"]]
+    assert "blockedBy" in _json_fields(next_view[0])
+
+
+async def test_blocked_by_required_fails_closed_even_after_auto_cache(
+    tmp_path: Path,
+) -> None:
+    commands: list[list[str]] = []
+    fake = _blocked_by_fake_gh(commands, unsupported_error=_GHES_BLOCKED_BY_ERROR)
+    with patch("acp_factory.github.run_gh", new=AsyncMock(side_effect=fake)):
+        await fetch_issue(42, tmp_path, repo_slug="acme/api", blocked_by_mode="auto")
+        commands.clear()
+        with pytest.raises(GitHubError) as excinfo:
+            await fetch_issue(
+                42, tmp_path, repo_slug="acme/api", blocked_by_mode="required"
+            )
+
+    message = str(excinfo.value).lower()
+    assert "blockedby" in message
+    assert "upgrade" in message
+    assert "[github]" in message
+    required_view = [cmd for cmd in commands if cmd[:2] == ["issue", "view"]]
+    assert len(required_view) == 1
+    # `required` ignores the cache populated by the earlier `auto` probe.
+    assert "blockedBy" in _json_fields(required_view[0])
+
+
+async def test_blocked_by_off_omits_field_without_probe_or_warning(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    from acp_factory.config import FactoryConfig
+    from acp_factory.github import list_actionable_issues, list_all_factory_issues
+
+    cfg = FactoryConfig.model_validate({"github": {"blocked_by": "off"}})
+    commands: list[list[str]] = []
+    fake = _blocked_by_fake_gh(commands)
+    with (
+        caplog.at_level("WARNING", logger="acp_factory.github"),
+        patch("acp_factory.github.run_gh", new=AsyncMock(side_effect=fake)),
+    ):
+        await fetch_issue(42, tmp_path, repo_slug="acme/api", blocked_by_mode="off")
+        await list_actionable_issues(tmp_path, repo_slug="acme/api", config=cfg)
+        await list_all_factory_issues(tmp_path, repo_slug="acme/api", config=cfg)
+
+    issue_commands = _issue_commands(commands)
+    assert len(issue_commands) == 3
+    assert all("blockedBy" not in _json_fields(cmd) for cmd in issue_commands)
+    assert not [
+        record
+        for record in caplog.records
+        if "dependency gating is disabled" in record.getMessage()
+    ]
+
+
+async def test_blocked_by_off_worktree_fallback_omits_field(tmp_path: Path) -> None:
+    from acp_factory.config import FactoryConfig
+    from acp_factory.github import list_actionable_issues
+
+    main_root = _init_worktree_repo(tmp_path / "main")
+    _add_issue_worktree(main_root, 5)
+    cfg = FactoryConfig.model_validate({"github": {"blocked_by": "off"}})
+    commands: list[list[str]] = []
+
+    async def fake_gh(args: list[str], cwd: Path, **_kwargs: Any) -> str:
+        commands.append(list(args))
+        if args[:2] == ["issue", "list"]:
+            return "[]"
+        if args[:2] == ["issue", "view"]:
+            return json.dumps(
+                {
+                    **_blocked_by_issue(int(args[2])),
+                    "state": "CLOSED",
+                    "labels": [{"name": LABEL_DONE}],
+                }
+            )
+        return "[]"
+
+    with patch("acp_factory.github.run_gh", new=AsyncMock(side_effect=fake_gh)):
+        tasks = await list_actionable_issues(
+            main_root, repo_slug="acme/api", config=cfg
+        )
+
+    assert [task.issue_number for task in tasks] == [5]
+    view_commands = [cmd for cmd in commands if cmd[:2] == ["issue", "view"]]
+    assert view_commands
+    assert all("blockedBy" not in _json_fields(cmd) for cmd in view_commands)
+
+
+async def test_blocked_by_run_issue_stage_forwards_config(tmp_path: Path) -> None:
+    from acp_factory.config import FactoryConfig
+
+    config = FactoryConfig.model_validate({"github": {"blocked_by": "off"}})
+    task = TaskContext(
+        issue_number=7,
+        title="Cleanup",
+        state="CLOSED",
+        labels=[LABEL_DONE],
+    )
+    with (
+        patch(
+            "acp_factory.runner.loop.fetch_issue",
+            new=AsyncMock(return_value=task),
+        ) as mock_fetch,
+        patch(
+            "acp_factory.runner.loop.WorktreeManager.remove_issue_worktree",
+            new=AsyncMock(return_value=True),
+        ),
+        patch("acp_factory.runner.loop.transition_issue_label", new=AsyncMock()),
+    ):
+        await run_issue_stage(tmp_path, 7, base_config=config, offline=True)
+
+    assert mock_fetch.await_args is not None
+    assert mock_fetch.await_args.kwargs["blocked_by_mode"] == "off"

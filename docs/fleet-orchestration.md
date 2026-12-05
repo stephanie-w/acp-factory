@@ -105,6 +105,7 @@ Admission is also gated on dependency blockers, not just branch contention:
 - Dependency cycles (e.g. `#10 -> #11 -> #10`) among the admission batch are detected without hanging and canonicalized on `RepoAdmission.dependency_cycles`. Cyclic issues stay blocked, a warning is printed, and the command still exits `0` so unrelated unblocked issues and repositories continue to advance.
 - `acp-factory status` and `acp-factory status --fleet` render open blockers inline in the `State / Gate` column (`Blocked (<stage>; blocked by #N, owner/repo#N)`) and print `⚠ Dependency cycle detected:` warnings below the table, giving operators the same admission view that `next` uses.
 - A manual `acp-factory issue <N>` run is guarded by the same blocker check: it exits with `Issue Stage Error` listing the unresolved blockers unless `--force` is passed. Orchestrator-only cleanup stages (e.g. `done`) stay exempt, and `--force` also bypasses the `--stage` mismatch/CLOSED sanity guard.
+- The `[github] blocked_by` setting drives the fleet's `blockedBy` queries. `"auto"` (default) falls back without `blockedBy` on older `gh`/GHES with a one-time per-host warning, `"required"` fails closed, and `"off"` skips native dependency queries entirely. With no native edges available, fleet admission treats issues as unblocked — it never falls back to parsing `Blocked by #N` from issue-body text (`#135`).
 
 ---
 

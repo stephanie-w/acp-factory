@@ -792,7 +792,7 @@ def next_cmd(
                     )
             return exit_code
 
-        tasks = await list_actionable_issues(resolved_workspace)
+        tasks = await list_actionable_issues(resolved_workspace, config=base_cfg)
         if not tasks:
             console.print(
                 "[dim]No open GitHub issues with actionable `factory:*` labels "
@@ -1028,7 +1028,9 @@ def status_cmd(
                     _print_cycle_warnings(entry.admission)
             return
 
-        tasks = await list_all_factory_issues(resolved_workspace, limit=limit or 50)
+        tasks = await list_all_factory_issues(
+            resolved_workspace, limit=limit or 50, config=base_cfg
+        )
         repo_slug = next(
             (
                 slug
