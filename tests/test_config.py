@@ -18,7 +18,14 @@ from acp_factory.acp.client import (
     resolve_persona_text,
     resolve_skill_paths,
 )
-from acp_factory.config import BudgetConfig, CheckConfig, FactoryConfig, StageConfig
+from acp_factory.config import (
+    AgentConfig,
+    BudgetConfig,
+    CheckConfig,
+    FactoryConfig,
+    StageConfig,
+    _merge_agent_config,
+)
 
 
 def test_parse_yaml_config_from_goal_spec(tmp_path: Path) -> None:
@@ -1825,3 +1832,306 @@ instructions = ["repo-stage.md"]
     )
     resolved = cfg.resolve_repo_stage("review", repo_without_stage, workspace=tmp_path)
     assert resolved.branches[0].instructions == ["central.md", "org.md"]
+
+
+def test_merge_agent_config_does_not_mutate_base() -> None:
+    """The seam returns a deep copy and leaves the input agent untouched."""
+    base = AgentConfig(
+        name="base",
+        command=["base-bin", "acp"],
+        model="base-model",
+        skills=["base-skill"],
+        instructions=["base.md"],
+    )
+
+    merged = _merge_agent_config(
+        base,
+        name="override",
+        command=["/opt/bin/new-bin", "--acp"],
+        model="new-model",
+        skills=["new-skill"],
+        instructions=["extra.md"],
+    )
+
+    assert merged is not base
+    assert merged.name == "override"
+    assert merged.command == ["/opt/bin/new-bin", "--acp"]
+    assert merged.model == "new-model"
+    assert merged.skills == ["new-skill"]
+    assert merged.instructions == ["base.md", "extra.md"]
+
+    assert base.name == "base"
+    assert base.command == ["base-bin", "acp"]
+    assert base.model == "base-model"
+    assert base.skills == ["base-skill"]
+    assert base.instructions == ["base.md"]
+
+    merged.skills.append("mutated")
+    merged.instructions.append("mutated.md")
+    assert base.skills == ["base-skill"]
+    assert base.instructions == ["base.md"]
+
+
+@pytest.mark.parametrize(
+    ("name", "command", "expected_name", "expected_command"),
+    [
+        (None, None, "base", ["base-bin", "acp"]),
+        ("explicit", None, "explicit", None),
+        ("", None, "", None),
+        (
+            None,
+            ["/usr/local/bin/kiro-cli", "acp"],
+            "kiro-cli",
+            ["/usr/local/bin/kiro-cli", "acp"],
+        ),
+        (
+            "explicit",
+            ["/usr/local/bin/kiro-cli"],
+            "explicit",
+            ["/usr/local/bin/kiro-cli"],
+        ),
+        ("explicit", "copilot acp", "explicit", ["copilot", "acp"]),
+        (None, "  copilot   --acp  ", "copilot", ["copilot", "--acp"]),
+        (None, [], "base", []),
+        ("explicit", [], "explicit", []),
+        (None, "", "base", []),
+        (None, "   ", "base", []),
+    ],
+)
+def test_merge_agent_config_name_command_precedence(
+    name: str | None,
+    command: list[str] | str | None,
+    expected_name: str,
+    expected_command: list[str] | None,
+) -> None:
+    """name clears inherited command; command derives the name only when unset."""
+    base = AgentConfig(name="base", command=["base-bin", "acp"])
+
+    merged = _merge_agent_config(base, name=name, command=command)
+
+    assert merged.name == expected_name
+    assert merged.command == expected_command
+
+
+def test_merge_agent_config_scalar_precedence() -> None:
+    """Non-None scalars override, None values inherit, and levels normalize."""
+    base = AgentConfig(
+        model="base-model",
+        mode="base-mode",
+        thought_level="low",
+        read_only=False,
+        persona="base.md",
+        timeout=10,
+    )
+
+    inherited = _merge_agent_config(base)
+    assert inherited.model == "base-model"
+    assert inherited.mode == "base-mode"
+    assert inherited.thought_level == "low"
+    assert inherited.read_only is False
+    assert inherited.persona == "base.md"
+    assert inherited.timeout == 10
+
+    overridden = _merge_agent_config(
+        base,
+        model="new-model",
+        mode="new-mode",
+        thought_level="  High  ",
+        read_only=True,
+        persona="new.md",
+        timeout=20,
+    )
+    assert overridden.model == "new-model"
+    assert overridden.mode == "new-mode"
+    assert overridden.thought_level == "High"
+    assert overridden.read_only is True
+    assert overridden.persona == "new.md"
+    assert overridden.timeout == 20
+
+
+@pytest.mark.parametrize(
+    "bad_value",
+    ["", "   ", 1, 0, 1.5, True, False, ["low"], {"level": "low"}],
+)
+def test_merge_agent_config_rejects_invalid_thought_level(bad_value: Any) -> None:
+    """Invalid thought levels are rejected explicitly rather than coerced."""
+    with pytest.raises(ValueError, match="thought_level"):
+        _merge_agent_config(AgentConfig(), thought_level=bad_value)
+
+
+def test_merge_agent_config_skills_replace_and_append() -> None:
+    """Empty skills inherit; non-empty replace or append-deduplicate per flag."""
+    base = AgentConfig(skills=["a", "b"])
+
+    assert _merge_agent_config(base).skills == ["a", "b"]
+    assert _merge_agent_config(base, skills=[]).skills == ["a", "b"]
+    assert _merge_agent_config(base, skills=["c", "d"]).skills == ["c", "d"]
+    assert _merge_agent_config(
+        base, skills=["b", "c", "a", "d"], append_skills=True
+    ).skills == ["a", "b", "c", "d"]
+
+
+def test_merge_agent_config_merges_instructions_in_order() -> None:
+    """Instruction sources merge as leading, inherited, trailing, deduplicated."""
+    base = AgentConfig(instructions=["base.md", "shared.md"])
+
+    merged = _merge_agent_config(
+        base,
+        leading_instructions=["global.md", "shared.md"],
+        instructions=["stage.md", "global.md"],
+    )
+
+    assert merged.instructions == ["global.md", "shared.md", "base.md", "stage.md"]
+    assert _merge_agent_config(base).instructions == ["base.md", "shared.md"]
+
+
+def test_merge_agent_config_discover_apm_resources_override_and_fallback() -> None:
+    """A non-None override wins; the fallback fills only an unset inherited value."""
+    base = AgentConfig(discover_apm_resources=None)
+
+    assert (
+        _merge_agent_config(base, discover_apm_resources=True).discover_apm_resources
+        is True
+    )
+    assert (
+        _merge_agent_config(
+            base,
+            inherit_discover_apm_resources=True,
+            fallback_discover_apm_resources=False,
+        ).discover_apm_resources
+        is False
+    )
+    assert (
+        _merge_agent_config(
+            AgentConfig(discover_apm_resources=True),
+            inherit_discover_apm_resources=True,
+            fallback_discover_apm_resources=False,
+        ).discover_apm_resources
+        is True
+    )
+    assert (
+        _merge_agent_config(
+            base, fallback_discover_apm_resources=True
+        ).discover_apm_resources
+        is None
+    )
+    assert (
+        _merge_agent_config(
+            base,
+            discover_apm_resources=False,
+            inherit_discover_apm_resources=True,
+            fallback_discover_apm_resources=True,
+        ).discover_apm_resources
+        is False
+    )
+
+
+def test_merge_agent_config_parity_across_resolvers(tmp_path: Path) -> None:
+    """resolve_stage, resolve_repo_stage, and with_overrides delegate to the seam."""
+    cfg = FactoryConfig(
+        agent=AgentConfig(
+            name="central",
+            command=["central-bin", "acp"],
+            model="central-model",
+            mode="central-mode",
+            thought_level="low",
+            read_only=False,
+            persona="central.md",
+            skills=["central-a", "central-b"],
+            instructions=["agent.md"],
+            timeout=10,
+        ),
+        instructions=["global.md"],
+        stages={
+            "build": StageConfig(
+                agent="stage-agent",
+                model="stage-model",
+                thought_level="  High  ",
+                read_only=True,
+                persona="stage.md",
+                skills=["stage-a"],
+                instructions=["stage.md"],
+                discover_apm_resources=True,
+                timeout=20,
+            )
+        },
+    )
+    stage = cfg.stages["build"]
+
+    resolved = cfg.resolve_stage("build")
+    expected_stage = _merge_agent_config(
+        cfg.agent,
+        name=stage.agent,
+        command=stage.command,
+        model=stage.model,
+        mode=stage.mode,
+        thought_level=stage.thought_level,
+        read_only=stage.read_only,
+        persona=stage.persona,
+        skills=stage.skills,
+        leading_instructions=cfg.instructions,
+        instructions=stage.instructions,
+        discover_apm_resources=stage.discover_apm_resources,
+        inherit_discover_apm_resources=True,
+        fallback_discover_apm_resources=cfg.discover_apm_resources,
+        timeout=stage.timeout,
+    )
+    assert resolved.agent == expected_stage
+
+    repo = tmp_path / "repo"
+    (repo / ".factory").mkdir(parents=True)
+    (repo / ".factory" / "config.toml").write_text(
+        """\
+version = "1"
+instructions = ["org.md"]
+
+[stages.build]
+model = "repo-model"
+read_only = true
+skills = ["stage-a", "repo-skill"]
+instructions = ["repo-stage.md"]
+discover_apm_resources = false
+""",
+        encoding="utf-8",
+    )
+    repo_cfg = FactoryConfig.discover(repo, allow_user_defaults=False)
+    repo_stage = repo_cfg.stages["build"]
+    repo_resolved = cfg.resolve_repo_stage("build", repo)
+    expected_repo = _merge_agent_config(
+        resolved.agent,
+        skills=repo_stage.skills,
+        append_skills=True,
+        instructions=[*repo_cfg.instructions, *repo_stage.instructions],
+        discover_apm_resources=repo_stage.discover_apm_resources,
+    )
+    assert repo_resolved.agent == expected_repo
+    # Central governance is preserved: repo overlays cannot change these fields.
+    assert repo_resolved.agent.model == "stage-model"
+    assert repo_resolved.agent.read_only is True
+    assert repo_resolved.discover_apm_resources is False
+
+    overridden = cfg.with_overrides(
+        stage="build",
+        agent_name="cli-agent",
+        agent_command="cli-bin --acp",
+        model="cli-model",
+        mode="cli-mode",
+        thought_level="  medium  ",
+        read_only=False,
+        persona="cli.md",
+        skills=["cli-skill"],
+        timeout=30,
+    )
+    expected_override = _merge_agent_config(
+        resolved.agent,
+        name="cli-agent",
+        command="cli-bin --acp",
+        model="cli-model",
+        mode="cli-mode",
+        thought_level="  medium  ",
+        read_only=False,
+        persona="cli.md",
+        skills=["cli-skill"],
+        timeout=30,
+    )
+    assert overridden.agent == expected_override
