@@ -10,6 +10,7 @@ import pytest
 from acp_factory.acp.client import TurnResult
 from acp_factory.acp.events import TurnSummary
 from acp_factory.config import (
+    CheckConfig,
     FactoryConfig,
     FlowConfig,
     RetryConfig,
@@ -504,3 +505,29 @@ async def test_clean_worktree_gate_exhaustion_fails_without_review(
     assert outcome.succeeded is False
     assert outcome.exit_code == 1
     assert outcome.failure_reason == "Check 'clean-worktree' failed on attempt 2"
+
+
+async def test_configured_checks_run_despite_empty_response(tmp_path: Path) -> None:
+    """Configured checks still run when the agent ends with an empty text summary."""
+    cfg = FactoryConfig(
+        task="Build feature",
+        active_stage="build",
+        checks=[CheckConfig(name="test", cmd="true")],
+        retry=RetryConfig(max_attempts=1),
+    )
+    fake_checks = AsyncMock(return_value=(True, []))
+
+    with (
+        patch(
+            "acp_factory.runner.orchestrator.FactoryACPClient",
+            _fake_client_with_prompts("", []),
+        ),
+        patch(
+            "acp_factory.runner.orchestrator.run_checks_sequential",
+            new=fake_checks,
+        ),
+    ):
+        outcome = await run_factory(cfg, tmp_path)
+
+    assert outcome.succeeded is True
+    fake_checks.assert_awaited_once()

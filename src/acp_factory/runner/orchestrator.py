@@ -356,14 +356,14 @@ async def _run_session_loop(
                         outcome.budget_breached = True
                         break
 
-                    if not outcome.last_response_text.strip():
-                        outcome.failure_reason = EMPTY_OUTPUT_FAILURE_REASON
-                        logger.error(outcome.failure_reason)
-                        break
-
-                    if not checks and not require_clean_worktree_after:
-                        outcome.succeeded = True
-                        break
+                    if not checks:
+                        if not outcome.last_response_text.strip():
+                            outcome.failure_reason = EMPTY_OUTPUT_FAILURE_REASON
+                            logger.error(outcome.failure_reason)
+                            break
+                        if not require_clean_worktree_after:
+                            outcome.succeeded = True
+                            break
 
                     if checks:
                         ui.show_phase_banner(
