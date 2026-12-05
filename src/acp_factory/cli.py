@@ -882,6 +882,18 @@ def next_cmd(
     raise typer.Exit(code=rc)
 
 
+def _blocker_map(
+    admission: RepoAdmission | None,
+) -> dict[int, list[IssueBlocker]]:
+    """Map blocked issue numbers to their open blockers from a repo admission."""
+    if admission is None:
+        return {}
+    return {
+        blocked.task.issue_number: blocked.blockers
+        for blocked in admission.blocked_issues
+    }
+
+
 def _state_description(
     t: TaskContext,
     *,
@@ -997,14 +1009,7 @@ def status_cmd(
                     table.add_row(repo_slug, "-", "-", "-", "-", "[dim]Idle[/dim]")
                     any_rows = True
                     continue
-                blocked_map = (
-                    {
-                        blocked.task.issue_number: blocked.blockers
-                        for blocked in entry.admission.blocked_issues
-                    }
-                    if entry.admission is not None
-                    else {}
-                )
+                blocked_map = _blocker_map(entry.admission)
                 for t in entry.tasks:
                     fac_labels = [lbl for lbl in t.labels if lbl.startswith("factory:")]
                     state_desc = _state_description(
@@ -1040,10 +1045,7 @@ def status_cmd(
             "",
         )
         admission = build_repo_admission(repo_slug, tasks, config=base_cfg)
-        blocked_map = {
-            blocked.task.issue_number: blocked.blockers
-            for blocked in admission.blocked_issues
-        }
+        blocked_map = _blocker_map(admission)
         main_root = resolve_main_repo_root(resolved_workspace)
         table = Table(title="acp-factory GitHub Issues & Worktrees")
         table.add_column("Issue", style="bold cyan", justify="right")

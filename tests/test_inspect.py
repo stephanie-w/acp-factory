@@ -763,3 +763,41 @@ def test_cli_inspect_piped_panel_does_not_wrap_long_lines(tmp_path: Path) -> Non
     )
 
     assert long_line in piped_output.splitlines()
+
+
+def test_cli_inspect_raw_grep(tmp_path: Path) -> None:
+    """`--grep --raw` renders thought-only, combined thought+calls+response, and empty matches."""
+    transcript = _write_sample_run(tmp_path)
+
+    # Thought-only match
+    thought_only = CliRunner().invoke(
+        app,
+        ["inspect", "--workspace", str(tmp_path), "--grep", "Checking", "--raw"],
+    )
+    assert thought_only.exit_code == 0, thought_only.output
+    assert "1: Checking html2md script." in thought_only.stdout
+    assert "Transcript:" not in thought_only.stdout
+    assert not any(char in thought_only.stdout for char in _BOX_CHARS)
+
+    # Combined thought + tool call + response match
+    _rewrite_transcript(
+        transcript,
+        thought_text="Checking html2md script.",
+        response_text="Updated html2md docs.",
+    )
+    combined = CliRunner().invoke(
+        app,
+        ["inspect", "--workspace", str(tmp_path), "--grep", "html2md", "--raw"],
+    )
+    assert combined.exit_code == 0, combined.output
+    assert "1: Checking html2md script." in combined.stdout
+    assert "Tool Calls matching /html2md/" in combined.stdout
+    assert "1: Updated html2md docs." in combined.stdout
+
+    # No-match case
+    empty = CliRunner().invoke(
+        app,
+        ["inspect", "--workspace", str(tmp_path), "--grep", "does-not-exist", "--raw"],
+    )
+    assert empty.exit_code == 0, empty.output
+    assert "No matches for /does-not-exist/." in empty.output

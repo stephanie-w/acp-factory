@@ -18,6 +18,7 @@ from .task import (
     LABEL_PR_READY,
     IssueBlocker,
     TaskContext,
+    _normalized_repo_slug,
     clean_spec_block,
     extract_pr_description_section,
     extract_pr_review_section,
@@ -422,13 +423,6 @@ async def list_all_factory_issues(
     )
 
 
-def _normalize_repo_slug(repo_slug: str | None) -> str | None:
-    if not isinstance(repo_slug, str):
-        return None
-    normalized = repo_slug.strip().lower()
-    return normalized or None
-
-
 def _cycle_node_ref(repo_slug: str | None, issue_number: int) -> str:
     if repo_slug:
         return f"{repo_slug}#{issue_number}"
@@ -459,21 +453,21 @@ def detect_blocker_cycles(
     `MAX_DEPENDENCY_CYCLES`. Cyclic issues remain excluded from admission even when
     reporting truncates early; only the reported path list may be incomplete.
     """
-    default_slug = _normalize_repo_slug(default_repo_slug)
+    default_slug = _normalized_repo_slug(default_repo_slug)
     node_keys: dict[tuple[str | None, int], str] = {}
     for task in tasks:
-        slug = _normalize_repo_slug(extract_repo_slug(task.url)) or default_slug
+        slug = _normalized_repo_slug(extract_repo_slug(task.url)) or default_slug
         node_keys[(slug, task.issue_number)] = _cycle_node_ref(slug, task.issue_number)
 
     adjacency: dict[str, list[str]] = {ref: [] for ref in node_keys.values()}
     for task in tasks:
-        task_slug = _normalize_repo_slug(extract_repo_slug(task.url))
+        task_slug = _normalized_repo_slug(extract_repo_slug(task.url))
         slug = task_slug or default_slug
         source = _cycle_node_ref(slug, task.issue_number)
         for blocker in unresolved_blockers.get(
             (extract_repo_slug(task.url), task.issue_number), ()
         ):
-            target_slug = _normalize_repo_slug(blocker.repo_slug) or default_slug
+            target_slug = _normalized_repo_slug(blocker.repo_slug) or default_slug
             if (target_slug, blocker.issue_number) not in node_keys:
                 continue
             adjacency[source].append(_cycle_node_ref(target_slug, blocker.issue_number))
@@ -557,7 +551,7 @@ def build_repo_admission(
     prerequisites close. Orchestrator-only cleanup stages (e.g. `done`) stay exempt so
     leftover worktrees are always reclaimed.
     """
-    normalized_repo = _normalize_repo_slug(repo_slug)
+    normalized_repo = _normalized_repo_slug(repo_slug)
     seeded_states: dict[tuple[str | None, int], str] = {}
     for task in tasks:
         if extract_repo_slug(task.url) is None:
