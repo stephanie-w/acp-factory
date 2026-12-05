@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from .config import FactoryConfig, resolve_runs_dir
+from .repo import resolve_main_repo_root
 from .task import (
     LABEL_PR_READY,
     IssueBlocker,
@@ -220,8 +221,6 @@ async def _list_issues_with_worktrees(
             seen_numbers.add(task.issue_number)
 
     # Also check local .worktrees/issue-<id> directories in case their issue was closed by a PR merge
-    from .runner.worktree import resolve_main_repo_root
-
     worktrees_root = resolve_main_repo_root(cwd) / ".worktrees"
     if scan_worktrees and worktrees_root.is_dir():
         for entry in sorted(worktrees_root.iterdir()):
@@ -1000,7 +999,7 @@ def build_dry_run_gh_plan(
 
     # 3. Label creation & transition commands (split remove/add to avoid gh parallel mutation race)
     if verdict.stage == "done":
-        from .runner.worktree import WorktreeManager, resolve_main_repo_root
+        from .runner.worktree import WorktreeManager
 
         main_root = resolve_main_repo_root(ws_resolved)
         wt_path = WorktreeManager.issue_worktree_path(main_root, task.issue_number)

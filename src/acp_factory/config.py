@@ -21,6 +21,7 @@ from pydantic import (
     model_validator,
 )
 
+from .repo import resolve_main_repo_root
 from .resources import (
     load_markdown_or_inline as _load_markdown_or_inline,
 )
@@ -1009,18 +1010,11 @@ def _normalize_runs_dir(raw: str | Path, workspace: Path) -> Path:
     candidate = Path(str(raw).strip()).expanduser()
     if candidate.is_absolute():
         return candidate.resolve()
-    # Function-local import: acp_factory.runner re-exports loop.py, which imports
-    # this module, so a top-level import would create a circular dependency.
-    from .runner.worktree import resolve_main_repo_root
-
     return (resolve_main_repo_root(workspace) / candidate).resolve()
 
 
 def _default_runs_dir(workspace: Path) -> Path:
     """Return the repo-scoped XDG data directory used when no runs_dir is configured."""
-    # Function-local import to avoid the config -> runner -> loop -> config cycle.
-    from .runner.worktree import resolve_main_repo_root
-
     xdg_raw = os.environ.get("XDG_DATA_HOME", "").strip()
     xdg_home = Path(xdg_raw).expanduser() if xdg_raw else None
     data_home = (

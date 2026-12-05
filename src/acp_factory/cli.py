@@ -31,6 +31,7 @@ from .inspect import (
     resolve_transcript_path,
     search_text_lines,
 )
+from .repo import resolve_main_repo_root
 from .resources import load_bundled_text
 from .runner import run_factory
 from .runner.loop import run_branch_review, run_issue_stage
@@ -38,7 +39,6 @@ from .runner.worktree import (
     GitSyncError,
     WorktreeManager,
     ensure_workspace_git_sync,
-    resolve_main_repo_root,
 )
 from .task import (
     IssueBlocker,
