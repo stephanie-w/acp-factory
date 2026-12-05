@@ -424,14 +424,15 @@ class RunArtifactStore:
                 "usage": _usage_dict(prime.usage),
             }
         if branched:
-            prime_session_id = prime.session_id if prime is not None else None
             run_meta["branches"] = [
                 {
                     "name": branch.name,
                     "dir": slug,
                     "agent": branch.agent,
                     "session_id": branch.session_id,
-                    "parent_session_id": prime_session_id if branch.forked else None,
+                    "parent_session_id": (
+                        branch.parent_session_id if branch.forked else None
+                    ),
                     "forked": branch.forked,
                     "succeeded": branch.succeeded,
                     "attempts_used": branch.attempts_used,
