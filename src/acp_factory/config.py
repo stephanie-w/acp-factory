@@ -128,6 +128,120 @@ class AgentConfig(BaseModel):
         return data
 
 
+def _merge_agent_config(
+    base: AgentConfig,
+    *,
+    name: str | None = None,
+    command: list[str] | str | None = None,
+    model: str | None = None,
+    mode: str | None = None,
+    thought_level: str | None = None,
+    read_only: bool | None = None,
+    persona: str | None = None,
+    skills: list[str] | None = None,
+    append_skills: bool = False,
+    leading_instructions: list[str] | None = None,
+    instructions: list[str] | None = None,
+    discover_apm_resources: bool | None = None,
+    inherit_discover_apm_resources: bool = False,
+    fallback_discover_apm_resources: bool | None = None,
+    timeout: int | None = None,
+) -> AgentConfig:
+    """Apply a partial agent override onto a deep copy of ``base``.
+
+    This is the single inherited-field resolver shared by
+    :meth:`FactoryConfig.resolve_stage`, :meth:`FactoryConfig.resolve_repo_stage`,
+    and :meth:`FactoryConfig.with_overrides`. Field precedence is:
+
+    - ``name``/``command``: a non-``None`` ``name`` wins and clears the inherited
+      ``command``. A non-``None`` ``command`` (a list or a shell-like string split
+      with :func:`shlex.split`) sets ``command`` and, when ``name`` is ``None``
+      and the parsed command is non-empty, derives ``name`` from the command's
+      binary basename. ``None`` inherits the base value.
+    - Scalars (``model``, ``mode``, ``thought_level``, ``read_only``, ``persona``,
+      ``timeout``): non-``None`` overrides win; ``None`` inherits. A non-``None``
+      ``thought_level`` is normalized via :func:`_validate_thought_level`.
+    - ``skills``: a non-empty list replaces the inherited skills, or is appended
+      to them (deduplicated in order) when ``append_skills`` is true. ``None`` or
+      an empty list inherits the base skills.
+    - ``instructions``: merged in order as ``leading_instructions``, inherited
+      instructions, then ``instructions``, deduplicated with ``dict.fromkeys``.
+      When both extra lists are ``None`` the inherited list is left untouched.
+    - ``discover_apm_resources``: a non-``None`` override wins. Otherwise, when
+      ``inherit_discover_apm_resources`` is true and the inherited value is
+      ``None``, it falls back to ``fallback_discover_apm_resources``.
+
+    Args:
+        base: Agent configuration to inherit from; never mutated.
+        name: Optional agent name or alias.
+        command: Optional explicit command list or shell-like command string.
+        model: Optional LLM model override.
+        mode: Optional agent mode override.
+        thought_level: Optional ACP reasoning level override.
+        read_only: Optional read-only flag override.
+        persona: Optional persona path or inline text override.
+        skills: Optional skills to replace or append.
+        append_skills: Append (deduplicated) instead of replacing ``skills``.
+        leading_instructions: Instructions placed before inherited instructions.
+        instructions: Instructions appended after inherited instructions.
+        discover_apm_resources: Optional APM discovery override.
+        inherit_discover_apm_resources: Apply the fallback when unset and inherited.
+        fallback_discover_apm_resources: Fallback APM discovery value.
+        timeout: Optional per-turn timeout override.
+
+    Returns:
+        A deep-copied ``AgentConfig`` with the non-``None`` overrides applied.
+    """
+    merged = base.model_copy(deep=True)
+
+    if name is not None:
+        merged.name = name
+        merged.command = None
+    if command is not None:
+        cmd_parts = shlex.split(command) if isinstance(command, str) else list(command)
+        merged.command = cmd_parts
+        if name is None and cmd_parts:
+            merged.name = Path(cmd_parts[0]).name
+
+    if model is not None:
+        merged.model = model
+    if mode is not None:
+        merged.mode = mode
+    if thought_level is not None:
+        merged.thought_level = _validate_thought_level(thought_level)
+    if read_only is not None:
+        merged.read_only = read_only
+    if persona is not None:
+        merged.persona = persona
+
+    if skills:
+        if append_skills:
+            merged.skills = list(dict.fromkeys([*merged.skills, *skills]))
+        else:
+            merged.skills = list(skills)
+
+    if leading_instructions is not None or instructions is not None:
+        merged.instructions = list(
+            dict.fromkeys(
+                [
+                    *(leading_instructions or []),
+                    *merged.instructions,
+                    *(instructions or []),
+                ]
+            )
+        )
+
+    if discover_apm_resources is not None:
+        merged.discover_apm_resources = discover_apm_resources
+    elif inherit_discover_apm_resources and merged.discover_apm_resources is None:
+        merged.discover_apm_resources = fallback_discover_apm_resources
+
+    if timeout is not None:
+        merged.timeout = timeout
+
+    return merged
+
+
 class CheckConfig(BaseModel):
     """A single validation check (either a shell command or an agent review prompt)."""
 
@@ -1446,43 +1560,25 @@ class FactoryConfig(BaseModel):
         resolved.active_stage = stage_name
 
         # 1. Merge Agent customization
-        if stage.agent is not None:
-            resolved.agent.name = stage.agent
-            resolved.agent.command = None
-        if stage.command is not None:
-            resolved.agent.command = list(stage.command)
-            if stage.agent is None and stage.command:
-                resolved.agent.name = Path(stage.command[0]).name
-        if stage.model is not None:
-            resolved.agent.model = stage.model
-        if stage.mode is not None:
-            resolved.agent.mode = stage.mode
-        if stage.thought_level is not None:
-            resolved.agent.thought_level = stage.thought_level
-        if stage.read_only is not None:
-            resolved.agent.read_only = stage.read_only
-        if stage.persona is not None:
-            resolved.agent.persona = stage.persona
-        if stage.skills:
-            resolved.agent.skills = list(stage.skills)
-        merged_instructions = list(
-            dict.fromkeys(
-                [
-                    *resolved.instructions,
-                    *resolved.agent.instructions,
-                    *stage.instructions,
-                ]
-            )
-        )
-        if merged_instructions:
-            resolved.agent.instructions = merged_instructions
         if stage.discover_apm_resources is not None:
             resolved.discover_apm_resources = stage.discover_apm_resources
-            resolved.agent.discover_apm_resources = stage.discover_apm_resources
-        elif resolved.agent.discover_apm_resources is None:
-            resolved.agent.discover_apm_resources = resolved.discover_apm_resources
-        if stage.timeout is not None:
-            resolved.agent.timeout = stage.timeout
+        resolved.agent = _merge_agent_config(
+            resolved.agent,
+            name=stage.agent,
+            command=stage.command,
+            model=stage.model,
+            mode=stage.mode,
+            thought_level=stage.thought_level,
+            read_only=stage.read_only,
+            persona=stage.persona,
+            skills=stage.skills,
+            leading_instructions=resolved.instructions,
+            instructions=stage.instructions,
+            discover_apm_resources=stage.discover_apm_resources,
+            inherit_discover_apm_resources=True,
+            fallback_discover_apm_resources=resolved.discover_apm_resources,
+            timeout=stage.timeout,
+        )
         if stage.thought_max_chars is not None:
             resolved.thought_max_chars = stage.thought_max_chars
 
@@ -1572,7 +1668,10 @@ class FactoryConfig(BaseModel):
             # No central stage definition: fall back to built-in defaults (read-only for
             # triage/spec/review), mirroring run_issue_stage's non-fleet fallback.
             resolved = base
-            resolved.agent.read_only = stage_name in ("triage", "spec", "review")
+            resolved.agent = _merge_agent_config(
+                resolved.agent,
+                read_only=stage_name in ("triage", "spec", "review"),
+            )
             resolved.active_stage = stage_name
 
         repo_cfg = FactoryConfig.discover(repo_checkout, allow_user_defaults=False)
@@ -1590,23 +1689,19 @@ class FactoryConfig(BaseModel):
         if repo_stage.pre:
             resolved.setup = list(repo_stage.pre)
 
-        if repo_stage.skills:
-            resolved.agent.skills = list(
-                dict.fromkeys([*resolved.agent.skills, *repo_stage.skills])
-            )
-        if repo_stage.instructions or repo_cfg.instructions:
-            resolved.agent.instructions = list(
-                dict.fromkeys(
-                    [
-                        *resolved.agent.instructions,
-                        *repo_cfg.instructions,
-                        *repo_stage.instructions,
-                    ]
-                )
-            )
         if repo_stage.discover_apm_resources is not None:
             resolved.discover_apm_resources = repo_stage.discover_apm_resources
-            resolved.agent.discover_apm_resources = repo_stage.discover_apm_resources
+        resolved.agent = _merge_agent_config(
+            resolved.agent,
+            skills=repo_stage.skills,
+            append_skills=True,
+            instructions=(
+                [*repo_cfg.instructions, *repo_stage.instructions]
+                if repo_stage.instructions or repo_cfg.instructions
+                else None
+            ),
+            discover_apm_resources=repo_stage.discover_apm_resources,
+        )
 
         merged_res_dirs = list(
             dict.fromkeys(
@@ -1758,28 +1853,18 @@ class FactoryConfig(BaseModel):
         if stage is not None:
             updated = updated.resolve_stage(stage, workspace=workspace)
 
-        if agent_name is not None:
-            updated.agent.name = agent_name
-            updated.agent.command = None
-        if agent_command is not None:
-            cmd_parts = shlex.split(agent_command)
-            updated.agent.command = cmd_parts
-            if agent_name is None and cmd_parts:
-                updated.agent.name = Path(cmd_parts[0]).name
-        if model is not None:
-            updated.agent.model = model
-        if mode is not None:
-            updated.agent.mode = mode
-        if thought_level is not None:
-            updated.agent.thought_level = _validate_thought_level(thought_level)
-        if read_only is not None:
-            updated.agent.read_only = read_only
-        if persona is not None:
-            updated.agent.persona = persona
-        if skills:
-            updated.agent.skills = list(skills)
-        if timeout is not None:
-            updated.agent.timeout = timeout
+        updated.agent = _merge_agent_config(
+            updated.agent,
+            name=agent_name,
+            command=agent_command,
+            model=model,
+            mode=mode,
+            thought_level=thought_level,
+            read_only=read_only,
+            persona=persona,
+            skills=skills,
+            timeout=timeout,
+        )
         if setup_cmds:
             updated.setup = list(setup_cmds)
         if checks or review_prompts:
