@@ -29,6 +29,15 @@ def _branch(name: str, body: str, *, title: str | None = None) -> BranchReport:
     return BranchReport(name=name, response_text=body, title=title)
 
 
+def test_branch_run_outcome_reexport_is_single_class() -> None:
+    """Seam: the unified branch outcome is one class across every public import path."""
+    from acp_factory.runner import BranchRunOutcome as package_outcome
+    from acp_factory.runner.artifacts import BranchRunOutcome as artifacts_outcome
+    from acp_factory.runner.orchestrator import BranchRunOutcome as orchestrator_outcome
+
+    assert orchestrator_outcome is artifacts_outcome is package_outcome
+
+
 @pytest.mark.parametrize(
     ("tokens", "expected"),
     [

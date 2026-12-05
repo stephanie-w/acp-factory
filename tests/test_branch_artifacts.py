@@ -16,7 +16,7 @@ from acp_factory.config import (
     StageBranchConfig,
 )
 from acp_factory.runner.artifacts import (
-    BranchArtifacts,
+    BranchRunOutcome,
     PrimeArtifacts,
     RunArtifactStore,
 )
@@ -68,8 +68,8 @@ def _branch(
     transcripts: list[str] | None = None,
     checks: list[list[CheckResult]] | None = None,
     usage: UsageTotals | None = None,
-) -> BranchArtifacts:
-    return BranchArtifacts(
+) -> BranchRunOutcome:
+    return BranchRunOutcome(
         name=name,
         agent="fake-agent",
         succeeded=True,
@@ -89,7 +89,7 @@ def _persist(
     tmp_path: Path,
     *,
     prime: PrimeArtifacts | None = None,
-    branches: list[BranchArtifacts] | None = None,
+    branches: list[BranchRunOutcome] | None = None,
     usage: UsageTotals | None = None,
     turn_transcripts: list[str] | None = None,
     turn_summaries: list[dict[str, Any]] | None = None,
