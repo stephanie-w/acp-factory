@@ -1,0 +1,413 @@
+"""Post-run verdict application for GitHub issue stages behind a GitHub-adapter seam."""
+
+from __future__ import annotations
+
+import time
+from pathlib import Path
+from typing import Protocol
+
+from ..config import FactoryConfig, FlowConfig, StageCapabilities
+from ..github import (
+    build_dry_run_gh_plan,
+    build_issue_pr_body,
+)
+from ..task import (
+    LABEL_BUILD,
+    LABEL_NEEDS_HUMAN,
+    TaskContext,
+    format_cost_usd,
+    render_budget_escalation,
+    set_attribution_banner,
+    set_factory_meta,
+    strip_factory_findings,
+)
+from ..ui.display import FactoryDisplay
+from ..verdict import (
+    BranchReport,
+    StageVerdict,
+    aggregate_branch_responses,
+    parse_stage_verdict,
+)
+from .integrity import ReviewSnapshot, check_review_integrity
+from .orchestrator import FactoryRunOutcome
+from .worktree import WorktreeManager
+
+
+class IssueGitHubAdapter(Protocol):
+    """Narrow seam around the GitHub mutations used to apply a stage outcome."""
+
+    async def fetch_issue(
+        self,
+        issue_number: int,
+        *,
+        cwd: Path,
+        repo_slug: str | None = None,
+    ) -> TaskContext:
+        """Fetch the issue being processed."""
+        ...
+
+    async def update_issue_factory_block(
+        self,
+        task: TaskContext,
+        new_factory_block: str,
+        *,
+        cwd: Path,
+        repo_slug: str | None = None,
+    ) -> str:
+        """Update the managed factory block on the issue body."""
+        ...
+
+    async def transition_issue_label(
+        self,
+        task: TaskContext,
+        target_label: str,
+        *,
+        cwd: Path,
+        repo_slug: str | None = None,
+    ) -> list[str]:
+        """Replace the issue's factory stage label with `target_label`."""
+        ...
+
+    async def push_and_create_or_update_pr(
+        self,
+        task: TaskContext,
+        *,
+        pr_body: str,
+        cwd: Path,
+        repo_slug: str | None = None,
+    ) -> str:
+        """Push the issue branch and create or update its pull request."""
+        ...
+
+    async def update_pr_review_section(
+        self,
+        task: TaskContext,
+        review_report: str,
+        *,
+        cwd: Path,
+        repo_slug: str | None = None,
+    ) -> str:
+        """Splice a review report into the existing pull request body."""
+        ...
+
+
+def stage_response_text(outcome: FactoryRunOutcome) -> str:
+    """Return the aggregated branch response, or the single response for unbranched runs."""
+    if outcome.branch_outcomes:
+        return aggregate_branch_responses(
+            [
+                BranchReport(
+                    name=branch.name,
+                    title=branch.title,
+                    response_text=branch.last_response_text,
+                )
+                for branch in outcome.branch_outcomes
+            ]
+        ).combined_response
+    return outcome.last_response_text
+
+
+def dirty_worktree_bounce_label(flow: FlowConfig, stage: str) -> str:
+    """Return the revision target label for a review stage when the worktree is dirty."""
+    stage_transitions = flow.transitions.get(stage, {})
+    for token in ("REVISION_NEEDED", "DEFAULT"):
+        transition = stage_transitions.get(token)
+        if transition is not None and transition.block_mode == "findings":
+            return transition.label
+    for transition in stage_transitions.values():
+        if transition.block_mode == "findings":
+            return transition.label
+    return LABEL_BUILD
+
+
+async def apply_orchestrator_stage(
+    *,
+    task: TaskContext,
+    stage: str,
+    flow: FlowConfig,
+    workspace: Path,
+    issue_number: int,
+    repo_slug: str | None,
+    repo_label: str,
+    dry_run: bool,
+    runs_dir: Path,
+    display: FactoryDisplay,
+    github: IssueGitHubAdapter,
+) -> FactoryRunOutcome:
+    """Apply an orchestrator-only stage without spawning an ACP agent."""
+    start_time = time.monotonic()
+    display.show_phase_banner(
+        f"[{repo_label}] Issue #{issue_number}: {task.title} (Stage: {stage})",
+        style="green",
+    )
+    verdict = parse_stage_verdict(
+        stage,
+        "",
+        current_factory_block=task.factory_block,
+        flow=flow,
+    )
+    if not verdict.summary:
+        verdict.summary = (
+            f"Cleaned up worktree for Issue #{issue_number} and set {verdict.target_label}."
+            if verdict.action == "cleanup_worktree"
+            else f"Completed orchestrator stage '{stage}' -> {verdict.target_label}."
+        )
+    if dry_run:
+        plan = build_dry_run_gh_plan(
+            task,
+            verdict,
+            workspace=workspace,
+            runs_dir=runs_dir,
+        )
+        display.show_dry_run_plan(plan)
+        duration = max(0.0, time.monotonic() - start_time)
+        return FactoryRunOutcome(
+            succeeded=True,
+            exit_code=0,
+            attempts_used=1,
+            total_duration_seconds=duration,
+            stage_verdict=verdict,
+            dry_run_plan=plan,
+        )
+
+    if verdict.action == "cleanup_worktree":
+        await WorktreeManager.remove_issue_worktree(workspace, issue_number)
+    await github.transition_issue_label(
+        task, verdict.target_label, cwd=workspace, repo_slug=repo_slug
+    )
+    duration = max(0.0, time.monotonic() - start_time)
+    display.show_final_summary(
+        succeeded=True,
+        attempts_used=1,
+        max_attempts=1,
+        total_duration=duration,
+    )
+    return FactoryRunOutcome(
+        succeeded=True,
+        exit_code=0,
+        attempts_used=1,
+        total_duration_seconds=duration,
+        stage_verdict=verdict,
+    )
+
+
+async def apply_dirty_worktree_abort(
+    *,
+    task: TaskContext,
+    stage: str,
+    flow: FlowConfig,
+    workspace: Path,
+    repo_slug: str | None,
+    dry_run: bool,
+    failure_reason: str,
+    github: IssueGitHubAdapter,
+) -> FactoryRunOutcome:
+    """Return a dirty-worktree abort, bouncing live runs to the flow's revision label."""
+    if not dry_run:
+        bounce_label = dirty_worktree_bounce_label(flow, stage)
+        await github.transition_issue_label(
+            task, bounce_label, cwd=workspace, repo_slug=repo_slug
+        )
+    return FactoryRunOutcome(
+        succeeded=False,
+        exit_code=1,
+        attempts_used=0,
+        total_duration_seconds=0.0,
+        failure_reason=failure_reason,
+    )
+
+
+async def apply_stage_outcome(
+    *,
+    task: TaskContext,
+    stage: str,
+    flow_name: str,
+    flow: FlowConfig,
+    outcome: FactoryRunOutcome,
+    caps: StageCapabilities,
+    cfg: FactoryConfig,
+    base_cfg: FactoryConfig,
+    workspace: Path,
+    issue_number: int,
+    repo_slug: str | None,
+    dry_run: bool,
+    display: FactoryDisplay,
+    github: IssueGitHubAdapter,
+    pre_review_sha: str | None,
+    review_snapshot: ReviewSnapshot | None,
+    review_wt_path: Path | None,
+) -> FactoryRunOutcome:
+    """Apply failure escalation and success verdicts to GitHub and local worktree state."""
+    if not outcome.succeeded:
+        if outcome.budget_breached:
+            escalation = render_budget_escalation(
+                reason=outcome.failure_reason or "Budget cap breached",
+                total_tokens=outcome.usage.tokens,
+                total_cost_usd=outcome.usage.cost_usd,
+                turns_used=outcome.usage.turns,
+            )
+            escalated_block = (
+                f"{strip_factory_findings(task.factory_block).strip()}\n\n{escalation}"
+            ).strip()
+            escalated_block = set_factory_meta(
+                escalated_block,
+                stage="needs-human",
+                tokens=str(outcome.usage.tokens),
+                cost=format_cost_usd(outcome.usage.cost_usd),
+                turns=str(outcome.usage.turns),
+            )
+            escalated_block = set_attribution_banner(
+                escalated_block, stage=stage, agent=cfg.agent.name
+            )
+            if dry_run:
+                fail_verdict = StageVerdict(
+                    stage=stage,
+                    status="budget_breached",
+                    target_label=LABEL_NEEDS_HUMAN,
+                    updated_factory_block=escalated_block,
+                    summary=outcome.failure_reason or "Budget cap breached",
+                )
+                plan = build_dry_run_gh_plan(
+                    task,
+                    fail_verdict,
+                    workspace=workspace,
+                    run_dir=outcome.run_dir,
+                    runs_dir=base_cfg.resolve_runs_dir(workspace),
+                )
+                outcome.dry_run_plan = plan
+                display.show_dry_run_plan(plan)
+            else:
+                await github.update_issue_factory_block(
+                    task,
+                    escalated_block,
+                    cwd=workspace,
+                    repo_slug=repo_slug,
+                )
+                await github.transition_issue_label(
+                    task, LABEL_NEEDS_HUMAN, cwd=workspace, repo_slug=repo_slug
+                )
+            return outcome
+        if dry_run:
+            fail_verdict = StageVerdict(
+                stage=stage,
+                status="failed",
+                target_label=LABEL_NEEDS_HUMAN,
+                updated_factory_block=task.factory_block,
+                summary=outcome.failure_reason or "Stage failed",
+            )
+            plan = build_dry_run_gh_plan(
+                task,
+                fail_verdict,
+                workspace=workspace,
+                run_dir=outcome.run_dir,
+                runs_dir=base_cfg.resolve_runs_dir(workspace),
+            )
+            outcome.dry_run_plan = plan
+            display.show_dry_run_plan(plan)
+        else:
+            await github.transition_issue_label(
+                task, LABEL_NEEDS_HUMAN, cwd=workspace, repo_slug=repo_slug
+            )
+        return outcome
+
+    verdict = parse_stage_verdict(
+        stage,
+        stage_response_text(outcome),
+        current_factory_block=task.factory_block,
+        reviewed_sha=pre_review_sha,
+        max_review_rounds=(
+            base_cfg.effective_max_review_rounds if flow_name == "pr" else None
+        ),
+        flow=flow,
+    )
+    outcome.stage_verdict = verdict
+
+    # Pre-publish integrity guard: HEAD must be unchanged and the tree clean since review start
+    if (
+        caps.require_clean_worktree
+        and verdict.publish_pr
+        and review_snapshot is not None
+        and pre_review_sha
+        and review_wt_path
+    ):
+        drift = await check_review_integrity(review_snapshot)
+        if drift is not None:
+            verdict = drift.to_stage_verdict(
+                stage=stage, factory_block=task.factory_block
+            )
+            outcome.stage_verdict = verdict
+
+    # Persist cumulative budget usage (and non-default flow name) into factory meta so
+    # totals and flow provenance survive across stage transitions.
+    meta_updates: dict[str, str] = {
+        "tokens": str(outcome.usage.tokens),
+        "cost": format_cost_usd(outcome.usage.cost_usd),
+        "turns": str(outcome.usage.turns),
+    }
+    if flow_name != "pr":
+        meta_updates["flow"] = flow_name
+    verdict.updated_factory_block = set_factory_meta(
+        verdict.updated_factory_block or task.factory_block,
+        **meta_updates,
+    )
+    verdict.updated_factory_block = set_attribution_banner(
+        verdict.updated_factory_block,
+        stage=stage,
+        agent=cfg.agent.name,
+    )
+    # Review findings live on the PR so the Issue stays focused on the spec + meta.
+    # Stripping also removes stale fallback findings written before a PR existed.
+    if task.pr_url and verdict.review_report.strip():
+        verdict.updated_factory_block = strip_factory_findings(
+            verdict.updated_factory_block
+        )
+    outcome.stage_verdict = verdict
+
+    if dry_run:
+        plan = build_dry_run_gh_plan(
+            task,
+            verdict,
+            workspace=workspace,
+            run_dir=outcome.run_dir,
+            runs_dir=base_cfg.resolve_runs_dir(workspace),
+            reviewed_sha=pre_review_sha,
+        )
+        outcome.dry_run_plan = plan
+        display.show_dry_run_plan(plan)
+        return outcome
+
+    if verdict.updated_factory_block and (
+        verdict.updated_factory_block != task.factory_block
+    ):
+        await github.update_issue_factory_block(
+            task,
+            verdict.updated_factory_block,
+            cwd=workspace,
+            repo_slug=repo_slug,
+        )
+
+    if verdict.action == "publish_pr" or verdict.publish_pr:
+        wt_cwd = outcome.preserved_worktree or WorktreeManager.issue_worktree_path(
+            workspace, issue_number
+        )
+        pr_cwd = wt_cwd if wt_cwd.exists() else workspace
+        pr_body = build_issue_pr_body(task, verdict, reviewed_sha=pre_review_sha)
+        await github.push_and_create_or_update_pr(
+            task, pr_body=pr_body, cwd=pr_cwd, repo_slug=repo_slug
+        )
+    elif task.pr_url and verdict.review_report.strip():
+        # No push needed this round: splice the fresh report into the existing PR body.
+        await github.update_pr_review_section(
+            task,
+            verdict.review_report,
+            cwd=workspace,
+            repo_slug=repo_slug,
+        )
+
+    if verdict.action == "cleanup_worktree":
+        await WorktreeManager.remove_issue_worktree(workspace, issue_number)
+
+    await github.transition_issue_label(
+        task, verdict.target_label, cwd=workspace, repo_slug=repo_slug
+    )
+    return outcome
