@@ -1358,11 +1358,11 @@ async def test_branch_review_injects_only_matching_build_notes(
         ),
         patch("acp_factory.runner.loop.run_factory", new=fake_run_factory),
         patch(
-            "acp_factory.runner.loop.get_head_sha",
+            "acp_factory.runner.integrity.get_head_sha",
             new=AsyncMock(return_value="abc1234"),
         ),
         patch(
-            "acp_factory.runner.loop.is_worktree_clean",
+            "acp_factory.runner.integrity.is_worktree_clean",
             new=AsyncMock(return_value=True),
         ),
         patch(
@@ -1409,11 +1409,11 @@ async def test_branch_review_fallback_uses_bundled_reviewer_resources(
         ),
         patch("acp_factory.runner.loop.run_factory", new=fake_run_factory),
         patch(
-            "acp_factory.runner.loop.get_head_sha",
+            "acp_factory.runner.integrity.get_head_sha",
             new=AsyncMock(return_value="abc1234"),
         ),
         patch(
-            "acp_factory.runner.loop.is_worktree_clean",
+            "acp_factory.runner.integrity.is_worktree_clean",
             new=AsyncMock(return_value=True),
         ),
         patch(
@@ -1489,11 +1489,11 @@ async def test_branch_review_preserves_prime_skills_when_stage_declares_branches
         ),
         patch("acp_factory.runner.loop.run_factory", new=fake_run_factory),
         patch(
-            "acp_factory.runner.loop.get_head_sha",
+            "acp_factory.runner.integrity.get_head_sha",
             new=AsyncMock(return_value="abc1234"),
         ),
         patch(
-            "acp_factory.runner.loop.is_worktree_clean",
+            "acp_factory.runner.integrity.is_worktree_clean",
             new=AsyncMock(return_value=True),
         ),
         patch(
@@ -1580,11 +1580,11 @@ async def test_branch_review_ignores_legacy_repo_wide_notes(tmp_path: Path) -> N
         ),
         patch("acp_factory.runner.loop.run_factory", new=fake_run_factory),
         patch(
-            "acp_factory.runner.loop.get_head_sha",
+            "acp_factory.runner.integrity.get_head_sha",
             new=AsyncMock(return_value="abc1234"),
         ),
         patch(
-            "acp_factory.runner.loop.is_worktree_clean",
+            "acp_factory.runner.integrity.is_worktree_clean",
             new=AsyncMock(return_value=True),
         ),
         patch(

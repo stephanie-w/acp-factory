@@ -123,6 +123,7 @@ Before signaling completion, verify:
 - `acp/events.py`: `TurnEventTracker` and Markdown transcript recorder.
 - `runner/orchestrator.py`: Top-level `run_factory` execution loop and `FactoryRunOutcome`.
 - `runner/loop.py`: Issue, branch, and fleet stage dispatchers (`run_issue_stage`, `run_fleet_next`, `run_branch_review`).
+- `runner/integrity.py`: Pre/post review integrity snapshots (`ReviewSnapshot`), publish drift detection (`IntegrityDrift`), and failure-verdict projection shared by issue and branch reviews.
 - `runner/artifacts.py`: `RunArtifactStore` for persisting `run.json`, transcripts, reports, build notes, and `latest*` pointers.
 - `runner/prompts.py`: Initial/retry/revision/delta-review prompt builders and budget-cap checks.
 - `runner/checks.py`: Sequential shell & agent review check runner (`$FACTORY_SKILLS_DIR`, `$FACTORY_RESPONSE_FILE`, read-only `gh` shim).

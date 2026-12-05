@@ -50,6 +50,7 @@ from ..verdict import (
     parse_stage_verdict,
 )
 from .artifacts import RunArtifactStore
+from .integrity import ReviewSnapshot, check_review_integrity, snapshot_review_tree
 from .orchestrator import FactoryRunOutcome, run_factory
 
 # Prompt builders move with run_factory; keep re-exporting them for callers
@@ -69,8 +70,6 @@ from .worktree import (
     detect_default_branch,
     ensure_fleet_repo_checkout,
     ensure_workspace_git_sync,
-    get_head_sha,
-    is_worktree_clean,
     resolve_fleet_repo_path,
 )
 
@@ -273,17 +272,16 @@ async def run_issue_stage(
     # Review integrity prep: snapshot HEAD + clean tree, delta review brief, prior notes
     pre_review_sha: str | None = None
     review_wt_path: Path | None = None
+    review_snapshot: ReviewSnapshot | None = None
     if caps.require_clean_worktree:
         review_wt_path = WorktreeManager.issue_worktree_path(
             resolved_workspace, issue_number
         )
         if review_wt_path.exists():
-            pre_review_sha = await get_head_sha(review_wt_path)
-            if not await is_worktree_clean(review_wt_path):
-                failure_reason = (
-                    f"Review aborted: working tree at {review_wt_path} is dirty "
-                    "(uncommitted changes). Clean or commit before review."
-                )
+            review_snapshot = await snapshot_review_tree(review_wt_path)
+            pre_review_sha = review_snapshot.head_sha
+            if not review_snapshot.clean:
+                failure_reason = review_snapshot.dirty_failure_reason()
                 if effective_dry_run:
                     return FactoryRunOutcome(
                         succeeded=False,
@@ -491,27 +489,14 @@ async def run_issue_stage(
     if (
         caps.require_clean_worktree
         and verdict.publish_pr
+        and review_snapshot is not None
         and pre_review_sha
         and review_wt_path
     ):
-        post_review_sha = await get_head_sha(review_wt_path)
-        post_clean = await is_worktree_clean(review_wt_path)
-        if post_review_sha != pre_review_sha or not post_clean:
-            esc_block = set_factory_meta(
-                f"{strip_factory_findings(task.factory_block)}\n\n"
-                f"## Publish Integrity Failure\n"
-                f"Publication aborted: the working tree changed during review "
-                f"(`{pre_review_sha}` -> `{post_review_sha}`, clean={post_clean}). "
-                f"A human must re-verify before pushing.",
-                stage="needs-human",
-                last_reviewed_sha=post_review_sha,
-            )
-            verdict = StageVerdict(
-                stage=stage,
-                status="needs_human",
-                target_label=LABEL_NEEDS_HUMAN,
-                updated_factory_block=esc_block,
-                summary="Publish aborted: working tree changed during review",
+        drift = await check_review_integrity(review_snapshot)
+        if drift is not None:
+            verdict = drift.to_stage_verdict(
+                stage=stage, factory_block=task.factory_block
             )
             outcome.stage_verdict = verdict
 
@@ -654,7 +639,8 @@ async def run_branch_review(
     )
 
     # Pre-review integrity snapshot (standalone review runs in the working tree)
-    pre_review_sha = await get_head_sha(resolved_workspace)
+    pre_review_snapshot = await snapshot_review_tree(resolved_workspace)
+    pre_review_sha = pre_review_snapshot.head_sha
 
     # Standalone reviews only trust notes recorded for this exact branch/HEAD;
     # otherwise notes from unrelated runs would masquerade as this diff's own.
@@ -674,16 +660,13 @@ async def run_branch_review(
             f"{prior_build_notes}"
         )
 
-    if not await is_worktree_clean(resolved_workspace):
+    if not pre_review_snapshot.clean:
         return FactoryRunOutcome(
             succeeded=False,
             exit_code=1,
             attempts_used=0,
             total_duration_seconds=0.0,
-            failure_reason=(
-                f"Review aborted: working tree at {resolved_workspace} is dirty "
-                "(uncommitted changes). Clean or commit before review."
-            ),
+            failure_reason=pre_review_snapshot.dirty_failure_reason(),
         )
 
     if "review" in base_cfg.stages:
@@ -774,15 +757,11 @@ async def run_branch_review(
         return outcome
 
     if create_pr and verdict.publish_pr:
-        post_review_sha = await get_head_sha(resolved_workspace)
-        post_clean = await is_worktree_clean(resolved_workspace)
-        if post_review_sha != pre_review_sha or not post_clean:
+        drift = await check_review_integrity(pre_review_snapshot)
+        if drift is not None:
             outcome.succeeded = False
             outcome.exit_code = 1
-            outcome.failure_reason = (
-                f"Publication aborted: working tree changed during review "
-                f"(`{pre_review_sha}` -> `{post_review_sha}`, clean={post_clean})."
-            )
+            outcome.failure_reason = drift.failure_reason
             return outcome
         pr_url = await push_and_create_or_update_standalone_pr(
             effective_branch,
