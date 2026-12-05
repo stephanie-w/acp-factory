@@ -280,6 +280,54 @@ async def test_factory_acp_client_injects_guardrail_hook(tmp_path: Path) -> None
     assert captured_hooks == []
 
 
+async def test_factory_acp_client_does_not_inherit_acpterm_hooks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Headless factory sessions must not inherit global ~/.acpterm/config.json hooks."""
+    from acpterm.config import Config as AcptermConfig
+    from acpterm.hooks import HookDefinition
+
+    from acp_factory.acp import client as client_mod
+
+    user_hook = HookDefinition(
+        name="interactive-user-hook", on="permission", run="exit 1"
+    )
+    monkeypatch.setattr(
+        AcptermConfig,
+        "load",
+        classmethod(lambda cls: cls(hooks=[user_hook])),
+    )
+
+    captured_hooks: list[Any] = []
+
+    class FakeAgent:
+        def __init__(self, **kwargs: object) -> None:
+            self.session_id = None
+            captured_hooks.extend(cast(list[Any], kwargs.get("permission_hooks", [])))
+
+        async def start(self, **kwargs: object) -> None:
+            _ = kwargs
+
+    client_enabled = client_mod.FactoryACPClient(
+        workspace=tmp_path,
+        agent_config=AgentConfig(name="opencode"),
+        guardrails=GuardrailsConfig(enabled=True),
+        spawner=_StubSpawner(FakeAgent),
+    )
+    await client_enabled.start()
+    assert [h.name for h in captured_hooks] == ["factory-guardrails"]
+
+    captured_hooks.clear()
+    client_disabled = client_mod.FactoryACPClient(
+        workspace=tmp_path,
+        agent_config=AgentConfig(name="opencode"),
+        guardrails=GuardrailsConfig(enabled=False),
+        spawner=_StubSpawner(FakeAgent),
+    )
+    await client_disabled.start()
+    assert captured_hooks == []
+
+
 def test_deny_runs_blocks_run_artifacts_paths(tmp_path: Path) -> None:
     ws = tmp_path / "workspace"
     runs_file = (
