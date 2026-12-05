@@ -22,7 +22,7 @@ from ..github import DryRunPlan
 from ..ui.display import FactoryDisplay
 from ..verdict import BranchReport, StageVerdict, aggregate_branch_responses
 from .artifacts import (
-    BranchArtifacts,
+    BranchRunOutcome,
     PrimeArtifacts,
     RunArtifactStore,
     RunMetadata,
@@ -62,23 +62,6 @@ class FactoryRunOutcome:
     report_path: Path | None = None
     build_notes_path: Path | None = None
     branch_outcomes: list[BranchRunOutcome] = field(default_factory=list)
-
-
-@dataclass
-class BranchRunOutcome:
-    """Result of one sequentially executed stage branch."""
-
-    name: str
-    agent: str
-    succeeded: bool
-    attempts_used: int
-    title: str | None = None
-    last_response_text: str = ""
-    check_history: list[list[CheckResult]] = field(default_factory=list)
-    failure_reason: str | None = None
-    session_id: str | None = None
-    forked: bool = False
-    usage: UsageTotals = field(default_factory=UsageTotals)
 
 
 @dataclass
@@ -542,7 +525,6 @@ async def run_factory(
     turn_summaries: list[dict[str, Any]] = []
     turn_condensed: list[dict[str, Any]] = []
     prime_artifacts: PrimeArtifacts | None = None
-    branch_artifacts: list[BranchArtifacts] = []
     preserved_wt: Path | None = None
     session_id: str | None = None
     session_title: str | None = None
@@ -765,13 +747,14 @@ async def run_factory(
                         )
                         run_turns_used = branch_session.turns_used
                         check_history.extend(branch_session.check_history)
-                        branch_artifacts.append(
-                            BranchArtifacts(
+                        branch_outcomes.append(
+                            BranchRunOutcome(
                                 name=stage_branch.name,
                                 agent=branch_agent.name,
                                 succeeded=branch_session.succeeded,
                                 attempts_used=branch_session.attempts_used,
                                 title=stage_branch.title,
+                                last_response_text=branch_session.last_response_text,
                                 session_id=branch_session.session_id,
                                 parent_session_id=(
                                     base_session_id if branch_session.forked else None
@@ -782,21 +765,6 @@ async def run_factory(
                                 turn_summaries=branch_session.turn_summaries,
                                 turn_condensed=branch_session.turn_condensed,
                                 check_history=branch_session.check_history,
-                                usage=branch_session.usage,
-                            )
-                        )
-                        branch_outcomes.append(
-                            BranchRunOutcome(
-                                name=stage_branch.name,
-                                agent=branch_agent.name,
-                                succeeded=branch_session.succeeded,
-                                attempts_used=branch_session.attempts_used,
-                                title=stage_branch.title,
-                                last_response_text=branch_session.last_response_text,
-                                check_history=branch_session.check_history,
-                                failure_reason=branch_session.failure_reason,
-                                session_id=branch_session.session_id,
-                                forked=branch_session.forked,
                                 usage=branch_session.usage,
                             )
                         )
@@ -870,7 +838,7 @@ async def run_factory(
         turn_condensed=turn_condensed,
         last_response_text=last_response_text,
         prime=prime_artifacts,
-        branches=branch_artifacts,
+        branches=branch_outcomes,
         metadata=RunMetadata(
             flow=flow,
             issue_number=issue_number,

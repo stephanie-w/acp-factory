@@ -52,14 +52,15 @@ class PrimeArtifacts:
 
 
 @dataclass(frozen=True, slots=True)
-class BranchArtifacts:
-    """Artifacts and fork lineage produced by one configured stage branch."""
+class BranchRunOutcome:
+    """Result, artifacts, and fork lineage of one configured stage branch."""
 
     name: str
     agent: str
     succeeded: bool
     attempts_used: int
     title: str | None = None
+    last_response_text: str = ""
     session_id: str | None = None
     parent_session_id: str | None = None
     forked: bool = False
@@ -319,7 +320,7 @@ class RunArtifactStore:
         last_response_text: str = "",
         metadata: RunMetadata | None = None,
         prime: PrimeArtifacts | None = None,
-        branches: Sequence[BranchArtifacts] | None = None,
+        branches: Sequence[BranchRunOutcome] | None = None,
     ) -> Path:
         """Write structured run logs into `<runs_dir>/<run-id>/` and return that dir."""
         runs_dir = self._runs_dir
@@ -335,7 +336,7 @@ class RunArtifactStore:
 
         branch_list = list(branches or [])
         branched = prime is not None or bool(branch_list)
-        branch_dirs: list[tuple[BranchArtifacts, str]] = []
+        branch_dirs: list[tuple[BranchRunOutcome, str]] = []
         if branched:
             used_slugs: set[str] = {"prime"}
             branch_dirs = [
@@ -367,7 +368,7 @@ class RunArtifactStore:
             )
 
         if usage is None and branched:
-            sessions: list[PrimeArtifacts | BranchArtifacts] = [
+            sessions: list[PrimeArtifacts | BranchRunOutcome] = [
                 *([prime] if prime is not None else []),
                 *branch_list,
             ]
