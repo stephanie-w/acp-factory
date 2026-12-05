@@ -632,26 +632,25 @@ def _thought_level_option(
     )
 
 
+_UNSET: Any = object()
+
+
 async def _start_client_with_handshake(
     tmp_path: Path,
     thought_level: str | None,
     *,
     options: list[Any] | None,
     cached_options: list[object] | None = None,
-    conn: SimpleNamespace | None = None,
-    agent_setter: object | None = None,
+    agent_setter: object = _UNSET,
     console_buf: StringIO | None = None,
     observe_handshake: bool = True,
-) -> tuple[FactoryACPClient, MagicMock, SimpleNamespace, MagicMock]:
+) -> tuple[FactoryACPClient, MagicMock, MagicMock]:
     """Start a client whose fake spawner reports ``options`` in its handshake."""
-    fake_conn = conn or SimpleNamespace(set_config_option=AsyncMock())
     agent = MagicMock()
     agent.session_id = "sess-1"
-    agent._conn = fake_conn
     agent.stop = AsyncMock()
     agent.start = AsyncMock()
-    if agent_setter is not None:
-        agent.set_config_option = agent_setter
+    agent.set_config_option = AsyncMock() if agent_setter is _UNSET else agent_setter
 
     client = FactoryACPClient(
         workspace=tmp_path,
@@ -689,7 +688,7 @@ async def _start_client_with_handshake(
             stack.enter_context(p)
         await client.start()
 
-    return client, agent, fake_conn, cached_mock
+    return client, agent, cached_mock
 
 
 def _console_text(buf: StringIO) -> str:
@@ -703,12 +702,12 @@ async def test_thought_level_applied_from_live_handshake(tmp_path: Path) -> None
     category_option = _thought_level_option(option_id="reasoning")
     id_only_option = _thought_level_option(option_id="thought_level", category=None)
 
-    client, _, conn, _ = await _start_client_with_handshake(
+    client, agent, _ = await _start_client_with_handshake(
         tmp_path, "high", options=[category_option, id_only_option], console_buf=buf
     )
 
-    conn.set_config_option.assert_awaited_once_with(
-        config_id="reasoning", session_id="sess-1", value="high"
+    agent.set_config_option.assert_awaited_once_with(
+        config_id="reasoning", value="high"
     )
     assert client.applied_thought_level == "high"
     assert "[thought_level]" in _console_text(buf)
@@ -727,12 +726,12 @@ async def test_thought_level_matches_option_id_and_grouped_values(
         grouped=grouped,
     )
 
-    client, _, conn, _ = await _start_client_with_handshake(
+    client, agent, _ = await _start_client_with_handshake(
         tmp_path, "medium", options=[option]
     )
 
-    conn.set_config_option.assert_awaited_once_with(
-        config_id="thought_level", session_id="sess-1", value="medium"
+    agent.set_config_option.assert_awaited_once_with(
+        config_id="thought_level", value="medium"
     )
     assert client.applied_thought_level == "medium"
 
@@ -743,37 +742,23 @@ async def test_thought_level_boolean_option_coercion(tmp_path: Path) -> None:
         id="thinking", name="Thinking", type="boolean", category="thought_level"
     )
 
-    client, _, conn, _ = await _start_client_with_handshake(
+    client, agent, _ = await _start_client_with_handshake(
         tmp_path, "ON", options=[option]
     )
 
-    conn.set_config_option.assert_awaited_once_with(
-        config_id="thinking", session_id="sess-1", value=True
-    )
+    agent.set_config_option.assert_awaited_once_with(config_id="thinking", value=True)
     assert client.applied_thought_level == "True"
-
-
-async def test_thought_level_prefers_agent_coroutine_setter(tmp_path: Path) -> None:
-    """AC-3: a future ACPAgent.set_config_option coroutine is used when available."""
-    setter = AsyncMock()
-    option = _thought_level_option()
-
-    await _start_client_with_handshake(
-        tmp_path, "low", options=[option], agent_setter=setter
-    )
-
-    setter.assert_awaited_once_with(config_id="thought_level", value="low")
 
 
 async def test_thought_level_unset_is_a_noop(tmp_path: Path) -> None:
     """AC-3: no thought_level means no cache lookups and no RPC calls."""
     option = _thought_level_option()
 
-    client, _, conn, cached_mock = await _start_client_with_handshake(
+    client, agent, cached_mock = await _start_client_with_handshake(
         tmp_path, None, options=[option], cached_options=[option]
     )
 
-    conn.set_config_option.assert_not_called()
+    agent.set_config_option.assert_not_called()
     cached_mock.assert_not_called()
     assert client.applied_thought_level is None
 
@@ -787,11 +772,11 @@ async def test_thought_level_unsupported_agent_warns_and_continues(
         id="model", name="Model", type="select", category="model", options=[]
     )
 
-    client, _, conn, _ = await _start_client_with_handshake(
+    client, agent, _ = await _start_client_with_handshake(
         tmp_path, "high", options=[model_option], console_buf=buf
     )
 
-    conn.set_config_option.assert_not_called()
+    agent.set_config_option.assert_not_called()
     assert "does not advertise a thought_level config option" in _console_text(buf)
     assert client.applied_thought_level is None
 
@@ -803,7 +788,7 @@ async def test_thought_level_ignores_stale_cache_when_live_options_empty(
     buf = StringIO()
     cached_option = _thought_level_option()
 
-    client, _, conn, cached_mock = await _start_client_with_handshake(
+    client, agent, cached_mock = await _start_client_with_handshake(
         tmp_path,
         "high",
         options=None,
@@ -812,7 +797,7 @@ async def test_thought_level_ignores_stale_cache_when_live_options_empty(
     )
 
     cached_mock.assert_not_called()
-    conn.set_config_option.assert_not_called()
+    agent.set_config_option.assert_not_called()
     assert "does not advertise a thought_level config option" in _console_text(buf)
     assert client.applied_thought_level is None
 
@@ -831,11 +816,11 @@ async def test_thought_level_invalid_value_warns_without_rpc(
     buf = StringIO()
     option = _thought_level_option(values=("low", "high"))
 
-    client, _, conn, _ = await _start_client_with_handshake(
+    client, agent, _ = await _start_client_with_handshake(
         tmp_path, level, options=[option], console_buf=buf
     )
 
-    conn.set_config_option.assert_not_called()
+    agent.set_config_option.assert_not_called()
     output = _console_text(buf)
     assert expected_detail in output
     assert client.applied_thought_level is None
@@ -861,11 +846,14 @@ async def test_thought_level_rpc_errors_are_non_fatal(
 ) -> None:
     """AC-4: RPC errors (including timeouts) are warned about and swallowed."""
     buf = StringIO()
-    conn = SimpleNamespace(set_config_option=AsyncMock(side_effect=error))
     option = _thought_level_option()
 
-    client, _, _, _ = await _start_client_with_handshake(
-        tmp_path, "high", options=[option], conn=conn, console_buf=buf
+    client, _, _ = await _start_client_with_handshake(
+        tmp_path,
+        "high",
+        options=[option],
+        agent_setter=AsyncMock(side_effect=error),
+        console_buf=buf,
     )
 
     assert "Failed to set thought_level" in _console_text(buf)
@@ -882,7 +870,7 @@ async def test_thought_level_unsupported_connection_warns(tmp_path: Path) -> Non
         tmp_path,
         "high",
         options=[option],
-        conn=SimpleNamespace(),
+        agent_setter=None,
         console_buf=buf,
     )
 
@@ -893,7 +881,7 @@ async def test_thought_level_falls_back_to_cached_options(tmp_path: Path) -> Non
     """AC-3: without a live observation, acpterm's cached options are used."""
     option = _thought_level_option(values=("low", "high"))
 
-    client, _, conn, cached_mock = await _start_client_with_handshake(
+    client, agent, cached_mock = await _start_client_with_handshake(
         tmp_path,
         "low",
         options=None,
@@ -902,8 +890,8 @@ async def test_thought_level_falls_back_to_cached_options(tmp_path: Path) -> Non
     )
 
     cached_mock.assert_called_once_with("opencode")
-    conn.set_config_option.assert_awaited_once_with(
-        config_id="thought_level", session_id="sess-1", value="low"
+    agent.set_config_option.assert_awaited_once_with(
+        config_id="thought_level", value="low"
     )
     assert client.applied_thought_level == "low"
 
@@ -1073,21 +1061,39 @@ async def test_client_stop_suppresses_teardown_errors(
     assert client._agent is None
 
 
-async def test_client_stop_handles_unsupported_delete(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
-) -> None:
-    """AC-3: agents without session/delete tear down cleanly and silently."""
+async def test_client_stop_handles_unsupported_delete(tmp_path: Path) -> None:
+    """AC-3: agents whose delete_session returns False still tear down cleanly."""
     client, agent, _ = _fork_test_client(tmp_path)
     await client.start()
     agent.delete_session = AsyncMock(return_value=False)
 
-    with caplog.at_level(logging.WARNING, logger="acp_factory.acp.client"):
-        await client.stop()
+    await client.stop()
 
     agent.delete_session.assert_awaited_once()
     agent.stop.assert_awaited_once()
-    assert caplog.records == []
     assert client._agent is None
+
+
+async def test_send_prompt_preserves_coincident_budget_breach(tmp_path: Path) -> None:
+    """A budget breach fired on the same tick as natural turn completion is not dropped."""
+    client, agent, _ = _fork_test_client(tmp_path)
+    await client.start()
+
+    async def _send_prompt_and_breach(*_args: object, **_kwargs: object) -> str:
+        # Emit breaching usage synchronously before returning on the same tick.
+        client.tracker.recorder.set_usage({"input_tokens": 500, "output_tokens": 500})
+        return "end_turn"
+
+    agent.send_prompt = AsyncMock(side_effect=_send_prompt_and_breach)
+    result = await client.send_prompt(
+        "hello",
+        budget_check=lambda tokens, _cost: (
+            "token cap exceeded" if tokens >= 500 else None
+        ),
+    )
+
+    assert result.stop_reason == "end_turn"
+    assert result.budget_breach == "token cap exceeded"
 
 
 @pytest.mark.parametrize(

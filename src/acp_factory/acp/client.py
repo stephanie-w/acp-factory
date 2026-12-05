@@ -402,40 +402,20 @@ class FactoryACPClient:
         if coerced is None:
             return
 
+        setter = getattr(self._agent, "set_config_option", None)
+        if not inspect.iscoroutinefunction(setter):
+            self._warn(
+                f"Cannot apply thought_level '{level}' for agent "
+                f"'{self.agent_config.name}': the ACP agent does "
+                "not support set_config_option."
+            )
+            return
+
         try:
-            setter = getattr(self._agent, "set_config_option", None)
-            if inspect.iscoroutinefunction(setter):
-                await asyncio.wait_for(
-                    setter(config_id=option_id, value=coerced),
-                    timeout=self.agent_config.timeout,
-                )
-            else:
-                conn = getattr(self._agent, "_conn", None)
-                session_id = getattr(self._agent, "session_id", None)
-                conn_setter = (
-                    getattr(conn, "set_config_option", None)
-                    if conn is not None
-                    else None
-                )
-                if not (
-                    session_id
-                    and conn_setter is not None
-                    and inspect.iscoroutinefunction(conn_setter)
-                ):
-                    self._warn(
-                        f"Cannot apply thought_level '{level}' for agent "
-                        f"'{self.agent_config.name}': the ACP connection does "
-                        "not support set_config_option."
-                    )
-                    return
-                await asyncio.wait_for(
-                    conn_setter(
-                        config_id=option_id,
-                        session_id=session_id,
-                        value=coerced,
-                    ),
-                    timeout=self.agent_config.timeout,
-                )
+            await asyncio.wait_for(
+                setter(config_id=option_id, value=coerced),
+                timeout=self.agent_config.timeout,
+            )
         except Exception as exc:
             # Includes RequestError (-32601 method not found) and timeouts.
             self._warn(
@@ -644,7 +624,9 @@ class FactoryACPClient:
                 stop_reason = prompt_task.result()
                 summary = self.tracker.end_turn(stop_reason or "end_turn")
                 return TurnResult(
-                    stop_reason=stop_reason or "end_turn", summary=summary
+                    stop_reason=stop_reason or "end_turn",
+                    summary=summary,
+                    budget_breach=breach_reason,
                 )
 
             await self._cancel_waiter(breach_task)
