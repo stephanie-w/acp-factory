@@ -194,6 +194,84 @@ clean:
     find . -type d -name __pycache__ -exec rm -rf {} + 2>/dev/null || true
     find . -type f -name "*.pyc" -delete
 
+# Remove acp-factory run history older than `days` (default: 7). Pass dry_run=true to preview.
+clean-runs days="7" dry_run="false":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    {{ uv_run }} python - "{{ days }}" "{{ dry_run }}" <<'PY'
+    import json, shutil, sys
+    from datetime import UTC, datetime, timedelta
+    from pathlib import Path
+    from acp_factory.config import resolve_runs_dir
+    from acp_factory.history import candidate_runs_dirs
+
+    days = int(sys.argv[1])
+    if days < 0:
+        raise SystemExit("days must be >= 0")
+    dry_run = sys.argv[2].strip().lower() in ("1", "true", "yes", "--dry-run")
+    cutoff = datetime.now(UTC) - timedelta(days=days)
+    ws = Path(".").resolve()
+    primary = resolve_runs_dir(ws).resolve()
+    removed = 0
+    kept = 0
+
+    for runs_dir in candidate_runs_dirs(ws, primary):
+        if not runs_dir.is_dir():
+            continue
+        latest_link = runs_dir / "latest"
+        protected = (
+            latest_link.resolve()
+            if latest_link.is_symlink() and latest_link.exists()
+            else None
+        )
+        for entry in sorted(runs_dir.iterdir()):
+            if entry.is_symlink() or not entry.is_dir() or entry.name == "dry-run":
+                continue
+            run_json = entry / "run.json"
+            if not run_json.is_file():
+                continue
+            if protected is not None and entry.resolve() == protected:
+                kept += 1
+                continue
+            ts = None
+            try:
+                raw_ts = json.loads(run_json.read_text(encoding="utf-8")).get("timestamp")
+                if isinstance(raw_ts, str):
+                    ts = datetime.fromisoformat(raw_ts)
+                    if ts.tzinfo is None:
+                        ts = ts.replace(tzinfo=UTC)
+            except Exception:
+                ts = None
+            if ts is None:
+                ts = datetime.fromtimestamp(entry.stat().st_mtime, tz=UTC)
+            if ts < cutoff:
+                prefix = "[dry-run] Would remove" if dry_run else "Removing"
+                ts_label = ts.strftime("%Y-%m-%d %H:%M UTC")
+                print(f"{prefix}: {entry} ({ts_label})")
+                if not dry_run:
+                    shutil.rmtree(entry)
+                removed += 1
+            else:
+                kept += 1
+        # Prune broken latest-*.md symlinks left behind after deletions.
+        for link in sorted(runs_dir.glob("latest*")):
+            if link.is_symlink() and not link.exists():
+                prefix = (
+                    "[dry-run] Would prune broken symlink"
+                    if dry_run
+                    else "Pruning broken symlink"
+                )
+                print(f"{prefix}: {link}")
+                if not dry_run:
+                    link.unlink()
+
+    verb = "Would remove" if dry_run else "Removed"
+    print(f"{verb} {removed} run(s) older than {days} day(s); kept {kept}.")
+    PY
+
+# Preview run history cleanup without deleting anything
+clean-runs-dry days="7": (clean-runs days "true")
+
 # Build package using hatchling
 build: clean
     uv build
