@@ -27,6 +27,7 @@ from acp_factory.task import (
     LABEL_SPEC_READY,
     TaskContext,
     parse_factory_meta,
+    set_factory_meta,
 )
 from acp_factory.ui.display import FactoryDisplay
 
@@ -184,8 +185,13 @@ async def test_apply_orchestrator_stage_dry_run_plans_without_mutation(
 async def test_apply_dirty_worktree_abort_bounces_to_findings_label(
     tmp_path: Path,
 ) -> None:
-    """A dirty live review bounces to the flow's findings transition label."""
-    task = TaskContext(issue_number=11, title="Review", labels=["factory:review"])
+    """A dirty live review bounces with dirty paths and increments dirty_bounces."""
+    task = TaskContext(
+        issue_number=11,
+        title="Review",
+        labels=["factory:review"],
+        factory_block="## Specification\n- Keep API.",
+    )
     fake = _FakeGitHubAdapter(task)
     flow = FlowConfig(
         entry="review",
@@ -209,19 +215,79 @@ async def test_apply_dirty_worktree_abort_bounces_to_findings_label(
         dry_run=False,
         failure_reason="dirty",
         github=fake,
+        dirty_files=(" M apm.lock.yaml",),
     )
 
     assert outcome.succeeded is False
     assert outcome.exit_code == 1
     assert outcome.failure_reason == "dirty"
+    assert outcome.stage_verdict is not None
+    assert outcome.stage_verdict.status == "dirty_worktree"
+    assert outcome.stage_verdict.target_label == LABEL_BUILD
     assert fake.transitions == [LABEL_BUILD]
+    assert len(fake.updated_blocks) == 1
+    updated = fake.updated_blocks[0]
+    assert "## Dirty Worktree Abort (Bounce 1/2)" in updated
+    assert " M apm.lock.yaml" in updated
+    assert "Commit or clean" in updated
+    assert parse_factory_meta(updated)["dirty_bounces"] == "1"
+    assert parse_factory_meta(updated)["stage"] == "build"
+
+
+async def test_apply_dirty_worktree_abort_escalates_at_cap(
+    tmp_path: Path,
+) -> None:
+    """A second consecutive dirty abort escalates to needs-human instead of bouncing."""
+    task = TaskContext(
+        issue_number=21,
+        title="Review",
+        labels=["factory:review"],
+        factory_block=set_factory_meta(
+            "## Specification\n- Keep API.", stage="review", dirty_bounces="1"
+        ),
+    )
+    fake = _FakeGitHubAdapter(task)
+    flow = FactoryConfig().get_flow("pr")
+
+    outcome = await apply_dirty_worktree_abort(
+        task=task,
+        stage="review",
+        flow=flow,
+        workspace=tmp_path,
+        repo_slug=None,
+        dry_run=False,
+        failure_reason="dirty again",
+        github=fake,
+        dirty_files=(" M apm.lock.yaml",),
+    )
+
+    assert outcome.stage_verdict is not None
+    assert outcome.stage_verdict.status == "needs_human"
+    assert outcome.stage_verdict.target_label == LABEL_NEEDS_HUMAN
+    assert fake.transitions == [LABEL_NEEDS_HUMAN]
+    assert len(fake.updated_blocks) == 1
+    updated = fake.updated_blocks[0]
+    assert "## Dirty Worktree Escalation" in updated
+    assert "2/2" in updated
+    assert "Human intervention" in updated
+    assert " M apm.lock.yaml" in updated
+    meta = parse_factory_meta(updated)
+    assert meta["dirty_bounces"] == "2"
+    assert meta["stage"] == "needs-human"
 
 
 async def test_apply_dirty_worktree_abort_dry_run_does_not_transition(
     tmp_path: Path,
 ) -> None:
-    """A dry-run dirty worktree reports failure without label mutation."""
-    task = TaskContext(issue_number=12, title="Review", labels=["factory:review"])
+    """A dry-run dirty worktree reports failure without label or block mutation."""
+    task = TaskContext(
+        issue_number=12,
+        title="Review",
+        labels=["factory:review"],
+        factory_block=set_factory_meta(
+            "## Specification\n- Keep API.", stage="review", dirty_bounces="1"
+        ),
+    )
     fake = _FakeGitHubAdapter(task)
 
     outcome = await apply_dirty_worktree_abort(
@@ -233,10 +299,14 @@ async def test_apply_dirty_worktree_abort_dry_run_does_not_transition(
         dry_run=True,
         failure_reason="dirty",
         github=fake,
+        dirty_files=(" M apm.lock.yaml",),
     )
 
     assert outcome.succeeded is False
+    assert outcome.stage_verdict is not None
+    assert outcome.stage_verdict.target_label == LABEL_NEEDS_HUMAN
     assert fake.transitions == []
+    assert fake.updated_blocks == []
 
 
 async def test_apply_stage_outcome_success_updates_block_and_transitions(
@@ -286,7 +356,6 @@ async def test_apply_stage_outcome_accepted_review_publishes_pr(
     task = TaskContext(issue_number=14, title="Review", labels=["factory:review"])
     fake = _FakeGitHubAdapter(task)
     outcome = _success("### Findings\n- None.\n\nSTATUS: ACCEPTED")
-
     result = await apply_stage_outcome(
         task=task,
         stage="review",
@@ -311,6 +380,84 @@ async def test_apply_stage_outcome_accepted_review_publishes_pr(
     assert result.stage_verdict.target_label == LABEL_PR_READY
     assert len(fake.pushed_prs) == 1
     assert fake.transitions == [LABEL_PR_READY]
+
+
+async def test_apply_stage_outcome_clean_review_clears_dirty_bounces(
+    tmp_path: Path,
+) -> None:
+    """A successful clean review removes the consecutive dirty-bounce counter."""
+    task = TaskContext(
+        issue_number=27,
+        title="Review",
+        labels=["factory:review"],
+        factory_block=set_factory_meta(
+            "## Specification\n- Keep API.", stage="review", dirty_bounces="2"
+        ),
+    )
+    fake = _FakeGitHubAdapter(task)
+
+    result = await apply_stage_outcome(
+        task=task,
+        stage="review",
+        flow_name="pr",
+        flow=FactoryConfig().get_flow("pr"),
+        outcome=_success("### Findings\n- None.\n\nSTATUS: ACCEPTED"),
+        caps=FactoryConfig().stage_capabilities("review"),
+        cfg=FactoryConfig(),
+        base_cfg=FactoryConfig(),
+        workspace=tmp_path,
+        issue_number=27,
+        repo_slug=None,
+        dry_run=False,
+        display=FactoryDisplay(),
+        github=fake,
+        pre_review_sha=None,
+        review_snapshot=None,
+        review_wt_path=None,
+    )
+
+    assert result.stage_verdict is not None
+    assert len(fake.updated_blocks) == 1
+    assert "dirty_bounces" not in parse_factory_meta(fake.updated_blocks[0])
+
+
+async def test_apply_stage_outcome_non_review_preserves_dirty_bounces(
+    tmp_path: Path,
+) -> None:
+    """Builder stages do not clear the dirty-bounce counter."""
+    task = TaskContext(
+        issue_number=28,
+        title="Build",
+        labels=[LABEL_BUILD],
+        factory_block=set_factory_meta(
+            "## Specification\n- Keep API.", stage="build", dirty_bounces="1"
+        ),
+    )
+    fake = _FakeGitHubAdapter(task)
+
+    result = await apply_stage_outcome(
+        task=task,
+        stage="build",
+        flow_name="pr",
+        flow=FactoryConfig().get_flow("pr"),
+        outcome=_success("Implementation complete.\nSTATUS: READY"),
+        caps=FactoryConfig().stage_capabilities("build"),
+        cfg=FactoryConfig(),
+        base_cfg=FactoryConfig(),
+        workspace=tmp_path,
+        issue_number=28,
+        repo_slug=None,
+        dry_run=False,
+        display=FactoryDisplay(),
+        github=fake,
+        pre_review_sha=None,
+        review_snapshot=None,
+        review_wt_path=None,
+    )
+
+    assert result.stage_verdict is not None
+    assert len(fake.updated_blocks) == 1
+    assert parse_factory_meta(fake.updated_blocks[0])["dirty_bounces"] == "1"
 
 
 async def test_apply_stage_outcome_review_revision_updates_pr_section(

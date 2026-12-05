@@ -152,8 +152,10 @@ Both `run_issue_stage` (during `review`) and standalone `acp-factory review --cr
 
 1. **Pre-Review Snapshot**:
    - Before starting the reviewer ACP session in the worktree/branch:
-     - Verify `git status --porcelain` is empty (if dirty, fail fast and return to `factory:build` / abort standalone review so uncommitted files are either committed or cleaned).
+     - Verify `git status --porcelain` is empty. If dirty, capture the porcelain lines and fail fast: issue stages bounce to the flow's revision label (`factory:build` / `factory:refactor-apply`) with a `## Dirty Worktree Abort (Bounce N/2)` note listing the dirty paths and increment `dirty_bounces` in `<!-- factory:meta -->`; standalone review aborts with the same path list.
+     - On the second consecutive dirty abort (`MAX_DIRTY_BOUNCES = 2`), escalate to `factory:needs-human` with a `## Dirty Worktree Escalation` note instead of bouncing forever. A successful clean review clears `dirty_bounces`, so a later unrelated dirty abort starts fresh at `1`.
      - Record `pre_review_sha = git rev-parse HEAD`.
+   - Builder stages (`build`, `refactor-apply`) also run a post-builder `clean-worktree` gate after configured checks pass: a dirty tree is reported as a failed retrying check (with the dirty paths) so the builder can commit or clean it before review ever starts.
 2. **Pre-Publish Verification Gate**:
    - Immediately before executing `git push` and `gh pr create` / `gh pr edit`:
      - Re-run `post_review_sha = git rev-parse HEAD` and `git status --porcelain`.

@@ -5,9 +5,14 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 
-from ..task import LABEL_NEEDS_HUMAN, set_factory_meta, strip_factory_findings
+from ..task import (
+    LABEL_NEEDS_HUMAN,
+    format_dirty_files_block,
+    set_factory_meta,
+    strip_factory_findings,
+)
 from ..verdict import StageVerdict
-from .worktree import get_head_sha, is_worktree_clean
+from .worktree import get_head_sha, is_worktree_clean, list_dirty_worktree_files
 
 
 @dataclass(frozen=True)
@@ -17,13 +22,17 @@ class ReviewSnapshot:
     path: Path
     head_sha: str
     clean: bool
+    dirty_files: tuple[str, ...] = ()
 
     def dirty_failure_reason(self) -> str:
         """Return the pre-review abort message for a dirty working tree."""
-        return (
+        reason = (
             f"Review aborted: working tree at {self.path} is dirty "
             "(uncommitted changes). Clean or commit before review."
         )
+        if self.dirty_files:
+            return f"{reason}\n\n{format_dirty_files_block(self.dirty_files)}"
+        return reason
 
 
 @dataclass(frozen=True)
@@ -69,12 +78,15 @@ class IntegrityDrift:
 
 
 async def snapshot_review_tree(path: Path) -> ReviewSnapshot:
-    """Capture HEAD and cleanliness for `path` before review starts."""
+    """Capture HEAD, cleanliness, and dirty files for `path` before review starts."""
     head_sha = await get_head_sha(path)
+    clean = await is_worktree_clean(path)
+    dirty_files = () if clean else await list_dirty_worktree_files(path)
     return ReviewSnapshot(
         path=path,
         head_sha=head_sha,
-        clean=await is_worktree_clean(path),
+        clean=clean,
+        dirty_files=dirty_files,
     )
 
 

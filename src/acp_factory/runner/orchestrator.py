@@ -19,6 +19,7 @@ from ..acp.events import UsageTotals
 from ..acp.spawn import ProcessSpawner
 from ..config import AgentConfig, CheckConfig, FactoryConfig, StageBranchConfig
 from ..github import DryRunPlan
+from ..task import format_dirty_files_block
 from ..ui.display import FactoryDisplay
 from ..verdict import BranchReport, StageVerdict, aggregate_branch_responses
 from .artifacts import (
@@ -36,7 +37,13 @@ from .prompts import (
     check_usage_cap,
 )
 from .redact import redact_secrets
-from .worktree import WorktreeError, WorktreeManager, get_head_sha
+from .worktree import (
+    WorktreeError,
+    WorktreeManager,
+    get_head_sha,
+    is_worktree_clean,
+    list_dirty_worktree_files,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -201,6 +208,7 @@ async def _run_session_loop(
     spawner: ProcessSpawner | None = None,
     export_transcript: Path | None = None,
     exit_stack: contextlib.AsyncExitStack | None = None,
+    require_clean_worktree_after: bool = False,
 ) -> _SessionLoopOutcome:
     """Run one ACP session through its isolated attempt/check loop.
 
@@ -208,6 +216,9 @@ async def _run_session_loop(
         exit_stack: Stack that owns the client teardown. Callers pass one to
             defer cleanup past this loop (e.g. keeping the prime session alive
             while branches fork from it); None tears down when the loop returns.
+        require_clean_worktree_after: When True, a successful attempt whose
+            configured checks pass is still failed if the working tree is dirty,
+            feeding a synthetic `clean-worktree` check into the retry loop.
     """
     outcome = _SessionLoopOutcome(turns_used=turns_used)
     resolved_res_dirs = config.resolved_resource_dirs
@@ -350,58 +361,89 @@ async def _run_session_loop(
                             outcome.failure_reason = EMPTY_OUTPUT_FAILURE_REASON
                             logger.error(outcome.failure_reason)
                             break
-                        outcome.succeeded = True
-                        break
+                        if not require_clean_worktree_after:
+                            outcome.succeeded = True
+                            break
 
-                    ui.show_phase_banner(
-                        f"Validation Checks (Attempt {attempt}/{effective_max_attempts})",
-                        style="cyan",
-                    )
-                    with tempfile.TemporaryDirectory(
-                        prefix=f"acp-factory-{run_id}-attempt-{attempt}-"
-                    ) as resp_tmp_dir:
-                        resp_file = Path(resp_tmp_dir) / "response.md"
-                        resp_file.write_text(
-                            outcome.last_response_text, encoding="utf-8"
+                    if checks:
+                        ui.show_phase_banner(
+                            f"Validation Checks (Attempt {attempt}/{effective_max_attempts})",
+                            style="cyan",
                         )
-                        check_env = dict(config.env)
-                        check_env.update(check_env_extra or {})
-                        check_env.update(
-                            {
-                                "FACTORY_RUN_ID": run_id,
-                                "FACTORY_RESPONSE_FILE": str(resp_file),
-                            }
-                        )
-                        if config.active_stage:
-                            check_env["FACTORY_STAGE"] = config.active_stage
-                        if resolved_res_dir is not None:
-                            skills_dir = (
-                                resolved_res_dir / "skills"
-                                if (resolved_res_dir / "skills").is_dir()
-                                else resolved_res_dir
+                        with tempfile.TemporaryDirectory(
+                            prefix=f"acp-factory-{run_id}-attempt-{attempt}-"
+                        ) as resp_tmp_dir:
+                            resp_file = Path(resp_tmp_dir) / "response.md"
+                            resp_file.write_text(
+                                outcome.last_response_text, encoding="utf-8"
                             )
-                            check_env["FACTORY_SKILLS_DIR"] = str(skills_dir.resolve())
-                            check_env["FACTORY_BUNDLED_SKILLS_DIR"] = str(
-                                skills_dir.resolve()
+                            check_env = dict(config.env)
+                            check_env.update(check_env_extra or {})
+                            check_env.update(
+                                {
+                                    "FACTORY_RUN_ID": run_id,
+                                    "FACTORY_RESPONSE_FILE": str(resp_file),
+                                }
                             )
+                            if config.active_stage:
+                                check_env["FACTORY_STAGE"] = config.active_stage
+                            if resolved_res_dir is not None:
+                                skills_dir = (
+                                    resolved_res_dir / "skills"
+                                    if (resolved_res_dir / "skills").is_dir()
+                                    else resolved_res_dir
+                                )
+                                check_env["FACTORY_SKILLS_DIR"] = str(
+                                    skills_dir.resolve()
+                                )
+                                check_env["FACTORY_BUNDLED_SKILLS_DIR"] = str(
+                                    skills_dir.resolve()
+                                )
 
-                        all_passed, results = await run_checks_sequential(
-                            checks,
-                            active_cwd,
-                            acp_client=acp_client,
-                            config_dir=config.config_dir,
-                            resources_dir=resolved_res_dir,
-                            resource_dirs=resolved_res_dirs,
-                            discover_apm_resources=effective_discover,
-                            max_output_lines=config.retry.max_output_lines,
-                            spill_dir=spill_dir,
-                            on_check_complete=ui.show_check_result,
-                            extra_env=check_env,
-                            strip_env=config.strip_env or None,
-                            keep_env=config.keep_env or None,
-                        )
+                            all_passed, results = await run_checks_sequential(
+                                checks,
+                                active_cwd,
+                                acp_client=acp_client,
+                                config_dir=config.config_dir,
+                                resources_dir=resolved_res_dir,
+                                resource_dirs=resolved_res_dirs,
+                                discover_apm_resources=effective_discover,
+                                max_output_lines=config.retry.max_output_lines,
+                                spill_dir=spill_dir,
+                                on_check_complete=ui.show_check_result,
+                                extra_env=check_env,
+                                strip_env=config.strip_env or None,
+                                keep_env=config.keep_env or None,
+                            )
+                    else:
+                        all_passed, results = True, []
 
-                    outcome.check_history.append(results)
+                    if all_passed and require_clean_worktree_after:
+                        if not await is_worktree_clean(active_cwd):
+                            dirty_files = await list_dirty_worktree_files(active_cwd)
+                            output = (
+                                "Working tree is dirty after the builder stage. "
+                                "Commit or clean these uncommitted changes before "
+                                "exiting:\n\n"
+                                f"{format_dirty_files_block(dirty_files)}"
+                            )
+                            clean_result = CheckResult(
+                                name="clean-worktree",
+                                check_type="cmd",
+                                command_or_prompt="git status --porcelain",
+                                passed=False,
+                                exit_code=1,
+                                raw_output=output,
+                                truncated_output=output,
+                                duration_seconds=0.0,
+                                status="retry",
+                            )
+                            ui.show_check_result(clean_result)
+                            results.append(clean_result)
+                            all_passed = False
+
+                    if results:
+                        outcome.check_history.append(results)
 
                     if all_passed:
                         outcome.succeeded = True
@@ -487,6 +529,7 @@ async def run_factory(
     base_ref: str | None = None,
     initial_usage: UsageTotals | None = None,
     spawner: ProcessSpawner | None = None,
+    require_clean_worktree_after: bool = False,
 ) -> FactoryRunOutcome:
     """Execute the full acp-factory workflow asynchronously."""
     ui = display or FactoryDisplay()
@@ -628,6 +671,7 @@ async def run_factory(
                 spill_dir=spill_dir,
                 spawner=spawner,
                 export_transcript=export_transcript,
+                require_clean_worktree_after=require_clean_worktree_after,
             )
             run_turns_used = session.turns_used
             succeeded = session.succeeded
@@ -671,6 +715,7 @@ async def run_factory(
                         spill_dir=spill_dir,
                         spawner=spawner,
                         exit_stack=prime_cleanup,
+                        require_clean_worktree_after=require_clean_worktree_after,
                     )
                     run_turns_used = prime.turns_used
                     prime_response_text = prime.last_response_text
@@ -744,6 +789,7 @@ async def run_factory(
                             check_env_extra={"FACTORY_BRANCH": stage_branch.name},
                             spill_dir=spill_dir,
                             spawner=spawner,
+                            require_clean_worktree_after=require_clean_worktree_after,
                         )
                         run_turns_used = branch_session.turns_used
                         check_history.extend(branch_session.check_history)

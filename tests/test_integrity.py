@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import subprocess
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
@@ -18,6 +19,7 @@ from acp_factory.runner.integrity import (
 )
 from acp_factory.runner.loop import run_branch_review
 from acp_factory.runner.orchestrator import FactoryRunOutcome
+from acp_factory.runner.worktree import list_dirty_worktree_files
 from acp_factory.task import LABEL_NEEDS_HUMAN, parse_factory_meta
 
 
@@ -49,6 +51,88 @@ def test_dirty_snapshot_failure_reason_matches_issue_review_wording(
         f"Review aborted: working tree at {tmp_path} is dirty "
         "(uncommitted changes). Clean or commit before review."
     )
+
+
+async def test_list_dirty_worktree_files_preserves_porcelain_columns(
+    tmp_path: Path,
+) -> None:
+    """Porcelain status columns are preserved, including leading spaces."""
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+    tracked = tmp_path / "tracked.py"
+    tracked.write_text("original\n", encoding="utf-8")
+    subprocess.run(["git", "add", "tracked.py"], cwd=tmp_path, check=True)
+    subprocess.run(
+        [
+            "git",
+            "-c",
+            "user.name=tester",
+            "-c",
+            "user.email=tester@example.test",
+            "commit",
+            "-q",
+            "-m",
+            "init",
+        ],
+        cwd=tmp_path,
+        check=True,
+    )
+    tracked.write_text("changed\n", encoding="utf-8")
+    (tmp_path / "new.txt").write_text("untracked\n", encoding="utf-8")
+
+    assert await list_dirty_worktree_files(tmp_path) == (
+        " M tracked.py",
+        "?? new.txt",
+    )
+
+
+async def test_list_dirty_worktree_files_returns_empty_for_non_git_dir(
+    tmp_path: Path,
+) -> None:
+    assert await list_dirty_worktree_files(tmp_path) == ()
+
+
+async def test_snapshot_review_tree_captures_dirty_files_when_dirty(
+    tmp_path: Path,
+) -> None:
+    """A dirty snapshot records the porcelain lines for later abort context."""
+    with (
+        patch(
+            "acp_factory.runner.integrity.get_head_sha",
+            new=AsyncMock(return_value="abc123"),
+        ),
+        patch(
+            "acp_factory.runner.integrity.is_worktree_clean",
+            new=AsyncMock(return_value=False),
+        ),
+        patch(
+            "acp_factory.runner.integrity.list_dirty_worktree_files",
+            new=AsyncMock(return_value=(" M src/app.py", "?? scratch.txt")),
+        ) as mock_dirty,
+    ):
+        snapshot = await snapshot_review_tree(tmp_path)
+
+    assert snapshot.dirty_files == (" M src/app.py", "?? scratch.txt")
+    mock_dirty.assert_awaited_once_with(tmp_path)
+
+
+def test_dirty_failure_reason_includes_and_truncates_dirty_files(
+    tmp_path: Path,
+) -> None:
+    dirty_files = tuple(f" M file-{index}.py" for index in range(22))
+    snapshot = ReviewSnapshot(
+        path=tmp_path, head_sha="abc123", clean=False, dirty_files=dirty_files
+    )
+
+    reason = snapshot.dirty_failure_reason()
+
+    assert reason.startswith(
+        f"Review aborted: working tree at {tmp_path} is dirty "
+        "(uncommitted changes). Clean or commit before review."
+    )
+    assert " M file-0.py" in reason
+    assert " M file-19.py" in reason
+    assert " M file-20.py" not in reason
+    assert "... and 2 more" in reason
 
 
 @pytest.mark.parametrize(

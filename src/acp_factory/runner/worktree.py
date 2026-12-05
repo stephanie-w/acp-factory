@@ -92,6 +92,31 @@ async def is_worktree_clean(cwd: Path) -> bool:
     return rc == 0 and out == ""
 
 
+async def list_dirty_worktree_files(cwd: Path) -> tuple[str, ...]:
+    """Return non-empty `git status --porcelain` lines from `cwd`.
+
+    Porcelain status columns are significant (for example ` M file.py` versus
+    `M  file.py`), so unlike `_run_git` this does not strip leading whitespace;
+    only trailing line terminators are removed. Non-git directories and git
+    failures yield an empty tuple.
+    """
+    proc = await asyncio.create_subprocess_exec(
+        "git",
+        "status",
+        "--porcelain",
+        cwd=str(cwd),
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    stdout, _stderr = await proc.communicate()
+    if (proc.returncode or 0) != 0:
+        return ()
+    text = stdout.decode("utf-8", errors="replace").rstrip("\r\n")
+    if not text:
+        return ()
+    return tuple(line for line in text.split("\n") if line)
+
+
 async def detect_default_branch(repo: Path) -> str:
     """Return the repository's default branch.
 
