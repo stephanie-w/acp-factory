@@ -286,6 +286,7 @@ async def run_issue_stage(
                     dry_run=effective_dry_run,
                     failure_reason=review_snapshot.dirty_failure_reason(),
                     github=gh,
+                    dirty_files=review_snapshot.dirty_files,
                 )
 
     if caps.delta_review:
@@ -359,6 +360,7 @@ async def run_issue_stage(
         verbose=verbose,
         base_ref=effective_base_ref if use_issue_worktree else None,
         initial_usage=initial_usage,
+        require_clean_worktree_after=caps.worktree and not caps.require_clean_worktree,
     )
 
     return await apply_stage_outcome(

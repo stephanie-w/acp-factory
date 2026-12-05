@@ -7,16 +7,25 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 
+from acp_factory.acp.client import TurnResult
+from acp_factory.acp.events import TurnSummary
 from acp_factory.config import (
     FactoryConfig,
     FlowConfig,
+    RetryConfig,
     StageConfig,
     TransitionConfig,
 )
 from acp_factory.github import build_repo_admission, transition_issue_label
 from acp_factory.runner.loop import run_issue_stage
-from acp_factory.runner.orchestrator import FactoryRunOutcome
-from acp_factory.task import TaskContext, extract_flow_from_labels
+from acp_factory.runner.orchestrator import FactoryRunOutcome, run_factory
+from acp_factory.task import (
+    LABEL_NEEDS_HUMAN,
+    TaskContext,
+    extract_flow_from_labels,
+    parse_factory_meta,
+    set_factory_meta,
+)
 
 
 def _refactor_config() -> FactoryConfig:
@@ -293,6 +302,15 @@ async def test_dirty_worktree_on_custom_review_stage_bounces_to_flow_apply_label
             return_value=False,
         ),
         patch(
+            "acp_factory.runner.integrity.list_dirty_worktree_files",
+            new_callable=AsyncMock,
+            return_value=(" M src/app.py",),
+        ),
+        patch(
+            "acp_factory.runner.loop.update_issue_factory_block",
+            new_callable=AsyncMock,
+        ) as mock_update_block,
+        patch(
             "acp_factory.runner.loop.transition_issue_label",
             new_callable=AsyncMock,
         ) as mock_transition,
@@ -305,6 +323,184 @@ async def test_dirty_worktree_on_custom_review_stage_bounces_to_flow_apply_label
         )
 
     assert outcome.succeeded is False
+    mock_update_block.assert_awaited_once()
     mock_transition.assert_awaited_once()
     assert mock_transition.await_args is not None
     assert mock_transition.await_args.args[1] == "factory:refactor-apply"
+
+
+async def test_dirty_worktree_bounce_cap_escalates_to_needs_human(
+    tmp_path: Path,
+) -> None:
+    """A second consecutive dirty review escalates instead of bouncing again."""
+    cfg = _refactor_config()
+    task = TaskContext(
+        issue_number=29,
+        title="Review seam",
+        labels=["flow:refactor", "factory:refactor-review"],
+        factory_block=set_factory_meta(
+            "## Specification\n- Keep API.",
+            stage="refactor-review",
+            dirty_bounces="1",
+        ),
+    )
+    wt_path = tmp_path / ".worktrees" / "issue-29"
+    wt_path.mkdir(parents=True)
+
+    with (
+        patch(
+            "acp_factory.runner.loop.ensure_workspace_git_sync", new_callable=AsyncMock
+        ),
+        patch(
+            "acp_factory.runner.loop.fetch_issue",
+            new_callable=AsyncMock,
+            return_value=task,
+        ),
+        patch(
+            "acp_factory.runner.loop.WorktreeManager.issue_worktree_path",
+            return_value=wt_path,
+        ),
+        patch(
+            "acp_factory.runner.integrity.get_head_sha",
+            new_callable=AsyncMock,
+            return_value="abc1234",
+        ),
+        patch(
+            "acp_factory.runner.integrity.is_worktree_clean",
+            new_callable=AsyncMock,
+            return_value=False,
+        ),
+        patch(
+            "acp_factory.runner.integrity.list_dirty_worktree_files",
+            new_callable=AsyncMock,
+            return_value=(" M apm.lock.yaml",),
+        ),
+        patch(
+            "acp_factory.runner.loop.update_issue_factory_block",
+            new_callable=AsyncMock,
+        ) as mock_update_block,
+        patch(
+            "acp_factory.runner.loop.transition_issue_label",
+            new_callable=AsyncMock,
+        ) as mock_transition,
+    ):
+        outcome = await run_issue_stage(
+            tmp_path,
+            29,
+            base_config=cfg,
+            offline=True,
+        )
+
+    assert outcome.succeeded is False
+    assert outcome.stage_verdict is not None
+    assert outcome.stage_verdict.status == "needs_human"
+    mock_transition.assert_awaited_once()
+    assert mock_transition.await_args is not None
+    assert mock_transition.await_args.args[1] == LABEL_NEEDS_HUMAN
+    mock_update_block.assert_awaited_once()
+    assert mock_update_block.await_args is not None
+    updated = mock_update_block.await_args.args[1]
+    assert "## Dirty Worktree Escalation" in updated
+    assert " M apm.lock.yaml" in updated
+    meta = parse_factory_meta(updated)
+    assert meta["dirty_bounces"] == "2"
+    assert meta["stage"] == "needs-human"
+
+
+def _fake_client_with_prompts(response_text: str, prompts: list[str]) -> type:
+    """Return a fake ACP client that records prompts and returns one response."""
+
+    class FakeACPClient:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            self.tracker = AsyncMock()
+            self.tracker.history = []
+
+        async def __aenter__(self) -> FakeACPClient:
+            return self
+
+        async def __aexit__(self, *args: object) -> None:
+            pass
+
+        async def send_prompt(self, prompt: str, **kwargs: object) -> TurnResult:
+            prompts.append(prompt)
+            return TurnResult(
+                stop_reason="end_turn",
+                summary=TurnSummary(
+                    prompt=prompt,
+                    response_text=response_text,
+                    thought_text="",
+                    stop_reason="end_turn",
+                    duration_seconds=0.01,
+                    tool_call_count=0,
+                ),
+            )
+
+    return FakeACPClient
+
+
+async def test_clean_worktree_gate_retries_then_succeeds(tmp_path: Path) -> None:
+    """A dirty post-builder tree feeds a clean-worktree check into the retry prompt."""
+    prompts: list[str] = []
+    cfg = FactoryConfig(
+        task="Build feature",
+        active_stage="build",
+        retry=RetryConfig(max_attempts=2),
+    )
+
+    with (
+        patch(
+            "acp_factory.runner.orchestrator.FactoryACPClient",
+            _fake_client_with_prompts("Implementation complete.", prompts),
+        ),
+        patch(
+            "acp_factory.runner.orchestrator.is_worktree_clean",
+            new=AsyncMock(side_effect=[False, True]),
+        ),
+        patch(
+            "acp_factory.runner.orchestrator.list_dirty_worktree_files",
+            new=AsyncMock(return_value=(" M src/app.py",)),
+        ),
+    ):
+        outcome = await run_factory(cfg, tmp_path, require_clean_worktree_after=True)
+
+    assert outcome.succeeded is True
+    assert outcome.attempts_used == 2
+    assert len(prompts) == 2
+    assert "clean-worktree" in prompts[1]
+    assert " M src/app.py" in prompts[1]
+    assert len(outcome.check_history) == 1
+    clean_check = outcome.check_history[0][0]
+    assert clean_check.name == "clean-worktree"
+    assert clean_check.passed is False
+    assert " M src/app.py" in clean_check.truncated_output
+
+
+async def test_clean_worktree_gate_exhaustion_fails_without_review(
+    tmp_path: Path,
+) -> None:
+    """A persistently dirty builder tree fails and never reaches a review bounce."""
+    cfg = FactoryConfig(
+        task="Build feature",
+        active_stage="build",
+        retry=RetryConfig(max_attempts=2),
+    )
+
+    with (
+        patch(
+            "acp_factory.runner.orchestrator.FactoryACPClient",
+            _fake_client_with_prompts("Implementation complete.", []),
+        ),
+        patch(
+            "acp_factory.runner.orchestrator.is_worktree_clean",
+            new=AsyncMock(return_value=False),
+        ),
+        patch(
+            "acp_factory.runner.orchestrator.list_dirty_worktree_files",
+            new=AsyncMock(return_value=(" M apm.lock.yaml",)),
+        ),
+    ):
+        outcome = await run_factory(cfg, tmp_path, require_clean_worktree_after=True)
+
+    assert outcome.succeeded is False
+    assert outcome.exit_code == 1
+    assert outcome.failure_reason == "Check 'clean-worktree' failed on attempt 2"

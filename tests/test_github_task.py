@@ -34,16 +34,21 @@ from acp_factory.task import (
     LABEL_REVIEW,
     LABEL_SPEC,
     LABEL_SPEC_READY,
+    MAX_DIRTY_BOUNCES,
+    MAX_DIRTY_FILES_DISPLAY,
     IssueBlocker,
     IssueComment,
     TaskContext,
     clean_spec_block,
     extract_factory_findings,
     format_blocker_ref,
+    format_dirty_files_block,
     format_task_prompt_context,
+    parse_dirty_bounces,
     parse_factory_meta,
     render_attribution_banner,
     render_issue_body,
+    replace_dirty_worktree_note,
     replace_factory_findings,
     resolve_open_blockers,
     set_attribution_banner,
@@ -1033,6 +1038,77 @@ def test_factory_meta_and_findings_primitives() -> None:
     assert "f1" not in strip_factory_findings(with_findings)
     assert "<!-- factory:meta" not in strip_factory_meta(with_findings)
     assert clean_spec_block(with_findings) == "## Specification\n- X"
+
+
+@pytest.mark.parametrize(
+    ("meta", "expected"),
+    [
+        ({}, 0),
+        ({"dirty_bounces": "3"}, 3),
+        ({"dirty_bounces": "0"}, 0),
+        ({"dirty_bounces": ""}, 0),
+        ({"dirty_bounces": "abc"}, 0),
+        ({"dirty_bounces": "-2"}, 0),
+        ({"dirty_bounces": "1.5"}, 0),
+    ],
+)
+def test_parse_dirty_bounces_rejects_bad_values(
+    meta: dict[str, str], expected: int
+) -> None:
+    assert parse_dirty_bounces(meta) == expected
+
+
+def test_format_dirty_files_block_truncates_and_has_fallback() -> None:
+    dirty_files = tuple(f"?? scratch-{index}.txt" for index in range(22))
+
+    block = format_dirty_files_block(dirty_files)
+
+    assert block.startswith("```text\n")
+    assert "?? scratch-0.txt" in block
+    assert f"?? scratch-{MAX_DIRTY_FILES_DISPLAY - 1}.txt" in block
+    assert f"?? scratch-{MAX_DIRTY_FILES_DISPLAY}.txt" not in block
+    assert "... and 2 more" in block
+    assert format_dirty_files_block(()) == "No dirty files were reported."
+
+
+def test_replace_dirty_worktree_note_bounce_replaces_stale_findings() -> None:
+    block = (
+        "<!-- factory:findings:start -->\n"
+        "## Latest Review Findings (Round 1/2)\n- stale\n"
+        "<!-- factory:findings:end -->"
+    )
+
+    updated = replace_dirty_worktree_note(
+        block,
+        dirty_files=(" M apm.lock.yaml",),
+        bounce_count=1,
+        max_bounces=MAX_DIRTY_BOUNCES,
+        escalated=False,
+    )
+
+    assert "## Dirty Worktree Abort (Bounce 1/2)" in updated
+    assert " M apm.lock.yaml" in updated
+    assert "Commit or clean" in updated
+    assert "stale" not in updated
+
+    stripped = strip_factory_findings(updated)
+    assert "Dirty Worktree Abort" not in stripped
+    assert "apm.lock.yaml" not in stripped
+
+
+def test_replace_dirty_worktree_note_escalation_explains_human_need() -> None:
+    updated = replace_dirty_worktree_note(
+        "## Specification\n- Keep API.",
+        dirty_files=(" M apm.lock.yaml",),
+        bounce_count=2,
+        max_bounces=MAX_DIRTY_BOUNCES,
+        escalated=True,
+    )
+
+    assert "## Dirty Worktree Escalation" in updated
+    assert "2/2" in updated
+    assert "Human intervention" in updated
+    assert " M apm.lock.yaml" in updated
 
 
 @pytest.mark.parametrize(

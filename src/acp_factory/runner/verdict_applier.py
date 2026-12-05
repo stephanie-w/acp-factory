@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Protocol
 
@@ -14,9 +15,13 @@ from ..github import (
 from ..task import (
     LABEL_BUILD,
     LABEL_NEEDS_HUMAN,
+    MAX_DIRTY_BOUNCES,
     TaskContext,
     format_cost_usd,
+    parse_dirty_bounces,
+    parse_factory_meta,
     render_budget_escalation,
+    replace_dirty_worktree_note,
     set_attribution_banner,
     set_factory_meta,
     strip_factory_findings,
@@ -25,6 +30,7 @@ from ..ui.display import FactoryDisplay
 from ..verdict import (
     BranchReport,
     StageVerdict,
+    _stage_slug_from_label,
     aggregate_branch_responses,
     parse_stage_verdict,
 )
@@ -201,12 +207,47 @@ async def apply_dirty_worktree_abort(
     dry_run: bool,
     failure_reason: str,
     github: IssueGitHubAdapter,
+    dirty_files: Sequence[str] = (),
+    max_dirty_bounces: int = MAX_DIRTY_BOUNCES,
 ) -> FactoryRunOutcome:
-    """Return a dirty-worktree abort, bouncing live runs to the flow's revision label."""
+    """Return a dirty-worktree abort, bouncing or escalating to human review.
+
+    Consecutive dirty aborts are counted in `<!-- factory:meta dirty_bounces=... -->`.
+    The first abort bounces to the flow's revision label with the dirty paths,
+    while reaching `max_dirty_bounces` escalates to `factory:needs-human` so an
+    externally-dirtied worktree cannot loop forever between builder and review.
+    """
+    new_bounces = parse_dirty_bounces(parse_factory_meta(task.factory_block)) + 1
+    escalated = new_bounces >= max_dirty_bounces
+    target_label = (
+        LABEL_NEEDS_HUMAN if escalated else dirty_worktree_bounce_label(flow, stage)
+    )
+    stage_slug = "needs-human" if escalated else _stage_slug_from_label(target_label)
+    updated_block = replace_dirty_worktree_note(
+        task.factory_block,
+        dirty_files=dirty_files,
+        bounce_count=new_bounces,
+        max_bounces=max_dirty_bounces,
+        escalated=escalated,
+    )
+    updated_block = set_factory_meta(
+        updated_block,
+        stage=stage_slug,
+        dirty_bounces=str(new_bounces),
+    )
+    verdict = StageVerdict(
+        stage=stage,
+        status="needs_human" if escalated else "dirty_worktree",
+        target_label=target_label,
+        updated_factory_block=updated_block,
+        summary=failure_reason,
+    )
     if not dry_run:
-        bounce_label = dirty_worktree_bounce_label(flow, stage)
+        await github.update_issue_factory_block(
+            task, updated_block, cwd=workspace, repo_slug=repo_slug
+        )
         await github.transition_issue_label(
-            task, bounce_label, cwd=workspace, repo_slug=repo_slug
+            task, target_label, cwd=workspace, repo_slug=repo_slug
         )
     return FactoryRunOutcome(
         succeeded=False,
@@ -214,6 +255,7 @@ async def apply_dirty_worktree_abort(
         attempts_used=0,
         total_duration_seconds=0.0,
         failure_reason=failure_reason,
+        stage_verdict=verdict,
     )
 
 
@@ -346,6 +388,10 @@ async def apply_stage_outcome(
     }
     if flow_name != "pr":
         meta_updates["flow"] = flow_name
+    if caps.require_clean_worktree:
+        # A successful review means the pre-review clean check passed; a later
+        # unrelated dirty abort must start its consecutive counter fresh.
+        meta_updates["dirty_bounces"] = ""
     verdict.updated_factory_block = set_factory_meta(
         verdict.updated_factory_block or task.factory_block,
         **meta_updates,

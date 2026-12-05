@@ -58,6 +58,8 @@ _FACTORY_PR_DESCRIPTION_RE = re.compile(
 )
 
 MAX_REVIEW_ROUNDS = 3
+MAX_DIRTY_BOUNCES = 2
+MAX_DIRTY_FILES_DISPLAY = 20
 
 LABEL_TRIAGE = "factory:triage"
 LABEL_SPEC = "factory:spec"
@@ -217,6 +219,11 @@ def _parse_non_negative_int(value: str | None) -> int:
     return parsed if parsed > 0 else 0
 
 
+def parse_dirty_bounces(meta: dict[str, str]) -> int:
+    """Parse the consecutive dirty-worktree bounce counter, defaulting to 0."""
+    return _parse_non_negative_int(meta.get("dirty_bounces"))
+
+
 def _parse_non_negative_float(value: str | None) -> float:
     """Parse a non-negative float from meta text, returning 0.0 on missing/bad input."""
     if value is None:
@@ -286,6 +293,65 @@ def replace_factory_findings(
         f"{findings_body.strip()}\n"
         f"{FACTORY_FINDINGS_END}"
     )
+    return f"{base}\n\n{section}" if base else section
+
+
+def format_dirty_files_block(
+    dirty_files: Sequence[str],
+    *,
+    max_items: int = MAX_DIRTY_FILES_DISPLAY,
+) -> str:
+    """Render a capped fenced block of `git status --porcelain` lines.
+
+    Args:
+        dirty_files: Raw porcelain status lines, preserving status columns.
+        max_items: Maximum number of lines to render before summarizing the rest.
+
+    Returns:
+        A fenced `text` block, or a fallback sentence when no files are listed.
+
+    Raises:
+        ValueError: If `max_items` is negative.
+    """
+    if max_items < 0:
+        raise ValueError("max_items must be non-negative")
+    if not dirty_files:
+        return "No dirty files were reported."
+    shown = list(dirty_files[:max_items])
+    remaining = len(dirty_files) - len(shown)
+    lines = [*shown]
+    if remaining > 0:
+        lines.append(f"... and {remaining} more")
+    return "```text\n" + "\n".join(lines) + "\n```"
+
+
+def replace_dirty_worktree_note(
+    factory_block: str,
+    *,
+    dirty_files: Sequence[str],
+    bounce_count: int,
+    max_bounces: int,
+    escalated: bool,
+) -> str:
+    """Replace the findings section with a dirty-worktree bounce or escalation note."""
+    base = strip_factory_findings(factory_block).strip()
+    dirty_block = format_dirty_files_block(dirty_files)
+    if escalated:
+        heading = "## Dirty Worktree Escalation"
+        body = (
+            f"The consecutive dirty-worktree bounce limit "
+            f"({bounce_count}/{max_bounces}) was reached. Human intervention is "
+            "required to resolve the recurring uncommitted files before this "
+            f"issue can proceed.\n\n{dirty_block}"
+        )
+    else:
+        heading = f"## Dirty Worktree Abort (Bounce {bounce_count}/{max_bounces})"
+        body = (
+            "The worktree was dirty before review. Commit or clean the "
+            "uncommitted changes listed below before exiting this builder "
+            f"stage.\n\n{dirty_block}"
+        )
+    section = f"{FACTORY_FINDINGS_START}\n{heading}\n{body}\n{FACTORY_FINDINGS_END}"
     return f"{base}\n\n{section}" if base else section
 
 
