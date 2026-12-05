@@ -34,6 +34,7 @@ checks = ["validate-spec"]
 
 [stages.build]
 agent = "opencode"
+mode = "build"
 model = "deepseek/deepseek-flash"
 read_only = false
 pre = ["uv sync --frozen", "uv run --frozen ruff format", "uv run --frozen ruff check", "uv run --frozen ty check", "apm install --frozen", "apm audit --ci"]
@@ -45,6 +46,7 @@ thought_max_chars = 100
 
 [stages.review]
 agent = "opencode"
+mode = "plan"
 model = "deepseek/deepseek-v4-pro"
 read_only = true
 persona = "agents/reviewer.agent.md"
@@ -92,6 +94,7 @@ checks = ["validate-refactor-plan"]
 
 [stages.refactor-apply]
 agent = "opencode"
+mode = "build"
 model = "deepseek/deepseek-flash"
 read_only = false
 worktree = true
@@ -104,6 +107,7 @@ thought_max_chars = 100
 
 [stages.refactor-review]
 agent = "opencode"
+mode = "plan"
 model = "deepseek/deepseek-v4-pro"
 read_only = true
 worktree = true
