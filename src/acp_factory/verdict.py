@@ -151,13 +151,15 @@ def _stage_slug_from_label(label: str) -> str:
 
 
 def format_branch_heading(name: str, title: str | None = None) -> str:
-    """Return the `##` heading text for one branch report section."""
+    """Return the single-line `##` heading text for one branch report section."""
     stripped_name = name.strip()
     if not stripped_name:
         raise ValueError("branch name must be a non-empty string")
 
-    if title and title.strip():
-        return title.strip()
+    if title:
+        sanitized_title = " ".join(title.split()).lstrip("#").strip()
+        if sanitized_title:
+            return sanitized_title
 
     default_heading = _BRANCH_HEADING_DEFAULTS.get(stripped_name)
     if default_heading is not None:
@@ -177,7 +179,13 @@ def _branch_tier(token: str) -> int:
 
 
 def _merge_branch_statuses(tokens: Sequence[str]) -> str:
-    """Pick the strictest tier; only an all-acceptance run can emit an acceptance token."""
+    """Pick the strictest tier; only an all-acceptance run can emit an acceptance token.
+
+    Identical non-``PASS`` acceptance tokens (e.g. ``OK``, ``SPEC_READY``) are
+    preserved verbatim for non-review stages. Branches running on the default
+    ``review`` stage must emit ``ACCEPTED`` or ``PASS``; other acceptance tokens
+    fail closed to ``revision_needed`` when parsed by ``parse_stage_verdict``.
+    """
     tiers = [_branch_tier(token) for token in tokens]
     if 3 in tiers:
         return "NEEDS_HUMAN"
