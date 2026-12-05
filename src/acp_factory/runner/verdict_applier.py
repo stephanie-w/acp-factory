@@ -10,11 +10,6 @@ from ..config import FactoryConfig, FlowConfig, StageCapabilities
 from ..github import (
     build_dry_run_gh_plan,
     build_issue_pr_body,
-    fetch_issue,
-    push_and_create_or_update_pr,
-    transition_issue_label,
-    update_issue_factory_block,
-    update_pr_review_section,
 )
 from ..task import (
     LABEL_BUILD,
@@ -94,72 +89,6 @@ class IssueGitHubAdapter(Protocol):
     ) -> str:
         """Splice a review report into the existing pull request body."""
         ...
-
-
-class LiveIssueGitHubAdapter:
-    """Adapter delegating directly to the live GitHub CLI wrappers."""
-
-    async def fetch_issue(
-        self,
-        issue_number: int,
-        *,
-        cwd: Path,
-        repo_slug: str | None = None,
-    ) -> TaskContext:
-        """Fetch the issue via the live GitHub wrapper."""
-        return await fetch_issue(issue_number, cwd=cwd, repo_slug=repo_slug)
-
-    async def update_issue_factory_block(
-        self,
-        task: TaskContext,
-        new_factory_block: str,
-        *,
-        cwd: Path,
-        repo_slug: str | None = None,
-    ) -> str:
-        """Update the issue factory block via the live GitHub wrapper."""
-        return await update_issue_factory_block(
-            task, new_factory_block, cwd=cwd, repo_slug=repo_slug
-        )
-
-    async def transition_issue_label(
-        self,
-        task: TaskContext,
-        target_label: str,
-        *,
-        cwd: Path,
-        repo_slug: str | None = None,
-    ) -> list[str]:
-        """Transition the issue label via the live GitHub wrapper."""
-        return await transition_issue_label(
-            task, target_label, cwd=cwd, repo_slug=repo_slug
-        )
-
-    async def push_and_create_or_update_pr(
-        self,
-        task: TaskContext,
-        *,
-        pr_body: str,
-        cwd: Path,
-        repo_slug: str | None = None,
-    ) -> str:
-        """Publish the issue pull request via the live GitHub wrapper."""
-        return await push_and_create_or_update_pr(
-            task, pr_body=pr_body, cwd=cwd, repo_slug=repo_slug
-        )
-
-    async def update_pr_review_section(
-        self,
-        task: TaskContext,
-        review_report: str,
-        *,
-        cwd: Path,
-        repo_slug: str | None = None,
-    ) -> str:
-        """Update the pull request review section via the live GitHub wrapper."""
-        return await update_pr_review_section(
-            task, review_report, cwd=cwd, repo_slug=repo_slug
-        )
 
 
 def stage_response_text(outcome: FactoryRunOutcome) -> str:
