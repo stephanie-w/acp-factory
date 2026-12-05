@@ -7,10 +7,10 @@ from pathlib import Path
 from typing import Any
 
 from .config import FactoryConfig, resolve_runs_dir
+from .repo import resolve_main_repo_root
 from .runner.worktree import (
     WorktreeError,
     resolve_fleet_repo_path,
-    resolve_main_repo_root,
 )
 
 _SKIP_DIRS = {"latest", "dry-run"}

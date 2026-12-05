@@ -15,7 +15,6 @@ from acp_factory.runner.worktree import (
     GitSyncError,
     WorktreeManager,
     ensure_workspace_git_sync,
-    resolve_main_repo_root,
 )
 from acp_factory.task import TaskContext
 
@@ -55,88 +54,11 @@ def _add_issue_worktree(main_root: Path, issue_number: int) -> Path:
     return wt_path
 
 
-def test_resolve_main_repo_root(tmp_path: Path) -> None:
-    main_root = _init_repo(tmp_path / "main")
-    sub_dir = main_root / "src" / "pkg"
-    sub_dir.mkdir(parents=True)
-    wt_path = _add_issue_worktree(main_root, 5)
-    wt_sub_dir = wt_path / "nested"
-    wt_sub_dir.mkdir()
-
-    assert resolve_main_repo_root(main_root) == main_root
-    assert resolve_main_repo_root(sub_dir) == main_root
-    assert resolve_main_repo_root(wt_path) == main_root
-    assert resolve_main_repo_root(wt_sub_dir) == main_root
-
-
-def test_resolve_main_repo_root_fallback_without_git(tmp_path: Path) -> None:
-    main_root = tmp_path / "fake-main"
-    (main_root / ".git").mkdir(parents=True)
-    sub_dir = main_root / "nested"
-    sub_dir.mkdir()
-    assert resolve_main_repo_root(sub_dir) == main_root.resolve()
-
-    linked_wt = tmp_path / "fake-wt"
-    linked_wt.mkdir()
-    gitdir = main_root / ".git" / "worktrees" / "issue-1"
-    gitdir.mkdir(parents=True)
-    (linked_wt / ".git").write_text(f"gitdir: {gitdir}\n", encoding="utf-8")
-    assert resolve_main_repo_root(linked_wt) == main_root.resolve()
-
-
-def test_resolve_main_repo_root_outside_repo_returns_resolved_path(
-    tmp_path: Path,
-) -> None:
-    plain = tmp_path / "plain"
-    plain.mkdir()
-    assert resolve_main_repo_root(plain) == plain.resolve()
-    missing = tmp_path / "missing"
-    assert resolve_main_repo_root(missing) == missing.resolve()
-
-
-def test_resolve_main_repo_root_fast_path_skips_git(tmp_path: Path) -> None:
-    main_root = _init_repo(tmp_path / "main")
-    link = tmp_path / "link-main"
-    link.symlink_to(main_root, target_is_directory=True)
-
-    with patch(
-        "acp_factory.runner.worktree.subprocess.run",
-        side_effect=AssertionError("git must not run for a resolved main root"),
-    ):
-        assert resolve_main_repo_root(main_root) == main_root
-        assert resolve_main_repo_root(link) == main_root
-
-
-def test_resolve_main_repo_root_timeout(tmp_path: Path) -> None:
-    main_root = _init_repo(tmp_path / "main")
-    sub_dir = main_root / "src"
-    sub_dir.mkdir()
-
-    def fake_run(cmd: list[str], **kwargs: object) -> None:
-        assert kwargs.get("timeout") == 10.0
-        raise subprocess.TimeoutExpired(cmd="git", timeout=10.0)
-
-    with patch("acp_factory.runner.worktree.subprocess.run", side_effect=fake_run):
-        assert resolve_main_repo_root(sub_dir) == main_root
-
-
-def test_resolve_main_repo_root_git_oserror_falls_back(tmp_path: Path) -> None:
-    main_root = _init_repo(tmp_path / "main")
-    sub_dir = main_root / "src"
-    sub_dir.mkdir()
-
-    with patch(
-        "acp_factory.runner.worktree.subprocess.run",
-        side_effect=FileNotFoundError("git is not installed"),
-    ):
-        assert resolve_main_repo_root(sub_dir) == main_root
-
-
 def test_issue_worktree_path_no_subprocess(tmp_path: Path) -> None:
     main_root = _init_repo(tmp_path / "main")
 
     with patch(
-        "acp_factory.runner.worktree.subprocess.run",
+        "acp_factory.repo.subprocess.run",
         side_effect=AssertionError("git must not run for an already-resolved root"),
     ):
         assert (
@@ -167,7 +89,7 @@ async def test_create_reuses_active_worktree_symlink(tmp_path: Path) -> None:
         return await real_run_git(cwd, *args)
 
     with (
-        patch("acp_factory.runner.worktree.subprocess.run", side_effect=fake_run),
+        patch("acp_factory.repo.subprocess.run", side_effect=fake_run),
         patch("acp_factory.runner.worktree._run_git", new=spy_run_git),
     ):
         manager = WorktreeManager(

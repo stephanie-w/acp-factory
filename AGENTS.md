@@ -119,6 +119,7 @@ Before signaling completion, verify:
 - `cli.py`: Typer CLI entrypoints (`run`, `issue`, `next`, `review`, `status`, `init`).
 - `config.py`: `FactoryConfig`, `StageConfig`, `CheckConfig`, `FleetConfig`, and `resolve_resources_dir`.
 - `env.py`: Workspace subprocess environment isolation (`build_workspace_env`), sensitive-env detection, bot identity, ripgrep config, and read-only `gh` shim.
+- `repo.py`: Stdlib-only repository-root detection (`resolve_main_repo_root`) with `.git` fast path, `git rev-parse` common-dir resolution, and linked-worktree `gitdir:` fallback.
 - `acp/client.py`: `FactoryACPClient` wrapping `acpterm.acp_agent.ACPAgent`, `resolve_persona_text`, and `resolve_skill_paths`.
 - `acp/spawn.py`: Process-spawn adapter sealing `acpterm` command resolution, workspace env, and stdio transport spawn.
 - `acp/events.py`: `TurnEventTracker` and Markdown transcript recorder.
