@@ -557,6 +557,15 @@ class StageConfig(BaseModel):
         default_factory=list,
         description="Optional forked sub-branches (e.g. code-reviewer, security-auditor) for this stage",
     )
+    branch_concurrency: int = Field(
+        default=1,
+        ge=1,
+        strict=True,
+        description=(
+            "Maximum number of stage branches to execute concurrently; "
+            "values > 1 require read_only=True for every branch agent."
+        ),
+    )
 
     @model_validator(mode="before")
     @classmethod
@@ -1180,6 +1189,32 @@ def resolve_runs_dir(
     return _default_runs_dir(workspace)
 
 
+def _validate_branch_concurrency(config: FactoryConfig) -> None:
+    """Reject invalid branch concurrency or concurrent writes to a shared worktree.
+
+    ``branch_concurrency`` must be a real integer >= 1. Values greater than 1 are
+    only safe when every branch agent is read-only, because branches share the
+    stage worktree and would otherwise race on file writes.
+    """
+    concurrency = config.branch_concurrency
+    if isinstance(concurrency, bool) or not isinstance(concurrency, int):
+        raise ValueError(
+            f"branch_concurrency must be an integer >= 1, got {concurrency!r}."
+        )
+    if concurrency < 1:
+        raise ValueError(
+            f"branch_concurrency must be an integer >= 1, got {concurrency!r}."
+        )
+    if concurrency > 1 and not config.agent.read_only:
+        stage_hint = (
+            f" for stage '{config.active_stage}'" if config.active_stage else ""
+        )
+        raise ValueError(
+            f"branch_concurrency > 1{stage_hint} requires read_only=True for every "
+            "branch agent; the resolved agent is writable (read_only=False)."
+        )
+
+
 class FactoryConfig(BaseModel):
     """Top-level configuration for an acp-factory run."""
 
@@ -1222,6 +1257,15 @@ class FactoryConfig(BaseModel):
     branches: list[StageBranchConfig] = Field(
         default_factory=list,
         description="Resolved stage branches populated by resolve_stage/resolve_repo_stage",
+    )
+    branch_concurrency: int = Field(
+        default=1,
+        ge=1,
+        strict=True,
+        description=(
+            "Resolved maximum number of concurrently executing stage branches; "
+            "values > 1 require a read-only resolved agent."
+        ),
     )
     stages: dict[str, StageConfig] = Field(default_factory=dict)
     flows: dict[str, FlowConfig] = Field(
@@ -1316,6 +1360,12 @@ class FactoryConfig(BaseModel):
                 raise ValueError(
                     f"Custom flow '{flow_name}' must specify a non-empty 'entry' stage."
                 )
+        return self
+
+    @model_validator(mode="after")
+    def _validate_branch_concurrency_setting(self) -> FactoryConfig:
+        """Guard concurrent branch execution against a writable resolved agent."""
+        _validate_branch_concurrency(self)
         return self
 
     def effective_flows(self) -> dict[str, FlowConfig]:
@@ -1598,6 +1648,7 @@ class FactoryConfig(BaseModel):
         )
         if stage.thought_max_chars is not None:
             resolved.thought_max_chars = stage.thought_max_chars
+        resolved.branch_concurrency = stage.branch_concurrency
 
         # 2. Merge pre-setup commands
         if stage.pre:
@@ -1652,6 +1703,7 @@ class FactoryConfig(BaseModel):
         if stage.keep_env:
             resolved.keep_env = list(dict.fromkeys(resolved.keep_env + stage.keep_env))
 
+        _validate_branch_concurrency(resolved)
         return resolved
 
     def resolve_repo_stage(
@@ -1699,7 +1751,12 @@ class FactoryConfig(BaseModel):
                     branch.instructions = list(
                         dict.fromkeys([*branch.instructions, *repo_cfg.instructions])
                     )
+            _validate_branch_concurrency(resolved)
             return resolved
+
+        # Repo-only stages own their concurrency; central definitions keep theirs.
+        if stage_name not in self.stages:
+            resolved.branch_concurrency = repo_stage.branch_concurrency
 
         # Overlay repo-local pre setup, checks, and optional domain skills/instructions;
         # central stage governance is otherwise inherited.
@@ -1756,6 +1813,7 @@ class FactoryConfig(BaseModel):
                     branch.instructions = list(
                         dict.fromkeys([*branch.instructions, *repo_instructions])
                     )
+            _validate_branch_concurrency(resolved)
             return resolved
 
         # Repo-only branches still inherit the central stage prompt when they omit one.
@@ -1832,6 +1890,7 @@ class FactoryConfig(BaseModel):
                 update=updates, deep=True
             )
 
+        _validate_branch_concurrency(resolved)
         return resolved
 
     def with_overrides(
@@ -1859,6 +1918,7 @@ class FactoryConfig(BaseModel):
         worktree: bool | None = None,
         keep_worktree: bool | None = None,
         dry_run: bool | None = None,
+        branch_concurrency: int | None = None,
     ) -> FactoryConfig:
         """Return a copy of the config with stage selection and CLI overrides applied."""
         updated = self.model_copy(deep=True)
@@ -1943,5 +2003,8 @@ class FactoryConfig(BaseModel):
             updated.retry.keep_worktree_on_success = keep_worktree
         if dry_run is not None:
             updated.dry_run = dry_run
+        if branch_concurrency is not None:
+            updated.branch_concurrency = branch_concurrency
 
+        _validate_branch_concurrency(updated)
         return updated
