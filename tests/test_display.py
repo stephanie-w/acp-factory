@@ -22,6 +22,9 @@ def _display(*, terminal: bool) -> tuple[FactoryDisplay, StringIO]:
         width=200,
         force_terminal=terminal,
         highlight=False,
+        # Pin terminal semantics so ambient TERM=dumb (common in CI) does not
+        # suppress Rich Live refresh frames.
+        _environ={"TERM": "xterm-256color"},
     )
     return FactoryDisplay(console), buffer
 
@@ -151,6 +154,27 @@ def test_concurrent_branch_display_tty_live_status_table() -> None:
     final_frame = output[output.rfind("Stage Branches") :]
     assert final_frame.index("first") < final_frame.index("second")
     assert "skipped" in final_frame
+
+
+def test_concurrent_branch_display_dumb_terminal_falls_back_to_plain_lines() -> None:
+    """AC-3: dumb terminals cannot render Live control frames, so use plain lines."""
+    buffer = StringIO()
+    console = Console(
+        file=buffer,
+        width=200,
+        force_terminal=True,
+        highlight=False,
+        _environ={"TERM": "dumb"},
+    )
+    coordinator = FactoryDisplay(console).concurrent_branches(["first"])
+
+    with coordinator:
+        coordinator.for_branch("first").show_attempt_banner(1, 1)
+
+    output = buffer.getvalue()
+    assert "[first] attempt 1/1 started" in output
+    assert "Stage Branches" not in output
+    assert "\x1b[" not in output
 
 
 @pytest.mark.parametrize("error_type", [RuntimeError, asyncio.CancelledError])

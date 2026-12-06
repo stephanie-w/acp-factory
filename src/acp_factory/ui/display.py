@@ -473,7 +473,7 @@ class ConcurrentBranchDisplay:
         self._live: Live | None = None
 
     def __enter__(self) -> ConcurrentBranchDisplay:
-        if self.console.is_terminal:
+        if self.console.is_terminal and not self.console.is_dumb_terminal:
             self._live = Live(
                 self._render_table(),
                 console=self.console,
