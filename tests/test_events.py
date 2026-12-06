@@ -11,6 +11,7 @@ from typing import Any, Literal, cast
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from _fakes import FakeACPSpawner
 from rich.console import Console
 
 from acp_factory.acp.client import FactoryACPClient
@@ -21,7 +22,6 @@ from acp_factory.acp.events import (
     _safe_json_value,
     _truncate_text,
 )
-from acp_factory.acp.spawn import SpawnHandshake, SpawnSpec
 from acp_factory.config import (
     AgentConfig,
     CheckConfig,
@@ -1673,54 +1673,6 @@ async def test_branch_run_persists_ordered_transcripts_and_usage(
 ) -> None:
     """AC-8: branched runs persist the prime session ID, ordered transcripts, and summed usage."""
 
-    class Agent:
-        def __init__(self, session_id: str, recorder: Any) -> None:
-            self.session_id = session_id
-            self._recorder = recorder
-
-        async def start(self, *, fork_from=None, **_kwargs: object) -> None:
-            self.fork_from = fork_from
-
-        async def send_prompt(self, prompt: str, *, resources: object = None) -> str:
-            _ = resources
-            self._recorder.add_message("done")
-            self._recorder.usage = {
-                "total_tokens": 10,
-                "cost": {"amount": 0.01},
-            }
-            return "end_turn"
-
-        async def close_session(self) -> None:
-            pass
-
-        async def stop(self) -> None:
-            pass
-
-    class Spawner:
-        def __init__(self) -> None:
-            self.agents: list[Agent] = []
-            self.specs: list[SpawnSpec] = []
-
-        def resolve_command(self, agent_cfg: AgentConfig) -> list[str]:
-            _ = agent_cfg
-            return ["fake-agent"]
-
-        def create_agent(self, **kwargs: Any) -> Any:
-            index = len(self.agents) + 1
-            session_id = "prime-session" if index == 1 else f"branch-session-{index}"
-            agent = Agent(session_id, kwargs["transcript_recorder"])
-            self.agents.append(agent)
-            return agent
-
-        def build_env(self, spec: SpawnSpec) -> dict[str, str]:
-            _ = spec
-            return {}
-
-        async def start(self, agent: Any, spec: SpawnSpec) -> SpawnHandshake:
-            self.specs.append(spec)
-            await agent.start(fork_from=spec.fork_from)
-            return SpawnHandshake()
-
     config = FactoryConfig(
         task="Inspect current HEAD.\n\n## Task Context\nIssue #113 review context.",
         active_stage="review",
@@ -1737,7 +1689,9 @@ async def test_branch_run_persists_ordered_transcripts_and_usage(
             ),
         ],
     )
-    spawner = Spawner()
+    spawner = FakeACPSpawner(
+        lambda _prompt: ("done", {"total_tokens": 10, "cost": {"amount": 0.01}})
+    )
 
     outcome = await run_factory(config, tmp_path, spawner=spawner)
 

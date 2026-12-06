@@ -12,6 +12,7 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from _fakes import FakeACPSpawner
 
 from acp_factory.acp.client import FactoryACPClient
 from acp_factory.acp.spawn import ForkUnsupportedError, SpawnHandshake, SpawnSpec
@@ -1189,100 +1190,6 @@ async def test_client_fork_fallback_failure_cleans_up_and_reraises(
     agent.stop.assert_awaited_once()
 
 
-class _OrchestratedAgent:
-    """ACP agent fake used through the real FactoryACPClient fork lifecycle."""
-
-    def __init__(
-        self,
-        session_id: str,
-        recorder: Any,
-        events: list[str],
-        *,
-        fail_prompt: bool = False,
-    ) -> None:
-        self.session_id = session_id
-        self._recorder = recorder
-        self._events = events
-        self._fail_prompt = fail_prompt
-        self.prompts: list[str] = []
-
-    async def start(self, *, fork_from: str | None = None, **_kwargs: object) -> None:
-        self.fork_from = fork_from
-        self._events.append(f"start:{self.session_id}")
-
-    async def send_prompt(self, prompt: str, *, resources: object = None) -> str:
-        _ = resources
-        if self._fail_prompt:
-            raise RuntimeError(f"agent {self.session_id} failed")
-        self.prompts.append(prompt)
-        self._recorder.add_message("done")
-        self._recorder.usage = {"total_tokens": 1}
-        return "end_turn"
-
-    async def close_session(self) -> None:
-        self._events.append(f"close:{self.session_id}")
-
-    async def delete_session(self) -> bool:
-        self._events.append(f"delete:{self.session_id}")
-        return True
-
-    async def stop(self) -> None:
-        self._events.append(f"stop:{self.session_id}")
-
-
-class _OrchestratedSpawner(_FakeSpawner):
-    """Spawner fake that can reject ``session/fork`` and records every spec."""
-
-    def __init__(
-        self,
-        *,
-        unsupported_fork: bool = False,
-        fail_prime: bool = False,
-        fail_branch: bool = False,
-    ) -> None:
-        self.unsupported_fork = unsupported_fork
-        self.fail_prime = fail_prime
-        self.fail_branch = fail_branch
-        self.specs: list[SpawnSpec] = []
-        self.agents: list[_OrchestratedAgent] = []
-        self.events: list[str] = []
-        self.create_agent_kwargs: list[dict[str, Any]] = []
-
-    def resolve_command(self, agent_cfg: AgentConfig) -> list[str]:
-        return (
-            list(agent_cfg.command)
-            if agent_cfg.command
-            else ["fake-agent", agent_cfg.name]
-        )
-
-    def create_agent(self, **kwargs: Any) -> Any:
-        self.create_agent_kwargs.append(kwargs)
-        index = len(self.agents) + 1
-        session_id = "prime-session" if index == 1 else f"branch-session-{index}"
-        agent = _OrchestratedAgent(
-            session_id,
-            kwargs["transcript_recorder"],
-            self.events,
-            fail_prompt=self.fail_prime if index == 1 else self.fail_branch,
-        )
-        self.agents.append(agent)
-        return agent
-
-    def build_env(self, spec: SpawnSpec) -> dict[str, str]:
-        _ = spec
-        return {}
-
-    async def start(self, agent: Any, spec: SpawnSpec) -> SpawnHandshake:
-        self.specs.append(spec)
-        if spec.fork_from is not None and self.unsupported_fork:
-            raise ForkUnsupportedError(
-                f"Agent '{agent}' does not support session/fork "
-                f"(fork_from={spec.fork_from!r})."
-            )
-        await agent.start(fork_from=spec.fork_from)
-        return SpawnHandshake()
-
-
 def _focused_branch_config(**agent_kwargs: Any) -> FactoryConfig:
     return FactoryConfig(
         task="Inspect current HEAD.\n\n## Task Context\nIssue #113 review context.",
@@ -1302,7 +1209,7 @@ async def test_branch_fork_unsupported_fallback(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
     """AC-5: unsupported session/fork falls back to a fresh session with task context."""
-    spawner = _OrchestratedSpawner(unsupported_fork=True)
+    spawner = FakeACPSpawner(unsupported_fork=True)
 
     with caplog.at_level(logging.WARNING, logger="acp_factory.acp.client"):
         outcome = await run_factory(_focused_branch_config(), tmp_path, spawner=spawner)
@@ -1324,7 +1231,7 @@ async def test_branch_agent_override_fallback(
     """AC-6: an agent override skips forking, clears the inherited command, and keeps context."""
     cfg = _focused_branch_config(command=["base-binary"])
     cfg.branches[0] = cfg.branches[0].model_copy(update={"agent": "kiro"})
-    spawner = _OrchestratedSpawner()
+    spawner = FakeACPSpawner()
 
     with caplog.at_level(logging.WARNING, logger="acp_factory.runner.orchestrator"):
         outcome = await run_factory(cfg, tmp_path, spawner=spawner)
@@ -1341,7 +1248,7 @@ async def test_branch_agent_override_fallback(
 
 async def test_branch_teardown_runs_before_prime_cleanup(tmp_path: Path) -> None:
     """AC-4: branches fork first and tear down before the deferred prime cleanup."""
-    spawner = _OrchestratedSpawner()
+    spawner = FakeACPSpawner()
 
     outcome = await run_factory(_focused_branch_config(), tmp_path, spawner=spawner)
 
@@ -1367,7 +1274,7 @@ async def test_failed_session_still_tears_down_prime(
     tmp_path: Path, failing: str
 ) -> None:
     """AC-5: deferred prime cleanup runs even when a session fails mid-loop."""
-    spawner = _OrchestratedSpawner(
+    spawner = FakeACPSpawner(
         fail_prime=failing == "prime", fail_branch=failing == "branch"
     )
 
