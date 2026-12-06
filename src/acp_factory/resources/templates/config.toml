@@ -53,6 +53,7 @@ checks = ["lint", "test"]
 [stages.review]
 agent = "opencode"
 read_only = true
+# branch_concurrency = 2  # Run read-only branches concurrently (default: 1, sequential)
 persona = "agents/reviewer.agent.md"
 prompt = "prompts/review-prime.md"
 checks = []

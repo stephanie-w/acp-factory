@@ -1,5 +1,5 @@
 """Rich terminal UI components for acp-factory."""
 
-from .display import FactoryDisplay, console
+from .display import ConcurrentBranchDisplay, FactoryDisplay, console
 
-__all__ = ["FactoryDisplay", "console"]
+__all__ = ["ConcurrentBranchDisplay", "FactoryDisplay", "console"]

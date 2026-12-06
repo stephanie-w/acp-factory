@@ -49,6 +49,7 @@ agent = "opencode"
 mode = "plan"
 model = "deepseek/deepseek-v4-pro"
 read_only = true
+branch_concurrency = 2
 persona = "agents/reviewer.agent.md"
 prompt = "prompts/review-prime.md"
 checks = []

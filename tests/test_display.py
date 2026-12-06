@@ -1,0 +1,218 @@
+"""Tests for concurrent branch display isolation and post-run summaries."""
+
+from __future__ import annotations
+
+import asyncio
+from contextlib import nullcontext
+from io import StringIO
+from typing import Literal
+
+import pytest
+from rich.console import Console
+
+from acp_factory.runner.artifacts import BranchRunOutcome
+from acp_factory.runner.checks import CheckResult
+from acp_factory.ui.display import ConcurrentBranchDisplay, FactoryDisplay
+
+
+def _display(*, terminal: bool) -> tuple[FactoryDisplay, StringIO]:
+    buffer = StringIO()
+    console = Console(
+        file=buffer,
+        width=200,
+        force_terminal=terminal,
+        highlight=False,
+    )
+    return FactoryDisplay(console), buffer
+
+
+def _check(
+    name: str,
+    *,
+    passed: bool,
+    check_type: Literal["cmd", "prompt"] = "cmd",
+) -> CheckResult:
+    return CheckResult(
+        name=name,
+        check_type=check_type,
+        command_or_prompt="true",
+        passed=passed,
+        exit_code=0 if passed else 1,
+        raw_output="" if passed else "boom",
+        truncated_output="" if passed else "boom",
+        duration_seconds=0.25,
+    )
+
+
+def _outcome(
+    name: str,
+    *,
+    succeeded: bool = True,
+    attempts_used: int = 1,
+    response_text: str = "",
+    failure_reason: str | None = None,
+    checks: list[CheckResult] | None = None,
+) -> BranchRunOutcome:
+    return BranchRunOutcome(
+        name=name,
+        agent="opencode",
+        succeeded=succeeded,
+        attempts_used=attempts_used,
+        last_response_text=response_text,
+        failure_reason=failure_reason,
+        check_history=[checks] if checks is not None else [],
+    )
+
+
+def test_concurrent_branch_display_non_tty_emits_atomic_prefixed_lines() -> None:
+    """AC-2: non-TTY output is plain, prefixed, markup-safe, and cursor-free."""
+    display, buffer = _display(terminal=False)
+    coordinator = display.concurrent_branches(["code-reviewer", "security-auditor"])
+
+    with coordinator:
+        branch = coordinator.for_branch("code-reviewer")
+        assert branch.quiet is True
+        assert isinstance(branch.agent_turn_status(enabled=True), nullcontext)
+        branch.show_attempt_banner(1, 2, context="ignored")
+        branch.show_phase_banner("Validation Checks (Attempt 1/2)")
+        branch.show_check_result(_check("validate-review", passed=False))
+        coordinator.mark_completed(
+            _outcome(
+                "code-reviewer",
+                succeeded=False,
+                failure_reason="[red]check exploded[/red]",
+                checks=[_check("validate-review", passed=False)],
+            )
+        )
+
+    output = buffer.getvalue()
+    lines = [line for line in output.splitlines() if line.strip()]
+    assert lines
+    assert all(line.startswith("[code-reviewer]") for line in lines)
+    assert "Validation Checks (Attempt 1/2)" in output
+    assert "✓ PASS" not in output
+    assert "✗ FAIL" in output
+    assert "[cmd]" in output
+    assert "[red]check exploded[/red]" in output
+    assert "\x1b[" not in output
+
+
+def test_concurrent_branch_display_escapes_branch_markup() -> None:
+    """AC-2: branch names and check text cannot inject Rich markup."""
+    display, buffer = _display(terminal=False)
+    name = "[bold]evil[/bold]"
+    coordinator = display.concurrent_branches([name])
+
+    with coordinator:
+        branch = coordinator.for_branch(name)
+        branch.show_attempt_banner(1, 1)
+        branch.show_check_result(_check("[red]validate[/red]", passed=True))
+
+    output = buffer.getvalue()
+    assert f"[{name}] attempt 1/1 started" in output
+    assert "[red]validate[/red]" in output
+    assert "\x1b[1m" not in output
+
+
+def test_concurrent_branch_display_rejects_undeclared_branches() -> None:
+    """AC-2: only declared branches can render or complete."""
+    display, _ = _display(terminal=False)
+    coordinator = display.concurrent_branches(["known"])
+
+    with pytest.raises(ValueError, match="not declared"):
+        coordinator.for_branch("missing")
+    with pytest.raises(ValueError, match="not declared"):
+        coordinator.mark_completed(_outcome("missing"))
+
+
+def test_concurrent_branch_display_tty_live_status_table() -> None:
+    """AC-3: TTY mode renders one declared-order Live table with clean teardown."""
+    display, buffer = _display(terminal=True)
+    coordinator = display.concurrent_branches(["first", "second"])
+
+    with coordinator:
+        live = coordinator._live
+        assert live is not None
+        assert live.is_started
+        branch = coordinator.for_branch("first")
+        branch.show_attempt_banner(1, 2)
+        branch.show_phase_banner("Validation Checks (Attempt 1/2)")
+        coordinator.mark_completed(_outcome("first"))
+
+    assert not live.is_started
+    output = buffer.getvalue()
+    assert "Stage Branches" in output
+    assert "Branch" in output
+    assert "Status" in output
+    assert "running" in output
+    assert "checking" in output
+    assert "passed" in output
+
+    final_frame = output[output.rfind("Stage Branches") :]
+    assert final_frame.index("first") < final_frame.index("second")
+    assert "skipped" in final_frame
+
+
+@pytest.mark.parametrize("error_type", [RuntimeError, asyncio.CancelledError])
+async def test_concurrent_branch_display_tty_stops_live_on_error(
+    error_type: type[BaseException],
+) -> None:
+    """AC-3: Live is stopped even when the body raises or is cancelled."""
+    display, _ = _display(terminal=True)
+    coordinator = display.concurrent_branches(["first"])
+    live = None
+
+    with pytest.raises(error_type):
+        with coordinator:
+            live = coordinator._live
+            assert live is not None and live.is_started
+            coordinator.for_branch("first").show_attempt_banner(1, 1)
+            raise error_type("boom")
+
+    assert live is not None and not live.is_started
+
+
+def test_show_branch_summaries_declared_order_and_failure_details() -> None:
+    """AC-4: summaries render in declared order with failure and preview context."""
+    display, buffer = _display(terminal=False)
+    outcomes = [
+        _outcome("branch-a", response_text="alpha response"),
+        _outcome(
+            "branch-b",
+            succeeded=False,
+            attempts_used=2,
+            failure_reason="[red]boom[/red]",
+            response_text="beta response",
+            checks=[
+                _check("validate-a", passed=True),
+                _check("validate-b", passed=False, check_type="prompt"),
+            ],
+        ),
+    ]
+
+    display.show_branch_summaries(outcomes)
+
+    output = buffer.getvalue()
+    assert "[branch-a] ✓ passed (1 attempt)" in output
+    assert "[branch-b] ✗ failed (2 attempts): [red]boom[/red]" in output
+    assert "Check Failed: validate-b" in output
+    assert "alpha response" in output
+    assert "beta response" in output
+    assert output.index("alpha response") < output.index("beta response")
+    assert output.index("[branch-a]") < output.index("[branch-b]")
+
+
+def test_show_branch_summaries_empty_is_a_noop() -> None:
+    """AC-4: no outcomes produce no output."""
+    display, buffer = _display(terminal=False)
+
+    display.show_branch_summaries([])
+
+    assert buffer.getvalue() == ""
+
+
+def test_concurrent_branch_display_exported_from_ui_package() -> None:
+    """The coordinator is importable from the public ui package."""
+    from acp_factory.ui import ConcurrentBranchDisplay as Exported
+
+    assert Exported is ConcurrentBranchDisplay
