@@ -9,10 +9,11 @@ from typing import Any
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from _fakes import FakeACPSpawner
 
 from acp_factory.acp.client import TurnResult
 from acp_factory.acp.events import TurnSummary
-from acp_factory.acp.spawn import SpawnHandshake, SpawnSpec
+from acp_factory.acp.spawn import SpawnSpec
 from acp_factory.config import (
     AgentConfig,
     BudgetConfig,
@@ -1021,73 +1022,6 @@ def test_show_run_header_displays_thought_level() -> None:
     assert "(thought_level: high)" in buf.getvalue()
 
 
-class _BranchFakeAgent:
-    """Minimal ACP agent used through the real FactoryACPClient spawn seam."""
-
-    def __init__(
-        self,
-        *,
-        session_id: str,
-        recorder: Any,
-        responder: Any,
-    ) -> None:
-        self.session_id = session_id
-        self._recorder = recorder
-        self._responder = responder
-        self.prompts: list[str] = []
-
-    async def start(self, *, fork_from: str | None = None, **_kwargs: object) -> None:
-        self.fork_from = fork_from
-
-    async def send_prompt(self, prompt: str, *, resources: object = None) -> str:
-        _ = resources
-        self.prompts.append(prompt)
-        text, usage = self._responder(prompt)
-        self._recorder.add_message(text)
-        self._recorder.usage = usage
-        return "end_turn"
-
-    async def close_session(self) -> None:
-        pass
-
-    async def stop(self) -> None:
-        pass
-
-
-class _BranchSpawner:
-    """Fake process spawner creating deterministic agents for prime + branches."""
-
-    def __init__(self, responder: Any) -> None:
-        self._responder = responder
-        self.agents: list[_BranchFakeAgent] = []
-        self.specs: list[SpawnSpec] = []
-        self.create_agent_kwargs: list[dict[str, Any]] = []
-
-    def resolve_command(self, agent_cfg: AgentConfig) -> list[str]:
-        return list(agent_cfg.command) if agent_cfg.command else ["fake-agent"]
-
-    def create_agent(self, **kwargs: Any) -> Any:
-        self.create_agent_kwargs.append(kwargs)
-        index = len(self.agents) + 1
-        session_id = "prime-session" if index == 1 else f"branch-session-{index}"
-        agent = _BranchFakeAgent(
-            session_id=session_id,
-            recorder=kwargs["transcript_recorder"],
-            responder=self._responder,
-        )
-        self.agents.append(agent)
-        return agent
-
-    def build_env(self, spec: SpawnSpec) -> dict[str, str]:
-        _ = spec
-        return {}
-
-    async def start(self, agent: Any, spec: SpawnSpec) -> SpawnHandshake:
-        self.specs.append(spec)
-        await agent.start(fork_from=spec.fork_from)
-        return SpawnHandshake()
-
-
 def _branch_config(*branches: StageBranchConfig, **kwargs: Any) -> FactoryConfig:
     return FactoryConfig(
         task="Inspect current HEAD.\n\n## Task Context\nIssue #113 review context.",
@@ -1113,7 +1047,7 @@ async def test_branched_stage_two_branch_forks_and_accumulates_usage(
             checks=[CheckConfig(name="security-auditor-check", cmd="true")],
         ),
     )
-    spawner = _BranchSpawner(
+    spawner = FakeACPSpawner(
         lambda _prompt: (
             "branch complete",
             {"total_tokens": 10, "cost": {"amount": 0.01}},
@@ -1191,7 +1125,7 @@ async def test_branched_stage_three_branch_policy_auditor_isolation(
             ],
         ),
     ]
-    spawner = _BranchSpawner(lambda _prompt: ("audit complete", {"total_tokens": 5}))
+    spawner = FakeACPSpawner(lambda _prompt: ("audit complete", {"total_tokens": 5}))
 
     outcome = await run_factory(_branch_config(*branches), tmp_path, spawner=spawner)
 
@@ -1240,7 +1174,7 @@ async def test_branched_stage_isolated_branch_retries(tmp_path: Path) -> None:
         ),
         retry=RetryConfig(max_attempts=3),
     )
-    spawner = _BranchSpawner(lambda _prompt: ("done", {"total_tokens": 1}))
+    spawner = FakeACPSpawner(lambda _prompt: ("done", {"total_tokens": 1}))
 
     outcome = await run_factory(cfg, tmp_path, spawner=spawner)
 
@@ -1281,7 +1215,7 @@ async def test_branch_budget_halts_remaining_branches(
         ),
         budget=budget,
     )
-    spawner = _BranchSpawner(
+    spawner = FakeACPSpawner(
         lambda _prompt: ("done", {"total_tokens": 10, "cost": {"amount": 0.01}})
     )
 
