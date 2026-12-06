@@ -27,6 +27,7 @@ from .artifacts import (
     PrimeArtifacts,
     RunArtifactStore,
     RunMetadata,
+    detect_used_skills,
 )
 from .checks import CheckResult, run_checks_sequential, run_shell_command
 from .prompts import (
@@ -88,6 +89,8 @@ class _SessionLoopOutcome:
     turn_transcripts: list[str] = field(default_factory=list)
     turn_summaries: list[dict[str, Any]] = field(default_factory=list)
     turn_condensed: list[dict[str, Any]] = field(default_factory=list)
+    discovered_skills: list[str] = field(default_factory=list)
+    used_skills: list[str] = field(default_factory=list)
     forked: bool = False
 
 
@@ -485,6 +488,18 @@ async def _run_session_loop(
                 outcome.turn_condensed = [
                     turn.to_condensed_dict() for turn in acp_client.tracker.history
                 ]
+                discovered_paths = list(
+                    getattr(acp_client, "discovered_skill_paths", ())
+                )
+                explicit_paths = list(getattr(acp_client, "explicit_skill_paths", ()))
+                outcome.discovered_skills = sorted(
+                    {path.parent.name for path in discovered_paths if path.parent.name}
+                )
+                outcome.used_skills = detect_used_skills(
+                    [*explicit_paths, *discovered_paths],
+                    outcome.turn_summaries,
+                    workspace=active_cwd,
+                )
             if export_transcript and outcome.turn_transcripts:
                 export_path = export_transcript.resolve()
                 export_path.parent.mkdir(parents=True, exist_ok=True)
@@ -567,6 +582,8 @@ async def run_factory(
     turn_transcripts: list[str] = []
     turn_summaries: list[dict[str, Any]] = []
     turn_condensed: list[dict[str, Any]] = []
+    discovered_skills: list[str] = []
+    used_skills: list[str] = []
     prime_artifacts: PrimeArtifacts | None = None
     preserved_wt: Path | None = None
     session_id: str | None = None
@@ -685,6 +702,8 @@ async def run_factory(
             turn_transcripts = session.turn_transcripts
             turn_summaries = session.turn_summaries
             turn_condensed = session.turn_condensed
+            discovered_skills = session.discovered_skills
+            used_skills = session.used_skills
         else:
             async with contextlib.AsyncExitStack() as prime_cleanup:
                 base_session_id: str | None = None
@@ -734,6 +753,8 @@ async def run_factory(
                         turn_summaries=prime.turn_summaries,
                         turn_condensed=prime.turn_condensed,
                         usage=prime.usage,
+                        discovered_skills=prime.discovered_skills,
+                        used_skills=prime.used_skills,
                     )
 
                     if prime.budget_breached:
@@ -812,6 +833,8 @@ async def run_factory(
                                 turn_condensed=branch_session.turn_condensed,
                                 check_history=branch_session.check_history,
                                 usage=branch_session.usage,
+                                discovered_skills=branch_session.discovered_skills,
+                                used_skills=branch_session.used_skills,
                             )
                         )
 
@@ -895,6 +918,8 @@ async def run_factory(
             session_id=session_id,
             session_title=session_title,
             head_sha=head_sha,
+            discovered_skills=tuple(discovered_skills),
+            used_skills=tuple(used_skills),
         ),
     )
     report_path = (

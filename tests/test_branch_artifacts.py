@@ -45,6 +45,8 @@ def _prime(
     session_id: str = "prime-session",
     usage: UsageTotals | None = None,
     transcripts: list[str] | None = None,
+    discovered_skills: list[str] | None = None,
+    used_skills: list[str] | None = None,
 ) -> PrimeArtifacts:
     return PrimeArtifacts(
         session_id=session_id,
@@ -56,6 +58,8 @@ def _prime(
         turn_summaries=[{"turn": "prime"}],
         turn_condensed=[{"turn": "prime", "condensed": True}],
         usage=usage or UsageTotals(tokens=100, cost_usd=0.01, turns=1),
+        discovered_skills=discovered_skills or [],
+        used_skills=used_skills or [],
     )
 
 
@@ -68,6 +72,8 @@ def _branch(
     transcripts: list[str] | None = None,
     checks: list[list[CheckResult]] | None = None,
     usage: UsageTotals | None = None,
+    discovered_skills: list[str] | None = None,
+    used_skills: list[str] | None = None,
 ) -> BranchRunOutcome:
     return BranchRunOutcome(
         name=name,
@@ -82,6 +88,8 @@ def _branch(
         turn_condensed=[{"turn": name, "condensed": True}],
         check_history=checks or [[_check("validate", f"{name} check output")]],
         usage=usage or UsageTotals(tokens=200, cost_usd=0.02, turns=1),
+        discovered_skills=discovered_skills or [],
+        used_skills=used_skills or [],
     )
 
 
@@ -593,3 +601,38 @@ async def test_run_factory_persists_branch_lineage_and_aggregated_usage(
     ).read_text(encoding="utf-8")
     assert "Prime context ready." in prime_text
     assert "Prime context ready." not in code_text
+
+
+def test_persist_unions_skills_across_prime_and_branches(tmp_path: Path) -> None:
+    """AC-3: top-level skill lists union prime and branch skills, keeping `skills`."""
+    prime = _prime(
+        discovered_skills=["html2md", "spec-writer"],
+        used_skills=["html2md"],
+    )
+    branches = [
+        _branch(
+            "code-reviewer",
+            discovered_skills=["html2md", "security-audit"],
+            used_skills=["security-audit", "html2md"],
+        ),
+        _branch(
+            "security-auditor",
+            discovered_skills=["spec-writer"],
+            used_skills=["missing-from-prime"],
+        ),
+    ]
+
+    run_dir = _persist(tmp_path, prime=prime, branches=branches)
+    meta = _run_json(run_dir)
+
+    assert meta["skills"] == []
+    assert meta["discovered_skills"] == [
+        "html2md",
+        "security-audit",
+        "spec-writer",
+    ]
+    assert meta["used_skills"] == [
+        "html2md",
+        "missing-from-prime",
+        "security-audit",
+    ]

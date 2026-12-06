@@ -31,6 +31,7 @@ from acp_factory.config import (
     resolve_runs_dir,
 )
 from acp_factory.runner import RunArtifactStore, RunMetadata
+from acp_factory.runner.artifacts import detect_used_skills
 from acp_factory.runner.loop import run_branch_review, run_issue_stage
 from acp_factory.runner.orchestrator import FactoryRunOutcome, run_factory
 from acp_factory.task import TaskContext
@@ -1760,3 +1761,139 @@ async def test_branch_run_persists_ordered_transcripts_and_usage(
     assert "Inspect current HEAD." in summaries[0]["prompt"]
     assert "Review code quality." in summaries[1]["prompt"]
     assert "Audit security boundaries." in summaries[2]["prompt"]
+
+
+def _skill_file(workspace: Path, name: str) -> Path:
+    path = workspace / ".agents" / "skills" / name / "SKILL.md"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(f"# {name}\n", encoding="utf-8")
+    return path
+
+
+def test_detect_used_skills_matches_offered_paths_only(tmp_path: Path) -> None:
+    """AC-2: detect used skills from tool-call inputs without substring collisions."""
+    workspace = tmp_path
+    html2md = _skill_file(workspace, "html2md")
+    spec_writer = _skill_file(workspace, "spec-writer")
+    summaries = [
+        {
+            "tool_calls": [
+                {
+                    "title": f"Read {html2md}",
+                    "raw_input": {
+                        "path": ".agents/skills/html2md/scripts/html2md.py",
+                        "nested": [
+                            "./.agents/skills/spec-writer/templates/notes.md",
+                            {"unrelated": "src/html2md.py"},
+                        ],
+                    },
+                    "content": str(html2md),
+                    "raw_output": str(html2md),
+                },
+                {
+                    "title": "Search unrelated paths",
+                    "raw_input": {
+                        "command": "rg html2md",
+                        "path": ".agents/skills/html2md-v2/SKILL.md",
+                    },
+                    "content": str(spec_writer),
+                    "raw_output": str(spec_writer),
+                },
+            ]
+        }
+    ]
+
+    assert detect_used_skills(
+        [html2md, spec_writer], summaries, workspace=workspace
+    ) == ["html2md", "spec-writer"]
+
+    # Content/raw_output are outputs, never evidence the agent used a skill.
+    output_only = [
+        {
+            "tool_calls": [
+                {
+                    "title": "Read another file",
+                    "raw_input": {"path": "README.md"},
+                    "content": str(html2md),
+                    "raw_output": str(html2md),
+                }
+            ]
+        }
+    ]
+    assert detect_used_skills([html2md], output_only, workspace=workspace) == []
+
+
+@pytest.mark.parametrize(
+    ("raw_input", "expected"),
+    [
+        ({"path": "{abs}/SKILL.md"}, ["html2md"]),
+        ({"path": "{abs}/scripts/html2md.py"}, ["html2md"]),
+        ({"path": "{rel}/SKILL.md"}, ["html2md"]),
+        ({"path": "{rel}/templates/notes.md"}, ["html2md"]),
+        ({"path": "./{rel}"}, ["html2md"]),
+        ({"path": "{rel}-v2/SKILL.md"}, []),
+        ({"path": "src/html2md.py"}, []),
+        ({"path": "my{rel}/SKILL.md"}, []),
+    ],
+)
+def test_detect_used_skills_boundaries(
+    tmp_path: Path, raw_input: dict[str, Any], expected: list[str]
+) -> None:
+    """AC-2: absolute/relative boundaries match, while unrelated paths are rejected."""
+    workspace = tmp_path
+    skill = _skill_file(workspace, "html2md")
+    rendered = {
+        key: value.format(
+            abs=skill.parent.as_posix(),
+            rel=skill.parent.relative_to(workspace).as_posix(),
+        )
+        for key, value in raw_input.items()
+    }
+    summaries = [{"tool_calls": [{"title": "", "raw_input": rendered}]}]
+
+    assert detect_used_skills([skill], summaries, workspace=workspace) == expected
+
+
+def test_persist_records_discovered_and_used_skills(tmp_path: Path) -> None:
+    """AC-1: run.json persists sorted, deduplicated skill lists and keeps `skills`."""
+    config = FactoryConfig(task="Build", runs_dir=str(tmp_path / "runs"))
+
+    run_dir = RunArtifactStore(tmp_path, config).persist(
+        "run-skills",
+        succeeded=True,
+        attempts_used=1,
+        total_duration=0.5,
+        setup_logs=[],
+        turn_transcripts=["# Attempt 1"],
+        check_history=[],
+        failure_reason=None,
+        metadata=RunMetadata(
+            discovered_skills=("zeta", "alpha", "alpha"),
+            used_skills=("alpha", "alpha"),
+        ),
+    )
+
+    data = json.loads((run_dir / "run.json").read_text(encoding="utf-8"))
+    assert data["skills"] == config.agent.skills
+    assert data["discovered_skills"] == ["alpha", "zeta"]
+    assert data["used_skills"] == ["alpha"]
+
+
+def test_persist_early_exit_records_empty_skill_lists(tmp_path: Path) -> None:
+    """AC-1: runs that fail before an ACP session still expose empty skill lists."""
+    config = FactoryConfig(task="Build", runs_dir=str(tmp_path / "runs"))
+
+    run_dir = RunArtifactStore(tmp_path, config).persist(
+        "run-early-exit",
+        succeeded=False,
+        attempts_used=0,
+        total_duration=0.1,
+        setup_logs=["$ false (exit 1)"],
+        turn_transcripts=[],
+        check_history=[],
+        failure_reason="Setup command failed",
+    )
+
+    data = json.loads((run_dir / "run.json").read_text(encoding="utf-8"))
+    assert data["discovered_skills"] == []
+    assert data["used_skills"] == []
