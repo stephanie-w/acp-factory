@@ -8,7 +8,7 @@ import re
 import tempfile
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -529,6 +529,120 @@ async def _capture_head_sha(cwd: Path) -> str | None:
         return None
 
 
+@dataclass(frozen=True)
+class _BranchExecutionResult:
+    """One branch session's outcome plus the run counters it advanced."""
+
+    outcome: BranchRunOutcome
+    turns_used: int
+    budget_breached: bool
+
+
+async def _execute_branch(
+    *,
+    config: FactoryConfig,
+    branch: StageBranchConfig,
+    active_cwd: Path,
+    ui: FactoryDisplay,
+    run_id: str,
+    run_usage: UsageTotals,
+    cumulative_usage: UsageTotals,
+    turns_used: int,
+    context_tag: str,
+    base_session_id: str | None,
+    verbose: bool,
+    spill_dir: Path | None,
+    spawner: ProcessSpawner | None,
+    require_clean_worktree_after: bool,
+) -> _BranchExecutionResult:
+    """Execute one configured branch session and project its run outcome.
+
+    Resolves the branch agent (suppressing the prime fork when the agent is
+    overridden), runs the branch session against the shared worktree, and maps
+    the session result onto a `BranchRunOutcome` without mutating run state.
+    """
+    branch_agent = _branch_agent_config(config, branch)
+    agent_overridden = branch_agent.name != config.agent.name
+    requested_fork_from = (
+        base_session_id
+        if base_session_id is not None and not agent_overridden
+        else None
+    )
+    if agent_overridden and base_session_id is not None:
+        logger.warning(
+            "Branch '%s' overrides the agent to '%s'; starting a "
+            "fresh session instead of forking '%s'.",
+            branch.name,
+            branch_agent.name,
+            base_session_id,
+        )
+
+    branch_context = f"{context_tag} · {branch.name}" if context_tag else branch.name
+    branch_session = await _run_session_loop(
+        config=config,
+        agent_config=branch_agent,
+        task=_branch_task_resolver(branch, config.task),
+        checks=_branch_checks(branch),
+        active_cwd=active_cwd,
+        ui=ui,
+        run_id=run_id,
+        run_usage=run_usage,
+        cumulative_usage=cumulative_usage,
+        turns_used=turns_used,
+        context_tag=branch_context,
+        verbose=verbose,
+        fork_from=requested_fork_from,
+        read_only=branch_agent.read_only,
+        check_env_extra={"FACTORY_BRANCH": branch.name},
+        spill_dir=spill_dir,
+        spawner=spawner,
+        require_clean_worktree_after=require_clean_worktree_after,
+    )
+    outcome = BranchRunOutcome(
+        name=branch.name,
+        agent=branch_agent.name,
+        succeeded=branch_session.succeeded,
+        attempts_used=branch_session.attempts_used,
+        title=branch.title,
+        last_response_text=branch_session.last_response_text,
+        session_id=branch_session.session_id,
+        parent_session_id=base_session_id if branch_session.forked else None,
+        forked=branch_session.forked,
+        failure_reason=branch_session.failure_reason,
+        turn_transcripts=branch_session.turn_transcripts,
+        turn_summaries=branch_session.turn_summaries,
+        turn_condensed=branch_session.turn_condensed,
+        check_history=branch_session.check_history,
+        usage=branch_session.usage,
+        discovered_skills=branch_session.discovered_skills,
+        used_skills=branch_session.used_skills,
+    )
+    return _BranchExecutionResult(
+        outcome=outcome,
+        turns_used=branch_session.turns_used,
+        budget_breached=branch_session.budget_breached,
+    )
+
+
+def _assemble_branch_results(
+    slots: Sequence[BranchRunOutcome | None],
+) -> tuple[list[BranchRunOutcome], list[list[CheckResult]]]:
+    """Compact indexed branch slots into declared-order outcomes and check history.
+
+    Slots are indexed by declared `config.branches` position, so execution order
+    cannot reorder outputs. `None` slots (branches skipped by an early
+    budget-breach break) are omitted.
+    """
+    branch_outcomes: list[BranchRunOutcome] = []
+    check_history: list[list[CheckResult]] = []
+    for slot in slots:
+        if slot is None:
+            continue
+        branch_outcomes.append(slot)
+        check_history.extend(slot.check_history)
+    return branch_outcomes, check_history
+
+
 async def run_factory(
     config: FactoryConfig,
     workspace: Path,
@@ -764,84 +878,43 @@ async def run_factory(
                         failure_reason = f"Prime turn failed: {prime.failure_reason}"
 
                 if not budget_breached and prime_failure_reason is None:
-                    for stage_branch in config.branches:
+                    branch_slots: list[BranchRunOutcome | None] = [None] * len(
+                        config.branches
+                    )
+                    for branch_index, stage_branch in enumerate(config.branches):
                         branch_breach = check_turn_cap(run_turns_used, config.budget)
                         if branch_breach is not None:
                             failure_reason = branch_breach
                             budget_breached = True
                             break
 
-                        branch_agent = _branch_agent_config(config, stage_branch)
-                        agent_overridden = branch_agent.name != config.agent.name
-                        requested_fork_from = (
-                            base_session_id
-                            if base_session_id is not None and not agent_overridden
-                            else None
-                        )
-                        if agent_overridden and base_session_id is not None:
-                            logger.warning(
-                                "Branch '%s' overrides the agent to '%s'; starting a "
-                                "fresh session instead of forking '%s'.",
-                                stage_branch.name,
-                                branch_agent.name,
-                                base_session_id,
-                            )
-
-                        branch_context = (
-                            f"{context_tag} · {stage_branch.name}"
-                            if context_tag
-                            else stage_branch.name
-                        )
-                        branch_session = await _run_session_loop(
+                        branch_result = await _execute_branch(
                             config=config,
-                            agent_config=branch_agent,
-                            task=_branch_task_resolver(stage_branch, config.task),
-                            checks=_branch_checks(stage_branch),
+                            branch=stage_branch,
                             active_cwd=active_cwd,
                             ui=ui,
                             run_id=run_id,
                             run_usage=run_usage,
                             cumulative_usage=cumulative_usage,
                             turns_used=run_turns_used,
-                            context_tag=branch_context,
+                            context_tag=context_tag,
+                            base_session_id=base_session_id,
                             verbose=verbose,
-                            fork_from=requested_fork_from,
-                            read_only=branch_agent.read_only,
-                            check_env_extra={"FACTORY_BRANCH": stage_branch.name},
                             spill_dir=spill_dir,
                             spawner=spawner,
                             require_clean_worktree_after=require_clean_worktree_after,
                         )
-                        run_turns_used = branch_session.turns_used
-                        check_history.extend(branch_session.check_history)
-                        branch_outcomes.append(
-                            BranchRunOutcome(
-                                name=stage_branch.name,
-                                agent=branch_agent.name,
-                                succeeded=branch_session.succeeded,
-                                attempts_used=branch_session.attempts_used,
-                                title=stage_branch.title,
-                                last_response_text=branch_session.last_response_text,
-                                session_id=branch_session.session_id,
-                                parent_session_id=(
-                                    base_session_id if branch_session.forked else None
-                                ),
-                                forked=branch_session.forked,
-                                failure_reason=branch_session.failure_reason,
-                                turn_transcripts=branch_session.turn_transcripts,
-                                turn_summaries=branch_session.turn_summaries,
-                                turn_condensed=branch_session.turn_condensed,
-                                check_history=branch_session.check_history,
-                                usage=branch_session.usage,
-                                discovered_skills=branch_session.discovered_skills,
-                                used_skills=branch_session.used_skills,
-                            )
-                        )
+                        branch_slots[branch_index] = branch_result.outcome
+                        run_turns_used = branch_result.turns_used
 
-                        if branch_session.budget_breached:
-                            failure_reason = branch_session.failure_reason
+                        if branch_result.budget_breached:
+                            failure_reason = branch_result.outcome.failure_reason
                             budget_breached = True
                             break
+
+                    branch_outcomes, check_history = _assemble_branch_results(
+                        branch_slots
+                    )
 
             succeeded = bool(branch_outcomes) and all(
                 branch_outcome.succeeded for branch_outcome in branch_outcomes
