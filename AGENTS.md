@@ -99,6 +99,7 @@ Before signaling completion, verify:
 - **Keyboard Navigation**: Use `ListView` with `ListItem` widgets instead of `Static` widgets for selectable lists. `Static` widgets don't support keyboard navigation.
 - **Search & Filtering Tool Preference**: Always prefer `rg` over `grep`, `fd` over `find`, and `jq` over ad-hoc `sed`/`awk`/Python for JSON parsing. These tools respect `.gitignore`, avoid vendor noise, and are faster and more precise.
 - **Hygiene & Minor Findings Tracker (`#118`)**: GitHub issue `#118` (*Periodic test & codebase hygiene*) is kept open to collect minor reviewer findings (e.g., test adaptations, deduplication, small follow-ups) instead of opening separate one-off issues.
+- **Splitting `TOO_BIG` Issues into Sub-Issues** *(acp-factory-managed repos)*: When splitting a triaged `TOO_BIG` issue, keep the parent open with `factory:*` labels removed, attach child tickets as native GitHub sub-issues (`addSubIssue` with `GraphQL-Features: sub_issues`), wire native `blockedBy` (`addBlockedBy`) edges for build order, and start feature sub-issues directly at `factory:spec` (or `flow:refactor` + `factory:refactor-plan` for pure refactors) instead of re-running `factory:triage`.
 
 ## 7. Breaking Loops & Isolation
 
