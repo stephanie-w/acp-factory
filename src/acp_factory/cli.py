@@ -1971,6 +1971,19 @@ def stats_cmd(
         )
     console.print(stage_table)
 
+    if agg["skills"]:
+        skills_table = Table(title="Skill Usage")
+        skills_table.add_column("Skill", style="cyan", no_wrap=True)
+        skills_table.add_column("Used / Offered", justify="right")
+        skills_table.add_column("Rate", justify="right", style="green")
+        for row in agg["skills"]:
+            skills_table.add_row(
+                row["skill"],
+                f"{row['used_runs']} / {row['offered_runs']}",
+                f"{round(row['usage_rate'] * 100)}%",
+            )
+        console.print(skills_table)
+
     if agg["slowest_runs"]:
         runs_table = Table(title=f"Top {len(agg['slowest_runs'])} Slowest Runs")
         runs_table.add_column("Run ID", style="dim")

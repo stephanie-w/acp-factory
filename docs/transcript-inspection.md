@@ -25,6 +25,13 @@ Branch slugs are the `dir` values recorded in `run.json["branches"]`, plus
 understand this layout; pass `--branch <slug>` to select one branch, or omit it
 to default to `prime` when present (inspect) or aggregate every branch (stats).
 
+`run.json` records skill adoption with three top-level keys: `skills` (stage
+skills configured explicitly), `discovered_skills` (APM/workspace skills offered
+on the first turn), and `used_skills` (offered skills whose `SKILL.md`,
+directory, or scripts appeared in a tool call's input). Both skill lists are
+sorted and deduplicated, and branched runs union them across `prime` and all
+branches.
+
 ## Pick a File
 
 Set a shell variable to the summary you want to inspect (for example, the newest run's first attempt):
@@ -281,6 +288,12 @@ When the target is a branched run, `acp-factory stats <run-id>` aggregates
 `prime` and every declared branch, adds a `Stats by Branch` table, and tags
 slowest/largest call rows with their branch. Use `--branch <slug>` for a single
 branch and `--attempt <n>` to restrict the aggregate to one attempt.
+
+Across multiple runs (`acp-factory stats --limit N`), `used_skills` and
+`discovered_skills` drive a `Skill Usage` table showing `Used / Offered` and a
+percentage rate per skill; `--json` exposes the same rows under `"skills"`.
+Runs whose `run.json` predates these fields are skipped in the adoption
+denominator.
 
 ```bash
 # Aggregate every branch and attempt

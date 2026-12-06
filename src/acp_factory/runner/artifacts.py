@@ -33,6 +33,8 @@ class RunMetadata:
     session_id: str | None = None
     session_title: str | None = None
     head_sha: str | None = None
+    discovered_skills: tuple[str, ...] = ()
+    used_skills: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -49,6 +51,8 @@ class PrimeArtifacts:
     turn_summaries: list[dict[str, Any]] = field(default_factory=list)
     turn_condensed: list[dict[str, Any]] = field(default_factory=list)
     usage: UsageTotals = field(default_factory=UsageTotals)
+    discovered_skills: list[str] = field(default_factory=list)
+    used_skills: list[str] = field(default_factory=list)
 
 
 @dataclass(frozen=True, slots=True)
@@ -70,6 +74,80 @@ class BranchRunOutcome:
     turn_condensed: list[dict[str, Any]] = field(default_factory=list)
     check_history: list[list[CheckResult]] = field(default_factory=list)
     usage: UsageTotals = field(default_factory=UsageTotals)
+    discovered_skills: list[str] = field(default_factory=list)
+    used_skills: list[str] = field(default_factory=list)
+
+
+def _iter_leaf_strings(value: Any) -> list[str]:
+    """Return every string leaf nested under ``value`` without scanning keys."""
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, dict):
+        return [leaf for child in value.values() for leaf in _iter_leaf_strings(child)]
+    if isinstance(value, (list, tuple)):
+        return [leaf for child in value for leaf in _iter_leaf_strings(child)]
+    return []
+
+
+def _skill_dir_pattern(skill_dir: str, *, allow_dot_slash: bool) -> re.Pattern[str]:
+    """Compile a path-boundary pattern so sibling/prefix paths cannot false-match."""
+    escaped = re.escape(skill_dir)
+    leading = r"(?:^|(?<=[\s'\"=:(\[]))"
+    if allow_dot_slash:
+        leading = r"(?:^|(?<=[\s'\"=:(\[])|(?<=\./))"
+    trailing = r"(?=$|[/\s'\",);\]])"
+    return re.compile(f"{leading}{escaped}{trailing}")
+
+
+def detect_used_skills(
+    skill_paths: Sequence[Path],
+    turn_summaries: Sequence[dict[str, Any]],
+    *,
+    workspace: Path,
+) -> list[str]:
+    """Return sorted, deduplicated names of offered skills referenced by tool calls.
+
+    Only tool-call titles and ``raw_input`` values are inspected. Outputs
+    (``content``/``raw_output``) are excluded because merely listing or searching
+    a skill's files must not count as using it.
+    """
+    ws = workspace.resolve()
+    candidates: list[str] = []
+    for summary in turn_summaries:
+        if not isinstance(summary, dict):
+            continue
+        tool_calls = summary.get("tool_calls") or []
+        if not isinstance(tool_calls, list):
+            continue
+        for tool_call in tool_calls:
+            if not isinstance(tool_call, dict):
+                continue
+            title = tool_call.get("title")
+            if isinstance(title, str):
+                candidates.append(title)
+            candidates.extend(_iter_leaf_strings(tool_call.get("raw_input")))
+    normalized = [candidate.replace("\\", "/") for candidate in candidates]
+
+    matched: set[str] = set()
+    for skill_path in skill_paths:
+        name = skill_path.parent.name
+        if not name or name in matched:
+            continue
+        skill_dir = skill_path.resolve().parent
+        patterns = [_skill_dir_pattern(skill_dir.as_posix(), allow_dot_slash=False)]
+        try:
+            relative = skill_dir.relative_to(ws).as_posix()
+        except ValueError:
+            relative = None
+        if relative:
+            patterns.append(_skill_dir_pattern(relative, allow_dot_slash=True))
+        if any(
+            pattern.search(candidate)
+            for pattern in patterns
+            for candidate in normalized
+        ):
+            matched.add(name)
+    return sorted(matched)
 
 
 def _slugify(name: str) -> str:
@@ -380,6 +458,15 @@ class RunArtifactStore:
             usage = aggregated
         effective_usage = usage or UsageTotals()
 
+        discovered_skills = set(meta.discovered_skills)
+        used_skills = set(meta.used_skills)
+        if prime is not None:
+            discovered_skills.update(prime.discovered_skills)
+            used_skills.update(prime.used_skills)
+        for branch in branch_list:
+            discovered_skills.update(branch.discovered_skills)
+            used_skills.update(branch.used_skills)
+
         run_meta: dict[str, Any] = {
             "run_id": run_id,
             "timestamp": datetime.now(UTC).isoformat(),
@@ -391,6 +478,8 @@ class RunArtifactStore:
             "read_only": config.agent.read_only,
             "persona": config.agent.persona,
             "skills": config.agent.skills,
+            "discovered_skills": sorted(discovered_skills),
+            "used_skills": sorted(used_skills),
             "issue_number": meta.issue_number,
             "issue_title": meta.issue_title,
             "repo_slug": meta.repo_slug,

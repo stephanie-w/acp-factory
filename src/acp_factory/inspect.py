@@ -672,6 +672,7 @@ def compute_runs_stats(
     stage_map: dict[str, dict[str, Any]] = {}
     run_rows: list[dict[str, Any]] = []
     all_calls: list[dict[str, Any]] = []
+    skill_map: dict[str, dict[str, int]] = {}
 
     for rec in records:
         run_id = str(rec.get("run_id") or "-")
@@ -708,6 +709,31 @@ def compute_runs_stats(
             if isinstance(cost, (int, float)) and not isinstance(cost, bool):
                 run_cost = float(cost)
                 total_cost += run_cost
+
+        # Legacy records without a `used_skills` list are excluded from the
+        # adoption denominators so pre-feature runs cannot deflate usage rates.
+        recorded_used = rec.get("used_skills")
+        if isinstance(recorded_used, list):
+            used_in_run = {
+                skill.strip()
+                for skill in recorded_used
+                if isinstance(skill, str) and skill.strip()
+            }
+            offered_in_run = set(used_in_run)
+            for key in ("skills", "discovered_skills"):
+                values = rec.get(key)
+                if isinstance(values, list):
+                    offered_in_run.update(
+                        skill.strip()
+                        for skill in values
+                        if isinstance(skill, str) and skill.strip()
+                    )
+            for skill in offered_in_run:
+                skill_map.setdefault(skill, {"offered_runs": 0, "used_runs": 0})[
+                    "offered_runs"
+                ] += 1
+            for skill in used_in_run:
+                skill_map[skill]["used_runs"] += 1
 
         run_estimated_tokens = 0
         run_dir = next(
@@ -815,6 +841,22 @@ def compute_runs_stats(
     largest_calls = sorted(
         all_calls, key=lambda c: int(c["output_chars"]), reverse=True
     )[:top]
+    skills = [
+        {
+            "skill": skill,
+            "offered_runs": counts["offered_runs"],
+            "used_runs": counts["used_runs"],
+            "usage_rate": round(counts["used_runs"] / counts["offered_runs"], 4),
+        }
+        for skill, counts in sorted(
+            skill_map.items(),
+            key=lambda item: (
+                -item[1]["used_runs"],
+                -item[1]["offered_runs"],
+                item[0],
+            ),
+        )
+    ]
 
     return {
         "total_runs": len(records),
@@ -833,6 +875,7 @@ def compute_runs_stats(
         "telemetry_runs": telemetry_runs,
         "total_cost_usd": round(total_cost, 6),
         "by_stage": by_stage,
+        "skills": skills,
         "slowest_runs": slowest_runs,
         "top_token_runs": top_token_runs,
         "slowest_calls": slowest_calls,

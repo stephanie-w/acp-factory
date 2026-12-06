@@ -1339,3 +1339,122 @@ def test_compute_runs_stats_includes_branched_runs(tmp_path: Path) -> None:
 
     by_stage = {row["stage"]: row for row in combined["by_stage"]}
     assert by_stage["review"]["total_estimated_tokens"] == 56
+
+
+def _write_skill_run(
+    tmp_path: Path,
+    run_id: str,
+    *,
+    skills: Any = None,
+    discovered_skills: Any = None,
+    used_skills: Any = None,
+    include_used: bool = True,
+) -> Path:
+    run_dir = tmp_path / ".factory" / "runs" / run_id
+    run_dir.mkdir(parents=True, exist_ok=True)
+    record: dict[str, Any] = {
+        "run_id": run_id,
+        "timestamp": "2026-11-15T12:00:00+00:00",
+        "stage": "build",
+        "succeeded": True,
+        "attempts_used": 1,
+        "duration_seconds": 1.0,
+    }
+    if skills is not None:
+        record["skills"] = skills
+    if discovered_skills is not None:
+        record["discovered_skills"] = discovered_skills
+    if include_used:
+        record["used_skills"] = used_skills if used_skills is not None else []
+    (run_dir / "run.json").write_text(json.dumps(record), encoding="utf-8")
+    return run_dir
+
+
+def test_compute_runs_stats_skill_usage(tmp_path: Path) -> None:
+    """AC-4: aggregate offered/used counts and skip legacy records without the field."""
+    _write_skill_run(
+        tmp_path,
+        "20261115-120000-one",
+        skills=["spec-writer"],
+        discovered_skills=["html2md"],
+        used_skills=["html2md"],
+    )
+    _write_skill_run(
+        tmp_path,
+        "20261115-130000-two",
+        skills=["spec-writer"],
+        discovered_skills=["html2md"],
+        used_skills=[],
+    )
+    _write_skill_run(
+        tmp_path,
+        "20261115-140000-legacy",
+        skills=["legacy-skill"],
+        include_used=False,
+    )
+    _write_skill_run(
+        tmp_path, "20261115-150000-malformed", used_skills=["", "  ", 7, "html2md"]
+    )
+
+    agg = compute_runs_stats(tmp_path, limit=20)
+
+    assert agg["total_runs"] == 4
+    assert agg["skills"] == [
+        {
+            "skill": "html2md",
+            "offered_runs": 3,
+            "used_runs": 2,
+            "usage_rate": 0.6667,
+        },
+        {
+            "skill": "spec-writer",
+            "offered_runs": 2,
+            "used_runs": 0,
+            "usage_rate": 0.0,
+        },
+    ]
+
+
+def test_cli_stats_skill_table_and_json(tmp_path: Path) -> None:
+    """AC-5: `stats` renders `Skill Usage` and emits `skills` under `--json`."""
+    _write_skill_run(
+        tmp_path,
+        "20261115-120000-one",
+        skills=["spec-writer"],
+        discovered_skills=["html2md"],
+        used_skills=["html2md"],
+    )
+    _write_skill_run(
+        tmp_path,
+        "20261115-130000-two",
+        skills=["spec-writer"],
+        discovered_skills=["html2md"],
+        used_skills=[],
+    )
+    runner = CliRunner()
+
+    res_json = runner.invoke(app, ["stats", "--workspace", str(tmp_path), "--json"])
+    assert res_json.exit_code == 0, res_json.output
+    payload = json.loads(res_json.stdout)
+    assert payload["skills"][0] == {
+        "skill": "html2md",
+        "offered_runs": 2,
+        "used_runs": 1,
+        "usage_rate": 0.5,
+    }
+
+    res_table = runner.invoke(app, ["stats", "--workspace", str(tmp_path)])
+    assert res_table.exit_code == 0, res_table.output
+    assert "Skill Usage" in res_table.stdout
+    assert "html2md" in res_table.stdout
+    assert "1 / 2" in res_table.stdout
+    assert "50%" in res_table.stdout
+
+
+def test_cli_stats_omits_skill_table_without_skill_runs(tmp_path: Path) -> None:
+    """AC-5: no `Skill Usage` table when no run in the window records skills."""
+    _write_skill_run(tmp_path, "20261115-120000-legacy", include_used=False)
+
+    res = CliRunner().invoke(app, ["stats", "--workspace", str(tmp_path)])
+    assert res.exit_code == 0, res.output
+    assert "Skill Usage" not in res.stdout
