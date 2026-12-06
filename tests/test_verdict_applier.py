@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import ast
+import json
+from io import StringIO
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from rich.console import Console
 
 from acp_factory.acp.events import UsageTotals
 from acp_factory.config import FactoryConfig, FlowConfig, TransitionConfig
@@ -714,3 +717,275 @@ def test_extracted_modules_do_not_import_loop(module_name: str) -> None:
     assert "loop" not in imported_modules
     assert "acp_factory.runner.loop" not in imported_modules
     assert not any(module.endswith(".loop") for module in imported_modules)
+
+
+def _write_issue_runs(runs_dir: Path, issue_number: int) -> None:
+    """Write two lifecycle run records for the issue, newest first on disk."""
+    runs_dir.mkdir(parents=True, exist_ok=True)
+    for run_id, stage, timestamp, tokens in (
+        ("build-run", "build", "2026-11-13T10:00:00+00:00", 100),
+        ("review-run", "review", "2026-11-13T11:00:00+00:00", 200),
+    ):
+        run_dir = runs_dir / run_id
+        run_dir.mkdir()
+        payload = {
+            "run_id": run_id,
+            "timestamp": timestamp,
+            "stage": stage,
+            "issue_number": issue_number,
+            "attempts_used": 1,
+            "duration_seconds": 2.0,
+            "usage": {
+                "total_turns": 1,
+                "total_tokens": tokens,
+                "total_cost_usd": 0.001,
+                "telemetry_available": True,
+            },
+            "used_skills": ["tdd-builder"],
+        }
+        (run_dir / "run.json").write_text(json.dumps(payload), encoding="utf-8")
+
+
+async def test_orchestrator_stage_history_lifecycle_summary(
+    tmp_path: Path,
+) -> None:
+    """AC-2: live done renders per-stage lifecycle stats from local history."""
+    task = TaskContext(issue_number=9, title="Cleanup", labels=[LABEL_BUILD])
+    fake = _FakeGitHubAdapter(task)
+    buffer = StringIO()
+    display = FactoryDisplay(Console(file=buffer, width=200, highlight=False))
+    runs_dir = tmp_path / "runs"
+    _write_issue_runs(runs_dir, issue_number=9)
+
+    with patch(
+        "acp_factory.runner.worktree.WorktreeManager.remove_issue_worktree",
+        new=AsyncMock(return_value=True),
+    ) as mock_remove:
+        outcome = await apply_orchestrator_stage(
+            task=task,
+            stage="done",
+            flow=FactoryConfig().get_flow("pr"),
+            workspace=tmp_path,
+            issue_number=9,
+            repo_slug=None,
+            repo_label=tmp_path.name,
+            dry_run=False,
+            runs_dir=runs_dir,
+            display=display,
+            github=fake,
+        )
+
+    output = buffer.getvalue()
+    assert outcome.succeeded is True
+    mock_remove.assert_awaited_once_with(tmp_path, 9)
+    assert fake.transitions == [LABEL_COMPLETED]
+    assert fake.fetched == []
+    assert "Issue #9 Lifecycle Summary" in output
+    assert "build" in output
+    assert "review" in output
+    assert "Total" in output
+    assert "300" in output
+    assert "$0.0020" in output
+    assert "tdd-builder" in output
+
+
+async def test_orchestrator_stage_meta_fallback(tmp_path: Path) -> None:
+    """AC-3: done falls back to factory meta totals when local history is absent."""
+    task = TaskContext(
+        issue_number=11,
+        title="Cleanup",
+        labels=[LABEL_BUILD],
+        factory_block="<!-- factory:meta tokens=1234 cost=0.0567 turns=7 -->",
+    )
+    fake = _FakeGitHubAdapter(task)
+    buffer = StringIO()
+    display = FactoryDisplay(Console(file=buffer, width=200, highlight=False))
+
+    with patch(
+        "acp_factory.runner.worktree.WorktreeManager.remove_issue_worktree",
+        new=AsyncMock(return_value=True),
+    ):
+        outcome = await apply_orchestrator_stage(
+            task=task,
+            stage="done",
+            flow=FactoryConfig().get_flow("pr"),
+            workspace=tmp_path,
+            issue_number=11,
+            repo_slug=None,
+            repo_label=tmp_path.name,
+            dry_run=False,
+            runs_dir=tmp_path / "runs",
+            display=display,
+            github=fake,
+        )
+
+    output = buffer.getvalue()
+    assert outcome.succeeded is True
+    assert fake.transitions == [LABEL_COMPLETED]
+    assert "Issue #11 Lifecycle Summary (from issue metadata)" in output
+    assert "1,234" in output
+    assert "$0.0567" in output
+
+
+async def test_orchestrator_stage_no_history_no_meta_omits_summary(
+    tmp_path: Path,
+) -> None:
+    """AC-3: no local history and no meta counters omit the lifecycle summary."""
+    task = TaskContext(issue_number=12, title="Cleanup", labels=[LABEL_BUILD])
+    fake = _FakeGitHubAdapter(task)
+    buffer = StringIO()
+    display = FactoryDisplay(Console(file=buffer, width=200, highlight=False))
+
+    with patch(
+        "acp_factory.runner.worktree.WorktreeManager.remove_issue_worktree",
+        new=AsyncMock(return_value=True),
+    ):
+        outcome = await apply_orchestrator_stage(
+            task=task,
+            stage="done",
+            flow=FactoryConfig().get_flow("pr"),
+            workspace=tmp_path,
+            issue_number=12,
+            repo_slug=None,
+            repo_label=tmp_path.name,
+            dry_run=False,
+            runs_dir=tmp_path / "runs",
+            display=display,
+            github=fake,
+        )
+
+    output = buffer.getvalue()
+    assert outcome.succeeded is True
+    assert fake.transitions == [LABEL_COMPLETED]
+    assert "Lifecycle Summary" not in output
+
+
+async def test_orchestrator_stage_corrupt_run_json_still_succeeds(
+    tmp_path: Path,
+) -> None:
+    """AC-4: corrupt run.json files never fail done and still use meta fallback."""
+    task = TaskContext(
+        issue_number=13,
+        title="Cleanup",
+        labels=[LABEL_BUILD],
+        factory_block="<!-- factory:meta tokens=99 cost=0.01 turns=3 -->",
+    )
+    fake = _FakeGitHubAdapter(task)
+    buffer = StringIO()
+    display = FactoryDisplay(Console(file=buffer, width=200, highlight=False))
+    runs_dir = tmp_path / "runs"
+    bad_run = runs_dir / "broken"
+    bad_run.mkdir(parents=True)
+    (bad_run / "run.json").write_text("{not valid json", encoding="utf-8")
+
+    with patch(
+        "acp_factory.runner.worktree.WorktreeManager.remove_issue_worktree",
+        new=AsyncMock(return_value=True),
+    ) as mock_remove:
+        outcome = await apply_orchestrator_stage(
+            task=task,
+            stage="done",
+            flow=FactoryConfig().get_flow("pr"),
+            workspace=tmp_path,
+            issue_number=13,
+            repo_slug=None,
+            repo_label=tmp_path.name,
+            dry_run=False,
+            runs_dir=runs_dir,
+            display=display,
+            github=fake,
+        )
+
+    output = buffer.getvalue()
+    assert outcome.succeeded is True
+    assert outcome.exit_code == 0
+    mock_remove.assert_awaited_once_with(tmp_path, 13)
+    assert fake.transitions == [LABEL_COMPLETED]
+    assert "Issue #13 Lifecycle Summary (from issue metadata)" in output
+    assert "99" in output
+
+
+async def test_orchestrator_stage_history_read_failure_never_fails_done(
+    tmp_path: Path,
+) -> None:
+    """AC-4: list_run_history errors are logged and fall back to meta totals."""
+    task = TaskContext(
+        issue_number=14,
+        title="Cleanup",
+        labels=[LABEL_BUILD],
+        factory_block="<!-- factory:meta tokens=55 cost=0.02 turns=4 -->",
+    )
+    fake = _FakeGitHubAdapter(task)
+    buffer = StringIO()
+    display = FactoryDisplay(Console(file=buffer, width=200, highlight=False))
+
+    with (
+        patch(
+            "acp_factory.runner.worktree.WorktreeManager.remove_issue_worktree",
+            new=AsyncMock(return_value=True),
+        ) as mock_remove,
+        patch(
+            "acp_factory.runner.verdict_applier.list_run_history",
+            side_effect=PermissionError("denied"),
+        ),
+    ):
+        outcome = await apply_orchestrator_stage(
+            task=task,
+            stage="done",
+            flow=FactoryConfig().get_flow("pr"),
+            workspace=tmp_path,
+            issue_number=14,
+            repo_slug=None,
+            repo_label=tmp_path.name,
+            dry_run=False,
+            runs_dir=tmp_path / "runs",
+            display=display,
+            github=fake,
+        )
+
+    output = buffer.getvalue()
+    assert outcome.succeeded is True
+    assert outcome.exit_code == 0
+    mock_remove.assert_awaited_once_with(tmp_path, 14)
+    assert fake.transitions == [LABEL_COMPLETED]
+    assert "Issue #14 Lifecycle Summary (from issue metadata)" in output
+
+
+async def test_orchestrator_stage_dry_run_skips_lifecycle_summary(
+    tmp_path: Path,
+) -> None:
+    """AC-5: dry-run keeps its plan-only behavior and never reads history."""
+    task = TaskContext(issue_number=15, title="Cleanup", labels=[LABEL_BUILD])
+    fake = _FakeGitHubAdapter(task)
+    buffer = StringIO()
+    display = FactoryDisplay(Console(file=buffer, width=200, highlight=False))
+
+    with (
+        patch(
+            "acp_factory.runner.worktree.WorktreeManager.remove_issue_worktree",
+            new=AsyncMock(return_value=True),
+        ) as mock_remove,
+        patch(
+            "acp_factory.runner.verdict_applier.list_run_history",
+            side_effect=AssertionError("dry-run must not read history"),
+        ),
+    ):
+        outcome = await apply_orchestrator_stage(
+            task=task,
+            stage="done",
+            flow=FactoryConfig().get_flow("pr"),
+            workspace=tmp_path,
+            issue_number=15,
+            repo_slug=None,
+            repo_label=tmp_path.name,
+            dry_run=True,
+            runs_dir=tmp_path / "runs",
+            display=display,
+            github=fake,
+        )
+
+    output = buffer.getvalue()
+    assert outcome.dry_run_plan is not None
+    assert fake.transitions == []
+    mock_remove.assert_not_awaited()
+    assert "Lifecycle Summary" not in output

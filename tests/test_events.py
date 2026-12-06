@@ -7,7 +7,7 @@ import os
 from io import StringIO
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, cast
+from typing import Any, Literal, cast
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -30,6 +30,7 @@ from acp_factory.config import (
     StageConfig,
     resolve_runs_dir,
 )
+from acp_factory.history import IssueLifecycleSummary, StageLifecycleStats
 from acp_factory.runner import RunArtifactStore, RunMetadata
 from acp_factory.runner.artifacts import detect_used_skills
 from acp_factory.runner.loop import run_branch_review, run_issue_stage
@@ -1897,3 +1898,87 @@ def test_persist_early_exit_records_empty_skill_lists(tmp_path: Path) -> None:
     data = json.loads((run_dir / "run.json").read_text(encoding="utf-8"))
     assert data["discovered_skills"] == []
     assert data["used_skills"] == []
+
+
+def _lifecycle_summary(
+    *,
+    source: Literal["history", "meta"] = "history",
+    used_skills: tuple[str, ...] = (),
+    telemetry_available: bool = True,
+) -> IssueLifecycleSummary:
+    stages = (
+        StageLifecycleStats(
+            stage="build",
+            runs=2,
+            attempts=3,
+            duration_seconds=6.5,
+            turns=4,
+            tokens=1234,
+            cost_usd=0.0123,
+            telemetry_available=telemetry_available,
+            used_skills=("tdd-builder", "reviewer") if used_skills else (),
+        ),
+    )
+    return IssueLifecycleSummary(
+        issue_number=42,
+        source=source,
+        stages=stages if source == "history" else (),
+        total_runs=2,
+        total_attempts=3,
+        total_duration_seconds=6.5,
+        total_turns=4,
+        total_tokens=1234,
+        total_cost_usd=0.0123,
+        telemetry_available=telemetry_available,
+        used_skills=used_skills,
+    )
+
+
+def test_show_issue_lifecycle_summary_history_with_skills_and_telemetry() -> None:
+    """AC-6: history summaries render stage rows, totals, and recorded skills."""
+    buffer = StringIO()
+    display = FactoryDisplay(Console(file=buffer, width=200, highlight=False))
+
+    display.show_issue_lifecycle_summary(
+        _lifecycle_summary(used_skills=("tdd-builder", "reviewer"))
+    )
+
+    output = buffer.getvalue()
+    assert "Issue #42 Lifecycle Summary" in output
+    assert "build" in output
+    assert "Total" in output
+    assert "6.5s" in output
+    assert "1,234" in output
+    assert "$0.0123" in output
+    assert "tdd-builder, reviewer" in output
+    assert "Skills" in output
+
+
+def test_show_issue_lifecycle_summary_history_without_skills_or_telemetry() -> None:
+    """AC-6: history summaries omit the skills column and mask missing telemetry."""
+    buffer = StringIO()
+    display = FactoryDisplay(Console(file=buffer, width=200, highlight=False))
+
+    display.show_issue_lifecycle_summary(_lifecycle_summary(telemetry_available=False))
+
+    output = buffer.getvalue()
+    assert "Issue #42 Lifecycle Summary" in output
+    assert "Skills" not in output
+    assert "1,234" not in output
+    assert "$0.0123" not in output
+    assert "6.5s" in output
+
+
+def test_show_issue_lifecycle_summary_meta_fallback() -> None:
+    """AC-6: meta-only summaries render a compact panel with a fallback note."""
+    buffer = StringIO()
+    display = FactoryDisplay(Console(file=buffer, width=200, highlight=False))
+
+    display.show_issue_lifecycle_summary(_lifecycle_summary(source="meta"))
+
+    output = buffer.getvalue()
+    assert "Issue #42 Lifecycle Summary (from issue metadata)" in output
+    assert "Turns" in output
+    assert "1,234" in output
+    assert "$0.0123" in output
+    assert "Local run history was unavailable" in output

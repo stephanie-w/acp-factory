@@ -15,6 +15,7 @@ from rich.text import Text
 if TYPE_CHECKING:
     from ..config import FactoryConfig
     from ..github import DryRunPlan
+    from ..history import IssueLifecycleSummary
     from ..runner.checks import CheckResult
 
 
@@ -215,6 +216,95 @@ class FactoryDisplay:
             else "[bold red]Factory Run Failed[/bold red]"
         )
         self.console.print(Panel(grid, title=title, border_style=border, expand=False))
+
+    def show_issue_lifecycle_summary(self, summary: IssueLifecycleSummary) -> None:
+        """Render per-stage and cumulative issue lifecycle statistics."""
+        self.console.print()
+        if summary.source == "meta":
+            grid = Table.grid(padding=(0, 2))
+            grid.add_column(style="bold", justify="right")
+            grid.add_column()
+            grid.add_row("Turns:", str(summary.total_turns))
+            grid.add_row(
+                "Tokens:",
+                f"{summary.total_tokens:,}" if summary.telemetry_available else "-",
+            )
+            grid.add_row(
+                "Cost:",
+                f"${summary.total_cost_usd:.4f}"
+                if summary.telemetry_available
+                else "-",
+            )
+            grid.add_row(
+                "Note:",
+                "[dim]Local run history was unavailable; totals come from issue metadata.[/dim]",
+            )
+            self.console.print(
+                Panel(
+                    grid,
+                    title=(
+                        f"[bold cyan]Issue #{summary.issue_number} Lifecycle Summary "
+                        "(from issue metadata)[/bold cyan]"
+                    ),
+                    border_style="cyan",
+                    expand=False,
+                )
+            )
+            return
+
+        show_skills = bool(summary.used_skills)
+        table = Table(
+            title=f"[bold]Issue #{summary.issue_number} Lifecycle Summary[/bold]",
+            header_style="bold cyan",
+        )
+        table.add_column("Stage")
+        table.add_column("Runs", justify="right")
+        table.add_column("Attempts", justify="right")
+        table.add_column("Duration", justify="right")
+        table.add_column("Turns", justify="right")
+        table.add_column("Tokens", justify="right")
+        table.add_column("Cost", justify="right")
+        if show_skills:
+            table.add_column("Skills")
+
+        last_index = len(summary.stages) - 1
+        for index, stage in enumerate(summary.stages):
+            tokens_cell = f"{stage.tokens:,}" if stage.telemetry_available else "-"
+            cost_cell = f"${stage.cost_usd:.4f}" if stage.telemetry_available else "-"
+            row = [
+                stage.stage,
+                str(stage.runs),
+                str(stage.attempts),
+                f"{stage.duration_seconds:.1f}s",
+                str(stage.turns),
+                tokens_cell,
+                cost_cell,
+            ]
+            if show_skills:
+                row.append(", ".join(stage.used_skills) or "-")
+            table.add_row(*row, end_section=index == last_index)
+
+        total_row = [
+            "[bold]Total[/bold]",
+            f"[bold]{summary.total_runs}[/bold]",
+            f"[bold]{summary.total_attempts}[/bold]",
+            f"[bold]{summary.total_duration_seconds:.1f}s[/bold]",
+            f"[bold]{summary.total_turns}[/bold]",
+            (
+                f"[bold]{summary.total_tokens:,}[/bold]"
+                if summary.telemetry_available
+                else "[bold]-[/bold]"
+            ),
+            (
+                f"[bold]${summary.total_cost_usd:.4f}[/bold]"
+                if summary.telemetry_available
+                else "[bold]-[/bold]"
+            ),
+        ]
+        if show_skills:
+            total_row.append(f"[bold]{', '.join(summary.used_skills)}[/bold]")
+        table.add_row(*total_row)
+        self.console.print(table)
 
     def show_dry_run_plan(self, plan: DryRunPlan) -> None:
         """Render the generated Issue/PR Body preview and manual `gh` commands in --dry-run mode."""
