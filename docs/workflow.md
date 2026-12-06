@@ -183,11 +183,11 @@ Each `[stages.<name>]` section accepts the following stage-specific overrides:
 | `revision_brief` | bool or null | built-in default | Inject an incremental revision brief when updating an existing factory block with new human comments. |
 | `orchestrator_only` | bool or null | built-in default | Execute the stage's transition action directly without spawning an ACP agent (e.g. `done` → `cleanup_worktree`). |
 | `branches` | list | `[]` | Declarative forked sub-branches (e.g. `code-reviewer`, `security-auditor`, `policy-auditor`) declared as `[[stages.<name>.branches]]` (TOML) or `stages.<name>.branches` (YAML). See below. |
-| `branch_concurrency` | int ≥ 1 | `1` | Maximum number of stage branches executed concurrently. Values greater than `1` require `read_only = true` (or `[agent].read_only = true`) because branches share the stage worktree; concurrent writable branches are rejected at resolution time. Default `1` preserves sequential execution. Runtime parallel execution is wired in a follow-up change. |
+| `branch_concurrency` | int ≥ 1 | `1` | Maximum number of stage branches executed concurrently. Values greater than `1` require `read_only = true` (or `[agent].read_only = true`) because branches share the stage worktree; concurrent writable branches are rejected at resolution time. Default `1` preserves the existing sequential live streaming output. When greater than `1`, concurrent branches emit isolated `[branch-name]` output (a compact Rich `Live` status table on TTYs, atomic prefixed lines otherwise) and declared-order post-run summaries so streams cannot interleave. |
 
 #### Stage Branches (`StageBranchConfig`)
 
-A stage may declare any number of named branches. Each branch inherits the resolved stage agent and prompt, then applies its own overrides. The bundled `[stages.review]` uses a short read-only prime turn followed by two sequential branches:
+A stage may declare any number of named branches. Each branch inherits the resolved stage agent and prompt, then applies its own overrides. The bundled `[stages.review]` uses a short read-only prime turn followed by two branches (executed concurrently when `branch_concurrency = 2`):
 
 ```toml
 [stages.review]
@@ -239,7 +239,7 @@ checks = ["validate-review"]
 
 In fleet runs (`resolve_repo_stage`), a target repository may overlay branches by `name`: central governance (`persona`, `prompt`, `agent`, `model`, `thought_level`, `timeout`, and `branch_concurrency`) is preserved while repo `skills`/`instructions` are appended and repo `checks` replace the branch check list. Repo-only branch names are appended as new branches; a repo-only stage adopts its own `branch_concurrency`.
 
-When `branches` is configured, the runner now executes a single read-only **prime** turn to establish shared task context, captures its session ID, and then runs each branch **sequentially** via `session/fork` (using each branch's own persona, skills, instructions, prompt, checks, retries, and `FACTORY_BRANCH` check environment). If the agent does not advertise `session/fork`, or a branch overrides `agent` to a different binary, the runner logs a warning and falls back to a fresh session while preserving the `## Task Context` section. The bundled review stage, standalone `acp-factory review`, and the workspace `.factory/config.toml` all use this prime + `code-reviewer` + `security-auditor` layout by default.
+When `branches` is configured, the runner now executes a single read-only **prime** turn to establish shared task context, captures its session ID, and then runs each branch via `session/fork` (using each branch's own persona, skills, instructions, prompt, checks, retries, and `FACTORY_BRANCH` check environment), bounded by `branch_concurrency`. With `branch_concurrency = 1` branches run sequentially and keep the existing live streaming output; read-only branches may run concurrently, emitting isolated `[branch-name]` progress lines (with a Rich `Live` status table on TTYs) and declared-order post-run summaries so concurrent streams cannot interleave. If the agent does not advertise `session/fork`, or a branch overrides `agent` to a different binary, the runner logs a warning and falls back to a fresh session while preserving the `## Task Context` section. The bundled review stage, standalone `acp-factory review`, and the workspace `.factory/config.toml` all use this prime + `code-reviewer` + `security-auditor` layout by default.
 
 #### Multi-Branch Verdict Aggregation & Headed Reports
 

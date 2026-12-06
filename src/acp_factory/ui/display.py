@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from contextlib import AbstractContextManager, nullcontext
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from rich.console import Console
+from rich.live import Live
+from rich.markup import escape
 from rich.panel import Panel
 from rich.rule import Rule
 from rich.table import Table
@@ -16,6 +20,7 @@ if TYPE_CHECKING:
     from ..config import FactoryConfig
     from ..github import DryRunPlan
     from ..history import IssueLifecycleSummary
+    from ..runner.artifacts import BranchRunOutcome
     from ..runner.checks import CheckResult
 
 
@@ -356,6 +361,12 @@ class FactoryDisplay:
             )
         )
 
+    def concurrent_branches(
+        self, branch_names: Sequence[str]
+    ) -> ConcurrentBranchDisplay:
+        """Coordinate isolated display output for concurrently running branches."""
+        return ConcurrentBranchDisplay(self, branch_names)
+
     def agent_turn_status(
         self,
         *,
@@ -373,6 +384,7 @@ class FactoryDisplay:
         *,
         max_lines: int = 12,
         max_chars: int = 800,
+        title: str | None = None,
     ) -> None:
         """Render a compact truncated preview of the agent response for quiet mode."""
         stripped = response_text.strip()
@@ -396,8 +408,250 @@ class FactoryDisplay:
         self.console.print(
             Panel(
                 Text(preview),
-                title="[dim]Agent Response (truncated)[/dim]",
+                title=title or "[dim]Agent Response (truncated)[/dim]",
                 border_style="dim",
                 expand=False,
             )
         )
+
+    def show_branch_summaries(self, outcomes: Sequence[BranchRunOutcome]) -> None:
+        """Render declared-order status summaries and response previews after a run."""
+        if not outcomes:
+            return
+
+        self.console.print()
+        for outcome in outcomes:
+            prefix = escape(f"[{outcome.name}]")
+            attempts = (
+                f"{outcome.attempts_used} attempt"
+                f"{'' if outcome.attempts_used == 1 else 's'}"
+            )
+            if outcome.succeeded:
+                line = f"[bold green]{prefix} ✓ passed[/bold green] ({attempts})"
+            else:
+                line = f"[bold red]{prefix} ✗ failed[/bold red] ({attempts})"
+            if outcome.failure_reason:
+                line += f": {escape(outcome.failure_reason)}"
+            self.console.print(line)
+
+            if not outcome.succeeded and outcome.check_history:
+                for result in outcome.check_history[-1]:
+                    if not result.passed:
+                        self.show_check_result(result)
+
+            if outcome.last_response_text.strip():
+                self.show_response_preview(
+                    outcome.last_response_text,
+                    title=(f"[dim]{escape(outcome.name)} — Response (truncated)[/dim]"),
+                )
+
+
+@dataclass
+class _BranchState:
+    """Mutable status of one branch in the concurrent display table."""
+
+    name: str
+    status: str = "pending"
+    attempt: int = 0
+    max_attempts: int = 0
+    detail: str = ""
+
+
+class ConcurrentBranchDisplay:
+    """Coordinate non-interleaved output for concurrently executing branches.
+
+    Atomic ``[branch-name]`` lines are emitted for every state change. On an
+    interactive terminal a single Rich ``Live`` table shows declared-order branch
+    status; non-TTY output falls back to plain prefixed lines without cursor
+    control sequences.
+    """
+
+    def __init__(self, display: FactoryDisplay, branch_names: Sequence[str]) -> None:
+        self.console = display.console
+        self._states = [_BranchState(name=name) for name in branch_names]
+        self._state_by_name = {state.name: state for state in self._states}
+        self._live: Live | None = None
+
+    def __enter__(self) -> ConcurrentBranchDisplay:
+        if self.console.is_terminal and not self.console.is_dumb_terminal:
+            self._live = Live(
+                self._render_table(),
+                console=self.console,
+                refresh_per_second=4,
+                transient=False,
+            )
+            self._live.start()
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        traceback: Any,
+    ) -> None:
+        try:
+            if exc_type is None:
+                for state in self._states:
+                    if state.status in {"pending", "running", "checking"}:
+                        state.status = "skipped"
+                self._refresh()
+        finally:
+            if self._live is not None:
+                self._live.stop()
+                self._live = None
+
+    def for_branch(self, branch_name: str) -> FactoryDisplay:
+        """Return a quiet, branch-scoped display that emits atomic event lines."""
+        if branch_name not in self._state_by_name:
+            raise ValueError(
+                f"Branch '{branch_name}' was not declared for concurrent display."
+            )
+        return _BranchDisplay(self, branch_name)
+
+    def mark_completed(self, outcome: BranchRunOutcome) -> None:
+        """Record a finished branch and emit its final atomic status line."""
+        state = self._state_by_name.get(outcome.name)
+        if state is None:
+            raise ValueError(
+                f"Branch '{outcome.name}' was not declared for concurrent display."
+            )
+
+        state.status = "passed" if outcome.succeeded else "failed"
+        state.attempt = outcome.attempts_used
+        state.max_attempts = max(state.max_attempts, outcome.attempts_used)
+
+        prefix = escape(f"[{outcome.name}]")
+        attempts = (
+            f"{outcome.attempts_used} attempt"
+            f"{'' if outcome.attempts_used == 1 else 's'}"
+        )
+        if outcome.succeeded:
+            line = f"[bold green]{prefix} ✓ passed[/bold green] ({attempts})"
+        else:
+            line = f"[bold red]{prefix} ✗ failed[/bold red] ({attempts})"
+        if outcome.failure_reason:
+            state.detail = outcome.failure_reason
+            line += f": {escape(outcome.failure_reason)}"
+
+        self._emit(line)
+        self._refresh()
+
+    def _record_attempt(
+        self, branch_name: str, attempt: int, max_attempts: int
+    ) -> None:
+        state = self._state_by_name[branch_name]
+        state.status = "running"
+        state.attempt = attempt
+        state.max_attempts = max_attempts
+        state.detail = f"attempt {attempt}/{max_attempts}"
+
+    def _record_checking(self, branch_name: str, detail: str) -> None:
+        state = self._state_by_name[branch_name]
+        state.status = "checking"
+        state.detail = detail
+
+    def _emit(self, line: str) -> None:
+        console = self._live.console if self._live is not None else self.console
+        console.print(line)
+
+    def _refresh(self) -> None:
+        if self._live is not None:
+            self._live.update(self._render_table(), refresh=True)
+
+    def _render_table(self) -> Table:
+        table = Table(
+            title="[bold]Stage Branches[/bold]",
+            header_style="bold cyan",
+            expand=False,
+        )
+        table.add_column("Branch", no_wrap=True)
+        table.add_column("Status")
+        table.add_column("Attempt", justify="right")
+        table.add_column("Detail", overflow="fold")
+        for state in self._states:
+            attempt = (
+                f"{state.attempt}/{state.max_attempts}" if state.max_attempts else "-"
+            )
+            table.add_row(
+                escape(state.name),
+                state.status,
+                attempt,
+                escape(state.detail),
+            )
+        return table
+
+
+class _BranchDisplay(FactoryDisplay):
+    """Branch-scoped display that never writes multi-line panels mid-flight.
+
+    Runs quiet so the shared ACP client suppresses token streaming, and always
+    uses a null-status context so concurrent branches cannot nest Rich ``Live``
+    spinners on the same console.
+    """
+
+    def __init__(self, coordinator: ConcurrentBranchDisplay, branch_name: str) -> None:
+        super().__init__(custom_console=coordinator.console, quiet=True)
+        self._coordinator = coordinator
+        self._branch_name = branch_name
+
+    @property
+    def _prefix(self) -> str:
+        return escape(f"[{self._branch_name}]")
+
+    def agent_turn_status(
+        self,
+        *,
+        enabled: bool = True,
+        message: str = "Running agent turn...",
+    ) -> AbstractContextManager[Any]:
+        """Never nest a Rich status spinner inside concurrent branch execution."""
+        return nullcontext()
+
+    def show_attempt_banner(
+        self,
+        attempt: int,
+        max_attempts: int,
+        context: str | None = None,
+    ) -> None:
+        """Emit one atomic attempt-start line for this branch."""
+        self._coordinator._record_attempt(self._branch_name, attempt, max_attempts)
+        self._coordinator._emit(
+            f"{self._prefix} attempt {attempt}/{max_attempts} started"
+        )
+        self._coordinator._refresh()
+
+    def show_phase_banner(self, title: str, style: str = "cyan") -> None:
+        """Emit one atomic phase/check line for this branch."""
+        self._coordinator._record_checking(self._branch_name, title)
+        self._coordinator._emit(f"{self._prefix} {escape(title)}")
+        self._coordinator._refresh()
+
+    def show_check_result(self, result: CheckResult) -> None:
+        """Emit a one-line check result without a multi-line failure panel."""
+        kind = "review" if result.check_type == "prompt" else "cmd"
+        self._coordinator._record_checking(self._branch_name, result.name)
+        if result.passed:
+            line = (
+                f"{self._prefix} [bold green]✓ PASS[/bold green] "
+                f"{escape(f'[{kind}]')} [bold]{escape(result.name)}[/bold] "
+                f"[dim]({result.duration_seconds:.2f}s)[/dim]"
+            )
+        else:
+            line = (
+                f"{self._prefix} [bold red]✗ FAIL[/bold red] "
+                f"{escape(f'[{kind}]')} [bold]{escape(result.name)}[/bold] "
+                f"[dim](exit={result.exit_code}, "
+                f"{result.duration_seconds:.2f}s)[/dim]"
+            )
+        self._coordinator._emit(line)
+        self._coordinator._refresh()
+
+    def show_response_preview(
+        self,
+        response_text: str,
+        *,
+        max_lines: int = 12,
+        max_chars: int = 800,
+        title: str | None = None,
+    ) -> None:
+        """Defer response previews to the declared-order post-run summaries."""

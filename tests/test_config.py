@@ -351,7 +351,7 @@ def test_scaffolded_config_files_come_from_bundled_templates(tmp_path: Path) -> 
     # template content drift that would silently change `init` output.
     expected_sha256 = {
         "factory.yaml": "e8aac907dbc7b310bb9bad1562021e439bda21712c5b266686328a07da576c3f",
-        ".factory/config.toml": "e9e0908d94424f069726eb6a39c3de681cedc66f95cf4a86d7e30a739f2b53c2",
+        ".factory/config.toml": "cd94a03de4566133a70d3a67e447ff8e06365a1cad64fd96d87a399e180063e3",
         "apm.yml": "95140312db2d7109299f321c36662e74b322085d784d549b60d251b673b6f1ce",
     }
     for relative_path, expected_digest in expected_sha256.items():
@@ -497,7 +497,7 @@ def test_copied_template_resolves_bundled_resources_without_local_overrides(
 
 
 @pytest.mark.parametrize("config_source", ["bundled", "workspace"])
-def test_review_stage_declares_prime_and_sequential_branches(
+def test_review_stage_declares_prime_branches_and_branch_concurrency(
     config_source: str, tmp_path: Path
 ) -> None:
     """AC-3: bundled and workspace review configs share the prime + branch layout."""
@@ -521,6 +521,9 @@ def test_review_stage_declares_prime_and_sequential_branches(
         "code-reviewer",
         "security-auditor",
     ]
+    # The workspace opts review into concurrency; the bundled template documents
+    # the knob but stays sequential by default.
+    assert resolved.branch_concurrency == (2 if config_source == "workspace" else 1)
 
     code_reviewer, security_auditor = resolved.branches
     assert code_reviewer.persona == "agents/reviewer.agent.md"

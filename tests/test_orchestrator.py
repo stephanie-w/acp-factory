@@ -6,10 +6,14 @@ import ast
 import asyncio
 import json
 import logging
+from collections.abc import Sequence
+from contextlib import nullcontext
+from io import StringIO
 from pathlib import Path
 from typing import Any
 
 import pytest
+from rich.console import Console
 
 from acp_factory.acp.client import TurnResult
 from acp_factory.acp.events import TurnSummary, UsageTotals
@@ -428,9 +432,12 @@ def _fake_loop_client(
     usage: dict[str, Any],
     barrier: asyncio.Event | None = None,
     counter: list[int] | None = None,
+    captured: list[dict[str, Any]] | None = None,
 ) -> type:
     class FakeLoopClient:
         def __init__(self, **kwargs: Any) -> None:
+            if captured is not None:
+                captured.append(kwargs)
             self.kwargs = kwargs
             self.session_id = "fake-session"
             self.forked = False
@@ -482,6 +489,148 @@ def _fake_loop_client(
             )
 
     return FakeLoopClient
+
+
+async def test_concurrent_display_isolates_branch_streams(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """AC-1: each branch gets a quiet, isolated display and a null status spinner."""
+    branches = [
+        StageBranchConfig(name="branch-1", prompt="Review one."),
+        StageBranchConfig(name="branch-2", prompt="Review two."),
+    ]
+    cfg = _concurrent_branch_config(*branches, concurrency=2)
+    branch_uis: dict[str, FactoryDisplay] = {}
+
+    async def handler(name: str, kwargs: dict[str, Any]) -> _SessionLoopOutcome:
+        branch_ui = kwargs["ui"]
+        branch_uis[name] = branch_ui
+        status = branch_ui.agent_turn_status(enabled=True)
+        assert isinstance(status, nullcontext)
+        with status:
+            await asyncio.sleep(0)
+        branch_ui.show_attempt_banner(1, 1)
+        branch_ui.show_check_result(_check_result(f"check-{name}"))
+        return _branch_session_outcome(name)
+
+    _install_branch_session_loop(monkeypatch, handler)
+
+    buffer = StringIO()
+    parent = FactoryDisplay(Console(file=buffer, width=200), quiet=True)
+    outcome = await run_factory(cfg, tmp_path, display=parent)
+
+    assert outcome.succeeded is True
+    assert set(branch_uis) == {"branch-1", "branch-2"}
+    assert all(ui is not parent for ui in branch_uis.values())
+    assert all(ui.quiet is True for ui in branch_uis.values())
+    assert branch_uis["branch-1"] is not branch_uis["branch-2"]
+    assert isinstance(
+        branch_uis["branch-1"].agent_turn_status(enabled=True), nullcontext
+    )
+
+    output = buffer.getvalue()
+    assert "[branch-1] attempt 1/1 started" in output
+    assert "[branch-2] attempt 1/1 started" in output
+
+
+async def test_concurrent_display_branch_clients_are_silent(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """AC-1: concurrent branch ACP clients inherit silent=True from quiet displays."""
+    branches = [
+        StageBranchConfig(name="branch-1", prompt="Review one."),
+        StageBranchConfig(name="branch-2", prompt="Review two."),
+    ]
+    cfg = _concurrent_branch_config(*branches, concurrency=2)
+    captured: list[dict[str, Any]] = []
+    fake_client = _fake_loop_client(
+        usage={"total_tokens": 5},
+        captured=captured,
+    )
+    monkeypatch.setattr(orchestrator, "FactoryACPClient", fake_client)
+
+    parent = FactoryDisplay(Console(file=StringIO(), width=200), quiet=False)
+    outcome = await run_factory(cfg, tmp_path, display=parent)
+
+    assert outcome.succeeded is True
+    assert len(captured) == 3
+    assert captured[0]["silent"] is False
+    assert [kwargs["silent"] for kwargs in captured[1:]] == [True, True]
+
+
+async def test_concurrent_declared_order_summaries(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """AC-4: declared-order summaries follow out-of-order branch completion."""
+    branches = [
+        StageBranchConfig(name="branch-1", prompt="Review one."),
+        StageBranchConfig(name="branch-2", prompt="Review two."),
+    ]
+    cfg = _concurrent_branch_config(*branches, concurrency=2)
+    branch_two_done = asyncio.Event()
+
+    async def handler(name: str, kwargs: dict[str, Any]) -> _SessionLoopOutcome:
+        if name == "branch-1":
+            await asyncio.wait_for(branch_two_done.wait(), timeout=2)
+        else:
+            branch_two_done.set()
+        return _branch_session_outcome(name)
+
+    _install_branch_session_loop(monkeypatch, handler)
+
+    buffer = StringIO()
+    parent = FactoryDisplay(Console(file=buffer, width=200), quiet=True)
+    outcome = await run_factory(cfg, tmp_path, display=parent)
+
+    assert outcome.succeeded is True
+    output = buffer.getvalue()
+    assert "[branch-1] ✓ passed (1 attempt)" in output
+    assert "[branch-2] ✓ passed (1 attempt)" in output
+    assert output.index("branch-1 report") < output.index("branch-2 report")
+
+
+@pytest.mark.parametrize(
+    "mode", ["concurrency-one", "single-branch", "writable-fallback"]
+)
+async def test_sequential_display_unchanged(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    mode: str,
+) -> None:
+    """AC-5: sequential/single-branch/fallback runs reuse the original display."""
+    names = ["solo"] if mode == "single-branch" else ["branch-1", "branch-2"]
+    concurrency = 1 if mode == "concurrency-one" else 2
+    cfg = _concurrent_branch_config(
+        *(StageBranchConfig(name=name, prompt=f"Review {name}.") for name in names),
+        concurrency=concurrency,
+    )
+    if mode == "writable-fallback":
+        cfg.agent = cfg.agent.model_copy(update={"read_only": False})
+
+    captured: list[FactoryDisplay] = []
+
+    async def handler(name: str, kwargs: dict[str, Any]) -> _SessionLoopOutcome:
+        captured.append(kwargs["ui"])
+        return _branch_session_outcome(name)
+
+    _install_branch_session_loop(monkeypatch, handler)
+
+    class _RecordingDisplay(FactoryDisplay):
+        def __init__(self) -> None:
+            super().__init__(Console(file=StringIO(), width=200))
+            self.summary_calls: list[list[BranchRunOutcome]] = []
+
+        def show_branch_summaries(self, outcomes: Sequence[BranchRunOutcome]) -> None:
+            self.summary_calls.append(list(outcomes))
+            super().show_branch_summaries(outcomes)
+
+    parent = _RecordingDisplay()
+    outcome = await run_factory(cfg, tmp_path, display=parent)
+
+    assert outcome.succeeded is True
+    assert captured
+    assert all(ui is parent for ui in captured)
+    assert parent.summary_calls == []
 
 
 async def test_shared_budget_turn_reservation_is_atomic(

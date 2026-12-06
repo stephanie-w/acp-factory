@@ -1053,6 +1053,9 @@ async def run_factory(
                         turns_reserved=run_turns_used,
                     )
                     effective_concurrency = _resolve_branch_concurrency(config)
+                    is_concurrent_ui = (
+                        effective_concurrency > 1 and len(config.branches) > 1
+                    )
                     if effective_concurrency == 1:
                         for branch_index, stage_branch in enumerate(config.branches):
                             branch_breach = coordinator.check_turn_breach()
@@ -1089,62 +1092,77 @@ async def run_factory(
                                 budget_breached = True
                                 break
                     else:
-                        semaphore = asyncio.Semaphore(effective_concurrency)
-                        tasks: list[asyncio.Task[None]] = []
+                        branch_ui_cm = (
+                            ui.concurrent_branches(
+                                [branch.name for branch in config.branches]
+                            )
+                            if is_concurrent_ui
+                            else contextlib.nullcontext()
+                        )
+                        with branch_ui_cm as branch_ui:
+                            semaphore = asyncio.Semaphore(effective_concurrency)
+                            tasks: list[asyncio.Task[None]] = []
 
-                        async def _run_one(
-                            branch_index: int, stage_branch: StageBranchConfig
-                        ) -> None:
-                            # Check before and after waiting so a breach tripped by
-                            # a sibling suppresses this branch while it is queued.
-                            if coordinator.breach_reason is not None:
-                                return
-                            async with semaphore:
+                            async def _run_one(
+                                branch_index: int, stage_branch: StageBranchConfig
+                            ) -> None:
+                                # Check before and after waiting so a breach tripped by
+                                # a sibling suppresses this branch while it is queued.
                                 if coordinator.breach_reason is not None:
                                     return
-                                branch_result = await _execute_branch(
-                                    config=config,
-                                    branch=stage_branch,
-                                    active_cwd=active_cwd,
-                                    ui=ui,
-                                    run_id=run_id,
-                                    run_usage=run_usage,
-                                    cumulative_usage=cumulative_usage,
-                                    turns_used=coordinator.turns_reserved,
-                                    context_tag=context_tag,
-                                    base_session_id=base_session_id,
-                                    verbose=verbose,
-                                    spill_dir=spill_dir,
-                                    spawner=spawner,
-                                    require_clean_worktree_after=(
-                                        require_clean_worktree_after
-                                    ),
-                                    budget_coordinator=coordinator,
-                                )
-                                branch_slots[branch_index] = branch_result.outcome
-                                if branch_result.budget_breached:
-                                    coordinator.trip_breach(
-                                        branch_result.outcome.failure_reason
+                                async with semaphore:
+                                    if coordinator.breach_reason is not None:
+                                        return
+                                    branch_display = (
+                                        branch_ui.for_branch(stage_branch.name)
+                                        if branch_ui is not None
+                                        else ui
                                     )
-                                    current = asyncio.current_task()
-                                    for task in tasks:
-                                        if task is not current and not task.done():
-                                            task.cancel()
+                                    branch_result = await _execute_branch(
+                                        config=config,
+                                        branch=stage_branch,
+                                        active_cwd=active_cwd,
+                                        ui=branch_display,
+                                        run_id=run_id,
+                                        run_usage=run_usage,
+                                        cumulative_usage=cumulative_usage,
+                                        turns_used=coordinator.turns_reserved,
+                                        context_tag=context_tag,
+                                        base_session_id=base_session_id,
+                                        verbose=verbose,
+                                        spill_dir=spill_dir,
+                                        spawner=spawner,
+                                        require_clean_worktree_after=(
+                                            require_clean_worktree_after
+                                        ),
+                                        budget_coordinator=coordinator,
+                                    )
+                                    branch_slots[branch_index] = branch_result.outcome
+                                    if branch_ui is not None:
+                                        branch_ui.mark_completed(branch_result.outcome)
+                                    if branch_result.budget_breached:
+                                        coordinator.trip_breach(
+                                            branch_result.outcome.failure_reason
+                                        )
+                                        current = asyncio.current_task()
+                                        for task in tasks:
+                                            if task is not current and not task.done():
+                                                task.cancel()
 
-                        tasks = [
-                            asyncio.create_task(_run_one(index, stage_branch))
-                            for index, stage_branch in enumerate(config.branches)
-                        ]
-                        try:
-                            await asyncio.gather(*tasks, return_exceptions=True)
-                        finally:
-                            # Outer cancellation (or an unexpected failure) must not
-                            # leave sibling branch tasks or their subprocesses running.
-                            for task in tasks:
-                                if not task.done():
-                                    task.cancel()
-                            await asyncio.gather(*tasks, return_exceptions=True)
-                        run_turns_used = coordinator.turns_reserved
+                            tasks = [
+                                asyncio.create_task(_run_one(index, stage_branch))
+                                for index, stage_branch in enumerate(config.branches)
+                            ]
+                            try:
+                                await asyncio.gather(*tasks, return_exceptions=True)
+                            finally:
+                                # Outer cancellation (or an unexpected failure) must not
+                                # leave sibling branch tasks or their subprocesses running.
+                                for task in tasks:
+                                    if not task.done():
+                                        task.cancel()
+                                await asyncio.gather(*tasks, return_exceptions=True)
+                            run_turns_used = coordinator.turns_reserved
 
                     if coordinator.breach_reason is not None:
                         budget_breached = True
@@ -1153,6 +1171,8 @@ async def run_factory(
                     branch_outcomes, check_history = _assemble_branch_results(
                         branch_slots
                     )
+                    if is_concurrent_ui:
+                        ui.show_branch_summaries(branch_outcomes)
 
             succeeded = bool(branch_outcomes) and all(
                 branch_outcome.succeeded for branch_outcome in branch_outcomes
