@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from io import StringIO
 from pathlib import Path
+from typing import Any
 from unittest.mock import patch
 
 import pytest
@@ -13,10 +14,13 @@ from typer.testing import CliRunner
 
 from acp_factory.cli import app
 from acp_factory.inspect import (
+    compute_branched_run_stats,
     compute_runs_stats,
     compute_transcript_stats,
+    discover_run_branches,
     extract_tool_exit_code,
     filter_tool_calls,
+    resolve_run_dir,
     resolve_transcript_path,
 )
 
@@ -801,3 +805,537 @@ def test_cli_inspect_raw_grep(tmp_path: Path) -> None:
     )
     assert empty.exit_code == 0, empty.output
     assert "No matches for /does-not-exist/." in empty.output
+
+
+def _write_branch_transcript(
+    branch_dir: Path,
+    attempt: int,
+    *,
+    calls: list[dict[str, Any]],
+    response: str = "",
+    tokens: int = 0,
+    cost_usd: float = 0.0,
+) -> Path:
+    """Write a branched-run attempt transcript with the supplied tool calls."""
+    attempt_dir = branch_dir / f"attempt-{attempt}"
+    attempt_dir.mkdir(parents=True, exist_ok=True)
+    tool_calls = []
+    for idx, call in enumerate(calls):
+        tool_calls.append(
+            {
+                "id": f"call_{idx}",
+                "title": call["title"],
+                "kind": call.get("kind", "execute"),
+                "status": call.get("status", "completed"),
+                "content": call.get("content", ""),
+                "duration_seconds": call.get("duration", 0.0),
+                "raw_output": {"metadata": {"exit": 0}},
+            }
+        )
+    data = {
+        "response_text": response,
+        "duration_seconds": sum(float(c.get("duration", 0.0)) for c in calls),
+        "usage": {"total_tokens": tokens, "cost": {"amount": cost_usd}},
+        "tool_calls": tool_calls,
+    }
+    path = attempt_dir / "transcript.summary.json"
+    path.write_text(json.dumps(data), encoding="utf-8")
+    return path
+
+
+def _write_branched_run(
+    workspace: Path,
+    run_id: str = "20261206-120000-review",
+    *,
+    runs_dir: Path | None = None,
+) -> Path:
+    """Write a review-stage run with prime, code-reviewer, and security-auditor."""
+    run_dir = (runs_dir or workspace / ".factory" / "runs") / run_id
+    run_dir.mkdir(parents=True, exist_ok=True)
+    (run_dir / "run.json").write_text(
+        json.dumps(
+            {
+                "run_id": run_id,
+                "timestamp": "2026-12-06T12:00:00+00:00",
+                "stage": "review",
+                "succeeded": True,
+                "attempts_used": 1,
+                "duration_seconds": 6.5,
+                "prime": {"dir": "prime"},
+                "branches": [
+                    {"name": "security-auditor", "dir": "security-auditor"},
+                    {"name": "code-reviewer", "dir": "code-reviewer"},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    _write_branch_transcript(
+        run_dir / "prime",
+        1,
+        calls=[
+            {
+                "title": "Prime setup",
+                "kind": "execute",
+                "content": "p" * 40,
+                "duration": 1.0,
+            }
+        ],
+        response="prime response",
+        tokens=100,
+        cost_usd=0.01,
+    )
+    _write_branch_transcript(
+        run_dir / "code-reviewer",
+        1,
+        calls=[
+            {
+                "title": "Review code",
+                "kind": "read",
+                "content": "c" * 80,
+                "duration": 2.0,
+            },
+            {
+                "title": "Run linter",
+                "kind": "execute",
+                "content": "l" * 20,
+                "duration": 0.5,
+            },
+        ],
+        response="code-reviewer response",
+        tokens=200,
+        cost_usd=0.02,
+    )
+    _write_branch_transcript(
+        run_dir / "security-auditor",
+        1,
+        calls=[
+            {
+                "title": "Audit secrets",
+                "kind": "grep",
+                "content": "s" * 30,
+                "duration": 3.0,
+            }
+        ],
+        response="security-auditor response",
+        tokens=300,
+        cost_usd=0.03,
+    )
+    return run_dir
+
+
+@pytest.mark.parametrize("slug", ["prime", "code-reviewer", "security-auditor"])
+def test_resolve_transcript_path_branch_slug(tmp_path: Path, slug: str) -> None:
+    """AC-1: `branch` selects a branch transcript folder."""
+    run_dir = _write_branched_run(tmp_path)
+    resolved = resolve_transcript_path(run_dir.name, workspace=tmp_path, branch=slug)
+    assert resolved == run_dir / slug / "attempt-1" / "transcript.summary.json"
+
+
+@pytest.mark.parametrize("bad_branch", ["", ".", "..", "../escape", "a/b", "a\\b", " "])
+def test_resolve_transcript_path_rejects_unsafe_branch(
+    tmp_path: Path, bad_branch: str
+) -> None:
+    """AC-1: path-traversal, empty, and whitespace-only branch slugs are rejected."""
+    _write_branched_run(tmp_path)
+    with pytest.raises(ValueError):
+        resolve_transcript_path(
+            "20261206-120000-review", workspace=tmp_path, branch=bad_branch
+        )
+
+
+def test_resolve_transcript_path_unknown_branch_lists_available(
+    tmp_path: Path,
+) -> None:
+    """AC-1: an unknown branch error names the branch and lists available slugs."""
+    _write_branched_run(tmp_path)
+    with pytest.raises(FileNotFoundError) as exc_info:
+        resolve_transcript_path(
+            "20261206-120000-review", workspace=tmp_path, branch="missing"
+        )
+    message = str(exc_info.value)
+    assert "missing" in message
+    for slug in ("prime", "code-reviewer", "security-auditor"):
+        assert slug in message
+
+
+def test_resolve_transcript_path_flat_run_with_branch_errors(tmp_path: Path) -> None:
+    """AC-1: `--branch` on a flat run reports that no branch folders exist."""
+    _write_sample_run(tmp_path)
+    with pytest.raises(FileNotFoundError, match="no branch"):
+        resolve_transcript_path(
+            "20261115-120000-abcdef", workspace=tmp_path, branch="prime"
+        )
+
+
+def test_resolve_transcript_path_explicit_run_and_branch_dirs(tmp_path: Path) -> None:
+    """AC-1/AC-3: explicit run-dir + branch and explicit branch-dir targets resolve."""
+    run_dir = _write_branched_run(tmp_path)
+    by_run_dir = resolve_transcript_path(
+        str(run_dir), workspace=tmp_path, branch="code-reviewer"
+    )
+    by_branch_dir = resolve_transcript_path(
+        str(run_dir / "code-reviewer"), workspace=tmp_path
+    )
+    expected = run_dir / "code-reviewer" / "attempt-1" / "transcript.summary.json"
+    assert by_run_dir == expected
+    assert by_branch_dir == expected
+
+
+def test_resolve_transcript_path_defaults_to_prime(tmp_path: Path) -> None:
+    """AC-2: a branched run without `--branch` falls back to `prime`."""
+    run_dir = _write_branched_run(tmp_path)
+    assert resolve_transcript_path(run_dir.name, workspace=tmp_path) == (
+        run_dir / "prime" / "attempt-1" / "transcript.summary.json"
+    )
+
+
+def test_resolve_transcript_path_branches_only_lists_branches(
+    tmp_path: Path,
+) -> None:
+    """AC-2: a branches-only run asks for `--branch` and lists slugs."""
+    run_dir = tmp_path / ".factory" / "runs" / "20261206-130000-branches"
+    run_dir.mkdir(parents=True)
+    (run_dir / "run.json").write_text(
+        json.dumps(
+            {
+                "run_id": run_dir.name,
+                "timestamp": "2026-12-06T13:00:00+00:00",
+                "stage": "review",
+                "branches": [{"name": "code-reviewer", "dir": "code-reviewer"}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    _write_branch_transcript(
+        run_dir / "code-reviewer",
+        1,
+        calls=[{"title": "Review code"}],
+    )
+    with pytest.raises(FileNotFoundError) as exc_info:
+        resolve_transcript_path(run_dir.name, workspace=tmp_path)
+    message = str(exc_info.value)
+    assert "--branch" in message
+    assert "code-reviewer" in message
+
+
+def test_resolve_transcript_path_prime_without_requested_attempt(
+    tmp_path: Path,
+) -> None:
+    """AC-2: `prime` lacking `attempt-<n>` falls back to the branch-list error."""
+    run_dir = _write_branched_run(tmp_path)
+    _write_branch_transcript(
+        run_dir / "code-reviewer", 2, calls=[{"title": "Second review"}]
+    )
+    with pytest.raises(FileNotFoundError) as exc_info:
+        resolve_transcript_path(run_dir.name, workspace=tmp_path, attempt=2)
+    message = str(exc_info.value)
+    assert "--branch" in message
+    assert "prime" in message
+
+
+def test_resolve_transcript_path_none_uses_latest_branched(tmp_path: Path) -> None:
+    """AC-2: `target=None` resolves the latest run even when it is branched."""
+    run_dir = _write_branched_run(tmp_path)
+    runs_dir = tmp_path / ".factory" / "runs"
+    (runs_dir / "latest").symlink_to(run_dir.name, target_is_directory=True)
+    assert resolve_transcript_path(None, workspace=tmp_path) == (
+        run_dir / "prime" / "attempt-1" / "transcript.summary.json"
+    )
+
+
+def test_discover_run_branches_orders_prime_declared_and_sorted(
+    tmp_path: Path,
+) -> None:
+    """AC-1/AC-4: discovery order is prime, run.json branch order, then sorted."""
+    run_dir = _write_branched_run(tmp_path)
+    _write_branch_transcript(run_dir / "zeta", 1, calls=[{"title": "Zeta"}])
+    _write_branch_transcript(run_dir / "alpha", 1, calls=[{"title": "Alpha"}])
+    assert discover_run_branches(run_dir) == [
+        "prime",
+        "security-auditor",
+        "code-reviewer",
+        "alpha",
+        "zeta",
+    ]
+
+
+def test_discover_run_branches_malformed_run_json_falls_back(
+    tmp_path: Path,
+) -> None:
+    """AC-1: malformed run.json falls back to prime-first lexicographic order."""
+    run_dir = _write_branched_run(tmp_path)
+    _write_branch_transcript(run_dir / "zeta", 1, calls=[{"title": "Zeta"}])
+    _write_branch_transcript(run_dir / "alpha", 1, calls=[{"title": "Alpha"}])
+    (run_dir / "run.json").write_text("{not valid json", encoding="utf-8")
+    assert discover_run_branches(run_dir) == [
+        "prime",
+        "alpha",
+        "code-reviewer",
+        "security-auditor",
+        "zeta",
+    ]
+
+
+def test_resolve_run_dir_prefix_and_latest(tmp_path: Path) -> None:
+    """AC-2: `resolve_run_dir` preserves prefix and latest resolution semantics."""
+    run_dir = _write_branched_run(tmp_path)
+    runs_dir = tmp_path / ".factory" / "runs"
+    (runs_dir / "latest").symlink_to(run_dir.name, target_is_directory=True)
+    assert resolve_run_dir("20261206-120000", workspace=tmp_path) == run_dir
+    assert resolve_run_dir("latest", workspace=tmp_path) == runs_dir / "latest"
+    assert resolve_run_dir(None, workspace=tmp_path) == run_dir
+
+
+def test_cli_inspect_branched_run(tmp_path: Path) -> None:
+    """AC-3: inspect supports --branch, defaults to prime, and stays compatible."""
+    run_dir = _write_branched_run(tmp_path)
+    runner = CliRunner()
+
+    res_branch = runner.invoke(
+        app,
+        [
+            "inspect",
+            run_dir.name,
+            "--workspace",
+            str(tmp_path),
+            "--branch",
+            "security-auditor",
+        ],
+    )
+    assert res_branch.exit_code == 0, res_branch.output
+    assert "Audit secrets" in res_branch.stdout
+    assert "Prime setup" not in res_branch.stdout
+
+    res_default = runner.invoke(
+        app, ["inspect", run_dir.name, "--workspace", str(tmp_path)]
+    )
+    assert res_default.exit_code == 0, res_default.output
+    assert "Prime setup" in res_default.stdout
+
+    res_calls = runner.invoke(
+        app,
+        [
+            "inspect",
+            run_dir.name,
+            "--workspace",
+            str(tmp_path),
+            "--branch",
+            "code-reviewer",
+            "--calls",
+        ],
+    )
+    assert res_calls.exit_code == 0, res_calls.output
+    assert "Review code" in res_calls.stdout
+    assert "Run linter" in res_calls.stdout
+
+    res_raw = runner.invoke(
+        app,
+        [
+            "inspect",
+            run_dir.name,
+            "--workspace",
+            str(tmp_path),
+            "--branch",
+            "code-reviewer",
+            "--response",
+            "--raw",
+        ],
+    )
+    assert res_raw.exit_code == 0, res_raw.output
+    assert res_raw.stdout == "code-reviewer response\n"
+
+    res_json = runner.invoke(
+        app,
+        [
+            "inspect",
+            run_dir.name,
+            "--workspace",
+            str(tmp_path),
+            "--branch",
+            "code-reviewer",
+            "--json",
+        ],
+    )
+    assert res_json.exit_code == 0, res_json.output
+    payload = json.loads(res_json.stdout)
+    assert payload["transcript"].endswith(
+        "code-reviewer/attempt-1/transcript.summary.json"
+    )
+    assert [call["title"] for call in payload["tool_calls"]] == [
+        "Review code",
+        "Run linter",
+    ]
+
+    res_explicit = runner.invoke(
+        app,
+        ["inspect", str(run_dir / "code-reviewer"), "--workspace", str(tmp_path)],
+    )
+    assert res_explicit.exit_code == 0, res_explicit.output
+    assert "Review code" in res_explicit.stdout
+
+
+def test_cli_inspect_and_stats_help_document_branch() -> None:
+    """AC-6: both commands advertise `--branch` / `-b`."""
+    runner = CliRunner()
+    for command in ("inspect", "stats"):
+        res = runner.invoke(app, [command, "--help"])
+        assert res.exit_code == 0, res.output
+        assert "--branch" in res.stdout
+        assert "-b" in res.stdout
+
+
+def test_cli_stats_branched_aggregate_json(tmp_path: Path) -> None:
+    """AC-4: aggregate stats sum branch transcripts and tag call rows."""
+    run_dir = _write_branched_run(tmp_path)
+    res = CliRunner().invoke(
+        app,
+        ["stats", run_dir.name, "--workspace", str(tmp_path), "--json"],
+    )
+    assert res.exit_code == 0, res.output
+    agg = json.loads(res.stdout)
+
+    assert agg["run_dir"] == str(run_dir)
+    assert agg["tokens"] == 600
+    assert agg["cost_usd"] == 0.06
+    assert agg["tool_call_count"] == 4
+    assert agg["failed_count"] == 0
+    assert agg["total_output_chars"] == 170
+    assert agg["estimated_tokens"] == 56
+    assert agg["estimated_tokens_breakdown"] == {
+        "prompt": 0,
+        "thought": 0,
+        "response": 14,
+        "tool_output": 42,
+    }
+    assert len(agg["transcripts"]) == 3
+    assert [row["branch"] for row in agg["branches"]] == [
+        "prime",
+        "security-auditor",
+        "code-reviewer",
+    ]
+    prime_row = agg["branches"][0]
+    assert prime_row["attempts"] == ["attempt-1"]
+    assert prime_row["tokens"] == 100
+    assert prime_row["cost_usd"] == 0.01
+    assert prime_row["tool_call_count"] == 1
+
+    assert agg["slowest_calls"][0]["branch"] == "security-auditor"
+    assert agg["slowest_calls"][0]["duration_seconds"] == 3.0
+    assert agg["largest_calls"][0]["branch"] == "code-reviewer"
+    assert agg["largest_calls"][0]["output_chars"] == 80
+    assert {row["branch"] for row in agg["slowest_calls"]} == {
+        "prime",
+        "security-auditor",
+        "code-reviewer",
+    }
+    assert {row["attempt"] for row in agg["slowest_calls"]} == {"attempt-1"}
+
+
+def test_cli_stats_branched_tables_and_single_branch(tmp_path: Path) -> None:
+    """AC-4: Rich output shows `Stats by Branch`; `--branch` narrows to one branch."""
+    run_dir = _write_branched_run(tmp_path)
+    runner = CliRunner()
+
+    res_table = runner.invoke(
+        app, ["stats", run_dir.name, "--workspace", str(tmp_path)]
+    )
+    assert res_table.exit_code == 0, res_table.output
+    assert "Stats by Branch" in res_table.stdout
+    assert "prime" in res_table.stdout
+    assert "security-auditor" in res_table.stdout
+    assert "Top 4 Slowest Calls" in res_table.stdout
+    assert "Branch" in res_table.stdout
+
+    res_branch = runner.invoke(
+        app,
+        [
+            "stats",
+            run_dir.name,
+            "--workspace",
+            str(tmp_path),
+            "--branch",
+            "code-reviewer",
+            "--json",
+        ],
+    )
+    assert res_branch.exit_code == 0, res_branch.output
+    payload = json.loads(res_branch.stdout)
+    assert payload["transcript"].endswith(
+        "code-reviewer/attempt-1/transcript.summary.json"
+    )
+    assert payload["tool_call_count"] == 2
+    assert payload["tokens"] == 200
+
+
+def test_cli_stats_branched_attempt_filter(tmp_path: Path) -> None:
+    """AC-4: `--attempt <n>` aggregates only branches containing that attempt."""
+    run_dir = _write_branched_run(tmp_path)
+    _write_branch_transcript(
+        run_dir / "prime",
+        2,
+        calls=[{"title": "Prime retry", "duration": 1.5}],
+        response="prime second response",
+        tokens=50,
+        cost_usd=0.005,
+    )
+    res = CliRunner().invoke(
+        app,
+        [
+            "stats",
+            run_dir.name,
+            "--workspace",
+            str(tmp_path),
+            "--attempt",
+            "2",
+            "--json",
+        ],
+    )
+    assert res.exit_code == 0, res.output
+    agg = json.loads(res.stdout)
+    assert agg["tool_call_count"] == 1
+    assert agg["tokens"] == 50
+    assert [row["branch"] for row in agg["branches"]] == ["prime"]
+    assert agg["branches"][0]["attempts"] == ["attempt-2"]
+
+
+def test_cli_stats_branch_without_target_fails(tmp_path: Path) -> None:
+    """AC-4: `--branch` without a target exits 1 with a clear error."""
+    res = CliRunner().invoke(
+        app, ["stats", "--branch", "prime", "--workspace", str(tmp_path)]
+    )
+    assert res.exit_code == 1
+    assert "--branch requires a target run" in res.output
+
+
+def test_compute_branched_run_stats_rejects_missing_attempt(tmp_path: Path) -> None:
+    """AC-4: an attempt absent from every branch is an explicit error."""
+    run_dir = _write_branched_run(tmp_path)
+    with pytest.raises(FileNotFoundError, match="attempt-9"):
+        compute_branched_run_stats(run_dir, attempt=9)
+
+
+def test_compute_runs_stats_includes_branched_runs(tmp_path: Path) -> None:
+    """AC-5: multi-run stats include branched attempts and estimate their tokens."""
+    _write_sample_run(tmp_path)
+    flat_only = compute_runs_stats(tmp_path)
+    _write_branched_run(tmp_path)
+
+    combined = compute_runs_stats(tmp_path)
+
+    assert combined["total_runs"] == 2
+    assert combined["total_estimated_tokens"] == (
+        flat_only["total_estimated_tokens"] + 56
+    )
+    attempts = {row["attempt"] for row in combined["slowest_calls"]}
+    assert "prime/attempt-1" in attempts
+    assert "code-reviewer/attempt-1" in attempts
+    branched_row = next(
+        row
+        for row in combined["largest_calls"]
+        if row["attempt"] == "code-reviewer/attempt-1"
+    )
+    assert branched_row["branch"] == "code-reviewer"
+
+    by_stage = {row["stage"]: row for row in combined["by_stage"]}
+    assert by_stage["review"]["total_estimated_tokens"] == 56

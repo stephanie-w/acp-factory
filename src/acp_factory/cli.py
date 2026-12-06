@@ -21,13 +21,16 @@ from .github import (
 )
 from .history import list_fleet_run_history, list_run_history
 from .inspect import (
+    compute_branched_run_stats,
     compute_runs_stats,
     compute_transcript_stats,
+    discover_run_branches,
     extract_tool_duration,
     extract_tool_exit_code,
     extract_tool_output,
     filter_tool_calls,
     load_transcript,
+    resolve_run_dir,
     resolve_transcript_path,
     search_text_lines,
 )
@@ -1372,6 +1375,118 @@ def _print_panel_or_plain(body: str, *, title: str, border_style: str) -> None:
         console.print(Text(body), soft_wrap=True)
 
 
+def _render_branched_stats(stats: dict[str, Any]) -> None:
+    """Render aggregated branched-run stats as a summary plus Rich tables."""
+    dur = stats.get("duration_seconds")
+    dur_str = f"{dur:.2f}s" if isinstance(dur, (int, float)) else "-"
+    bd = stats["estimated_tokens_breakdown"]
+    console.print(
+        f"[dim]Run:[/dim] {stats['run_dir']} "
+        f"({len(stats['transcripts'])} transcripts across "
+        f"{len(stats['branches'])} branches)\n"
+        f"[bold]Turn Duration:[/bold] {dur_str} | "
+        f"[bold]Tool Calls:[/bold] {stats['tool_call_count']} "
+        f"([red]{stats['failed_count']} failed[/red]) | "
+        f"[bold]Output:[/bold] {stats['total_output_chars']:,} chars\n"
+        f"[bold]Tokens:[/bold] {stats['tokens']:,} "
+        f"[dim](~{stats['estimated_tokens']:,} est.)[/dim] | "
+        f"[bold]Cost:[/bold] ${stats['cost_usd']:.4f}\n"
+        f"[dim]~Est. Breakdown: prompt {bd['prompt']:,} | "
+        f"thought {bd['thought']:,} | "
+        f"response {bd['response']:,} | "
+        f"tool output {bd['tool_output']:,}[/dim]"
+    )
+
+    branch_table = Table(title="Stats by Branch")
+    branch_table.add_column("Branch", style="cyan", no_wrap=True)
+    branch_table.add_column("Attempts", justify="right")
+    branch_table.add_column("Dur", justify="right")
+    branch_table.add_column("Calls", justify="right")
+    branch_table.add_column("Failed", justify="right")
+    branch_table.add_column("Tokens", justify="right", style="magenta")
+    branch_table.add_column("~Est. Tok", justify="right", style="dim")
+    branch_table.add_column("Cost", justify="right", style="green")
+    for row in stats["branches"]:
+        row_dur = row["duration_seconds"]
+        branch_table.add_row(
+            row["branch"],
+            str(len(row["attempts"])),
+            f"{row_dur:.2f}s" if isinstance(row_dur, (int, float)) else "-",
+            str(row["tool_call_count"]),
+            str(row["failed_count"]),
+            f"{row['tokens']:,}" if row["tokens"] > 0 else "-",
+            f"~{row['estimated_tokens']:,}",
+            f"${row['cost_usd']:.4f}",
+        )
+    console.print(branch_table)
+
+    kind_table = Table(title="Tool Calls by Kind")
+    kind_table.add_column("Kind", style="cyan", no_wrap=True)
+    kind_table.add_column("Count", justify="right")
+    kind_table.add_column("Failed", justify="right")
+    kind_table.add_column("Total Dur", justify="right")
+    kind_table.add_column("Max Dur", justify="right")
+    kind_table.add_column("Output Chars", justify="right")
+    kind_table.add_column("~Est. Tok", justify="right", style="dim")
+    for row in stats["by_kind"]:
+        tot_d = f"{row['total_duration_seconds']:.2f}s" if row["timed_count"] else "-"
+        max_d = (
+            f"{row['max_duration_seconds']:.2f}s"
+            if row["max_duration_seconds"] is not None
+            else "-"
+        )
+        kind_table.add_row(
+            row["kind"],
+            str(row["count"]),
+            str(row["failed"]),
+            tot_d,
+            max_d,
+            f"{row['total_output_chars']:,}",
+            f"~{row['estimated_tokens']:,}",
+        )
+    console.print(kind_table)
+
+    if stats["slowest_calls"]:
+        slow_table = Table(title=f"Top {len(stats['slowest_calls'])} Slowest Calls")
+        slow_table.add_column("Branch", style="cyan", no_wrap=True)
+        slow_table.add_column("Attempt", style="dim", no_wrap=True)
+        slow_table.add_column("#", justify="right", style="dim")
+        slow_table.add_column("Kind", style="cyan", no_wrap=True)
+        slow_table.add_column("Dur", justify="right", style="yellow")
+        slow_table.add_column("Title")
+        for row in stats["slowest_calls"]:
+            slow_table.add_row(
+                row["branch"],
+                row["attempt"],
+                str(row["index"]),
+                row["kind"],
+                f"{row['duration_seconds']:.3f}s",
+                row["title"],
+            )
+        console.print(slow_table)
+
+    if stats["largest_calls"]:
+        big_table = Table(title=f"Top {len(stats['largest_calls'])} Largest Outputs")
+        big_table.add_column("Branch", style="cyan", no_wrap=True)
+        big_table.add_column("Attempt", style="dim", no_wrap=True)
+        big_table.add_column("#", justify="right", style="dim")
+        big_table.add_column("Kind", style="cyan", no_wrap=True)
+        big_table.add_column("Chars", justify="right", style="magenta")
+        big_table.add_column("~Est. Tok", justify="right", style="dim")
+        big_table.add_column("Title")
+        for row in stats["largest_calls"]:
+            big_table.add_row(
+                row["branch"],
+                row["attempt"],
+                str(row["index"]),
+                row["kind"],
+                f"{row['output_chars']:,}",
+                f"~{row['output_chars'] // 4:,}",
+                row["title"],
+            )
+        console.print(big_table)
+
+
 @app.command("inspect")
 def inspect_cmd(
     target: Annotated[
@@ -1388,6 +1503,14 @@ def inspect_cmd(
         int,
         typer.Option("--attempt", "-a", min=1, help="Attempt number to inspect."),
     ] = 1,
+    branch: Annotated[
+        str | None,
+        typer.Option(
+            "--branch",
+            "-b",
+            help="Branch slug to inspect in a branched run (e.g. prime).",
+        ),
+    ] = None,
     thoughts: Annotated[
         bool,
         typer.Option("--thoughts", "-t", help="Show agent thought text."),
@@ -1450,7 +1573,11 @@ def inspect_cmd(
     )
     try:
         transcript_path = resolve_transcript_path(
-            target, workspace=resolved_workspace, attempt=attempt, runs_dir=runs_dir
+            target,
+            workspace=resolved_workspace,
+            attempt=attempt,
+            branch=branch,
+            runs_dir=runs_dir,
         )
         data = load_transcript(transcript_path)
     except Exception as exc:
@@ -1626,11 +1753,22 @@ def stats_cmd(
         typer.Option("--workspace", "-w", help="Target workspace directory."),
     ] = Path("."),
     attempt: Annotated[
-        int,
+        int | None,
         typer.Option(
-            "--attempt", "-a", min=1, help="Attempt number (when target is given)."
+            "--attempt",
+            "-a",
+            min=1,
+            help="Attempt number (when target is given). Omit to aggregate all attempts for a branched run.",
         ),
-    ] = 1,
+    ] = None,
+    branch: Annotated[
+        str | None,
+        typer.Option(
+            "--branch",
+            "-b",
+            help="Branch slug to report in a branched run (e.g. prime).",
+        ),
+    ] = None,
     limit: Annotated[
         int,
         typer.Option("--limit", "-n", min=1, help="Max recent runs to aggregate."),
@@ -1651,12 +1789,36 @@ def stats_cmd(
     runs_dir = FactoryConfig.discover(resolved_workspace).resolve_runs_dir(
         resolved_workspace
     )
+    if target is None and branch is not None:
+        console.print(
+            "[bold red]Stats Error:[/bold red] --branch requires a target run."
+        )
+        raise typer.Exit(code=1)
     if target is not None:
         try:
+            run_dir = resolve_run_dir(
+                target, workspace=resolved_workspace, runs_dir=runs_dir
+            )
+            is_branched = (
+                branch is None
+                and run_dir is not None
+                and not (run_dir / f"attempt-{attempt or 1}").is_dir()
+                and bool(discover_run_branches(run_dir))
+            )
+            if is_branched and run_dir is not None:
+                branched_stats = compute_branched_run_stats(
+                    run_dir, attempt=attempt, top=top
+                )
+                if json_output:
+                    typer.echo(json.dumps(branched_stats, indent=2))
+                    return
+                _render_branched_stats(branched_stats)
+                return
             transcript_path = resolve_transcript_path(
                 target,
                 workspace=resolved_workspace,
-                attempt=attempt,
+                attempt=attempt or 1,
+                branch=branch,
                 runs_dir=runs_dir,
             )
             data = load_transcript(transcript_path)
