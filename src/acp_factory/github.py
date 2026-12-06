@@ -169,6 +169,50 @@ class GitHubError(RuntimeError):
     """Raised when a `gh` CLI command fails."""
 
 
+_IDEMPOTENT_GH_SUBCOMMANDS = frozenset({"view", "list", "edit", "status"})
+
+# The request never reached GitHub, so replaying it cannot create duplicates.
+_PRE_CONNECT_TRANSIENT_PATTERNS = (
+    re.compile(r"dial tcp", re.IGNORECASE),
+    re.compile(r"tls handshake timeout", re.IGNORECASE),
+    re.compile(r"no such host", re.IGNORECASE),
+    re.compile(r"error connecting to", re.IGNORECASE),
+)
+
+# GitHub answered, so a retry is only safe for commands that tolerate replay.
+_POST_CONNECT_TRANSIENT_PATTERNS = (
+    re.compile(r"connection reset by peer", re.IGNORECASE),
+    re.compile(r"unexpected eof", re.IGNORECASE),
+    re.compile(r"\bhttp\s+50[234]\b", re.IGNORECASE),
+    re.compile(r"bad gateway", re.IGNORECASE),
+    re.compile(r"service unavailable", re.IGNORECASE),
+    re.compile(r"gateway timeout", re.IGNORECASE),
+)
+
+DEFAULT_GH_MAX_RETRIES = 2
+DEFAULT_GH_RETRY_BACKOFF = 1.0
+
+
+def _is_idempotent_gh_command(args: Sequence[str]) -> bool:
+    """Return whether a `gh` invocation is safe to replay after a response was received."""
+    if len(args) >= 2:
+        action = args[1]
+    elif args:
+        action = args[0]
+    else:
+        return False
+    return action.lower() in _IDEMPOTENT_GH_SUBCOMMANDS
+
+
+def _is_transient_gh_error(message: str, args: Sequence[str]) -> bool:
+    """Return whether a failed `gh` invocation is worth retrying."""
+    if any(pattern.search(message) for pattern in _PRE_CONNECT_TRANSIENT_PATTERNS):
+        return True
+    if not _is_idempotent_gh_command(args):
+        return False
+    return any(pattern.search(message) for pattern in _POST_CONNECT_TRANSIENT_PATTERNS)
+
+
 def _gh_subprocess_env() -> dict[str, str] | None:
     """Return an env overriding `GH_TOKEN` with `FACTORY_GH_TOKEN`, or None to inherit."""
     factory_token = os.environ.get("FACTORY_GH_TOKEN")
@@ -183,39 +227,66 @@ async def run_gh(
     *,
     input_text: str | None = None,
     timeout: float | None = None,
+    max_retries: int = DEFAULT_GH_MAX_RETRIES,
+    retry_backoff: float = DEFAULT_GH_RETRY_BACKOFF,
 ) -> str:
     """Execute a `gh` CLI command asynchronously and return stdout.
 
-    When `timeout` is set, a subprocess still running after that many seconds is
+    Transient network failures are retried with exponential backoff. When
+    `timeout` is set, a subprocess still running after that many seconds is
     killed and a `GitHubError` is raised so a hung `gh` call cannot stall a batch.
     """
-    proc = await asyncio.create_subprocess_exec(
-        "gh",
-        *args,
-        cwd=str(cwd),
-        env=_gh_subprocess_env(),
-        stdin=asyncio.subprocess.PIPE if input_text is not None else None,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-    )
     stdin_bytes = input_text.encode("utf-8") if input_text is not None else None
-    try:
-        stdout_bytes, stderr_bytes = await asyncio.wait_for(
-            proc.communicate(input=stdin_bytes), timeout=timeout
-        )
-    except TimeoutError:
-        if proc.returncode is None:
-            proc.kill()
-        await proc.wait()
-        raise GitHubError(f"gh {' '.join(args)} timed out after {timeout}s") from None
-    stdout = stdout_bytes.decode("utf-8", errors="replace").strip()
-    stderr = stderr_bytes.decode("utf-8", errors="replace").strip()
+    retries = max(0, max_retries)
+    attempts = retries + 1
+    attempt = 0
 
-    if proc.returncode != 0:
-        raise GitHubError(
-            f"gh {' '.join(args)} failed (exit {proc.returncode}): {stderr or stdout}"
+    while True:
+        proc = await asyncio.create_subprocess_exec(
+            "gh",
+            *args,
+            cwd=str(cwd),
+            env=_gh_subprocess_env(),
+            stdin=asyncio.subprocess.PIPE if input_text is not None else None,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
         )
-    return stdout
+        try:
+            stdout_bytes, stderr_bytes = await asyncio.wait_for(
+                proc.communicate(input=stdin_bytes), timeout=timeout
+            )
+        except TimeoutError:
+            if proc.returncode is None:
+                proc.kill()
+            await proc.wait()
+            raise GitHubError(
+                f"gh {' '.join(args)} timed out after {timeout}s"
+            ) from None
+        stdout = stdout_bytes.decode("utf-8", errors="replace").strip()
+        stderr = stderr_bytes.decode("utf-8", errors="replace").strip()
+
+        if proc.returncode == 0:
+            return stdout
+
+        detail = stderr or stdout
+        if attempt < retries and _is_transient_gh_error(detail, args):
+            delay = retry_backoff * (2**attempt)
+            logger.warning(
+                "gh %s failed (attempt %d/%d); retrying in %.1fs: %s",
+                " ".join(args),
+                attempt + 1,
+                attempts,
+                delay,
+                detail,
+            )
+            if delay > 0:
+                await asyncio.sleep(delay)
+            attempt += 1
+            continue
+
+        raise GitHubError(
+            f"gh {' '.join(args)} failed (exit {proc.returncode}): {detail}"
+        )
 
 
 async def fetch_issue(
