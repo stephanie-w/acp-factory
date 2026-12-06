@@ -1834,6 +1834,198 @@ instructions = ["repo-stage.md"]
     assert resolved.branches[0].instructions == ["central.md", "org.md"]
 
 
+def test_branch_concurrency_defaults_and_file_parsing(tmp_path: Path) -> None:
+    """AC-1: branch_concurrency defaults to 1 and parses from TOML/YAML stages."""
+    assert StageConfig().branch_concurrency == 1
+    assert FactoryConfig().branch_concurrency == 1
+
+    toml_file = tmp_path / "factory.toml"
+    toml_file.write_text(
+        """\
+version = "1"
+
+[stages.review]
+read_only = true
+branch_concurrency = 3
+""",
+        encoding="utf-8",
+    )
+    yaml_file = tmp_path / "factory.yaml"
+    yaml_file.write_text(
+        """\
+version: "1"
+stages:
+  review:
+    read_only: true
+    branch_concurrency: 4
+""",
+        encoding="utf-8",
+    )
+
+    assert FactoryConfig.from_file(toml_file).stages["review"].branch_concurrency == 3
+    assert FactoryConfig.from_file(yaml_file).stages["review"].branch_concurrency == 4
+
+
+@pytest.mark.parametrize("value", [0, -1, True, False, 1.5, "2"])
+def test_branch_concurrency_rejects_invalid_values(value: Any) -> None:
+    """AC-2: values below 1 and non-integer/boolean values are rejected."""
+    with pytest.raises(ValidationError):
+        StageConfig(branch_concurrency=value)
+    with pytest.raises(ValidationError):
+        FactoryConfig(branch_concurrency=value)
+    with pytest.raises(ValueError):
+        FactoryConfig().with_overrides(branch_concurrency=value)
+
+
+def test_resolve_stage_propagates_read_only_branch_concurrency() -> None:
+    """AC-3: resolve_stage propagates branch concurrency for read-only stages."""
+    inherited = FactoryConfig(
+        agent=AgentConfig(read_only=True),
+        stages={"review": StageConfig(branch_concurrency=2)},
+    ).resolve_stage("review")
+    assert inherited.branch_concurrency == 2
+    assert inherited.agent.read_only is True
+
+    explicit = FactoryConfig(
+        stages={
+            "review": StageConfig(
+                read_only=True,
+                branch_concurrency=3,
+                branches=[{"name": "a"}, {"name": "b"}],
+            )
+        }
+    ).resolve_stage("review")
+    assert explicit.branch_concurrency == 3
+
+    # Sequential execution remains the default for writable stages.
+    default = FactoryConfig(stages={"build": StageConfig()}).resolve_stage("build")
+    assert default.branch_concurrency == 1
+    assert default.agent.read_only is False
+
+
+@pytest.mark.parametrize("branches", [[], [{"name": "code-reviewer"}]])
+def test_resolve_stage_rejects_concurrent_writable_branches(
+    branches: list[dict[str, Any]],
+) -> None:
+    """AC-3: branch_concurrency > 1 is rejected when the resolved agent is writable."""
+    cfg = FactoryConfig(
+        stages={
+            "build": StageConfig(
+                read_only=False, branch_concurrency=2, branches=branches
+            )
+        }
+    )
+    with pytest.raises(ValueError, match=r"branch_concurrency.*read_only"):
+        cfg.resolve_stage("build")
+
+
+def test_resolve_repo_stage_branch_concurrency_governance(tmp_path: Path) -> None:
+    """AC-4: central governance wins for centrally defined stages."""
+    central_file = tmp_path / "factory.toml"
+    central_file.write_text(
+        """\
+version = "1"
+
+[stages.review]
+read_only = true
+branch_concurrency = 2
+
+[[stages.review.branches]]
+name = "code-reviewer"
+""",
+        encoding="utf-8",
+    )
+    repo = tmp_path / "repo"
+    (repo / ".factory").mkdir(parents=True)
+    (repo / ".factory" / "config.toml").write_text(
+        """\
+version = "1"
+
+[stages.review]
+branch_concurrency = 5
+
+[[stages.review.branches]]
+name = "code-reviewer"
+""",
+        encoding="utf-8",
+    )
+
+    cfg = FactoryConfig.from_file(central_file)
+    resolved = cfg.resolve_repo_stage("review", repo, workspace=tmp_path)
+    assert resolved.branch_concurrency == 2
+    assert resolved.agent.read_only is True
+
+
+def test_resolve_repo_stage_adopts_repo_only_branch_concurrency(
+    tmp_path: Path,
+) -> None:
+    """AC-4: a repo-only stage propagates its own branch concurrency."""
+    central_file = tmp_path / "factory.toml"
+    central_file.write_text('version = "1"\n', encoding="utf-8")
+    repo = tmp_path / "repo"
+    (repo / ".factory").mkdir(parents=True)
+    (repo / ".factory" / "config.toml").write_text(
+        """\
+version = "1"
+
+[stages.review]
+read_only = true
+branch_concurrency = 3
+""",
+        encoding="utf-8",
+    )
+
+    resolved = FactoryConfig.from_file(central_file).resolve_repo_stage(
+        "review", repo, workspace=tmp_path
+    )
+    assert resolved.branch_concurrency == 3
+    assert resolved.agent.read_only is True
+
+
+def test_resolve_repo_stage_rejects_writable_repo_only_concurrency(
+    tmp_path: Path,
+) -> None:
+    """AC-4: concurrent repo-only stages are rejected when the fallback is writable."""
+    central_file = tmp_path / "factory.toml"
+    central_file.write_text('version = "1"\n', encoding="utf-8")
+    repo = tmp_path / "repo"
+    (repo / ".factory").mkdir(parents=True)
+    (repo / ".factory" / "config.toml").write_text(
+        """\
+version = "1"
+
+[stages.build]
+branch_concurrency = 2
+""",
+        encoding="utf-8",
+    )
+
+    cfg = FactoryConfig.from_file(central_file)
+    with pytest.raises(ValueError, match=r"branch_concurrency.*read_only"):
+        cfg.resolve_repo_stage("build", repo, workspace=tmp_path)
+
+
+def test_with_overrides_preserves_and_applies_branch_concurrency() -> None:
+    """AC-5: overrides preserve, apply, and guard branch concurrency."""
+    cfg = FactoryConfig(
+        stages={"review": StageConfig(read_only=True, branch_concurrency=2)}
+    )
+    assert cfg.with_overrides(stage="review").branch_concurrency == 2
+    assert (
+        cfg.with_overrides(stage="review", branch_concurrency=3).branch_concurrency == 3
+    )
+
+    writable = FactoryConfig()
+    assert (
+        writable.with_overrides(read_only=True, branch_concurrency=2).branch_concurrency
+        == 2
+    )
+    with pytest.raises(ValueError, match=r"branch_concurrency.*read_only"):
+        writable.with_overrides(branch_concurrency=2)
+    with pytest.raises(ValueError, match=r"branch_concurrency.*read_only"):
+        cfg.with_overrides(stage="review", read_only=False)
+
+
 def test_merge_agent_config_does_not_mutate_base() -> None:
     """The seam returns a deep copy and leaves the input agent untouched."""
     base = AgentConfig(
