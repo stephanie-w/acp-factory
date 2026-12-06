@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import time
 from collections.abc import Sequence
 from pathlib import Path
@@ -12,6 +13,7 @@ from ..github import (
     build_dry_run_gh_plan,
     build_issue_pr_body,
 )
+from ..history import list_run_history, summarize_issue_lifecycle
 from ..task import (
     LABEL_BUILD,
     LABEL_NEEDS_HUMAN,
@@ -37,6 +39,8 @@ from ..verdict import (
 from .integrity import ReviewSnapshot, check_review_integrity
 from .orchestrator import FactoryRunOutcome
 from .worktree import WorktreeManager
+
+logger = logging.getLogger(__name__)
 
 
 class IssueGitHubAdapter(Protocol):
@@ -188,6 +192,29 @@ async def apply_orchestrator_stage(
         max_attempts=1,
         total_duration=duration,
     )
+    if verdict.action == "cleanup_worktree":
+        try:
+            records = list_run_history(workspace, runs_dir=runs_dir)
+        except Exception as exc:
+            logger.warning(
+                "Failed to read local run history for Issue #%s: %s", issue_number, exc
+            )
+            records = []
+        try:
+            summary = summarize_issue_lifecycle(
+                records,
+                issue_number=issue_number,
+                repo_slug=repo_slug,
+                factory_block=task.factory_block,
+            )
+            if summary is not None:
+                display.show_issue_lifecycle_summary(summary)
+        except Exception as exc:
+            logger.warning(
+                "Failed to render issue lifecycle summary for Issue #%s: %s",
+                issue_number,
+                exc,
+            )
     return FactoryRunOutcome(
         succeeded=True,
         exit_code=0,

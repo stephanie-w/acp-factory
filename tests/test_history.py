@@ -13,7 +13,11 @@ from rich.console import Console
 
 from acp_factory.cli import history_cmd
 from acp_factory.config import FactoryConfig, FleetConfig, resolve_runs_dir
-from acp_factory.history import list_fleet_run_history, list_run_history
+from acp_factory.history import (
+    list_fleet_run_history,
+    list_run_history,
+    summarize_issue_lifecycle,
+)
 from acp_factory.runner import RunArtifactStore, RunMetadata
 
 
@@ -550,3 +554,203 @@ def test_history_cmd_reads_resolved_runs_dir(
 
     data = json.loads(out.getvalue())
     assert [r["run_id"] for r in data] == ["external-run"]
+
+
+def test_summarize_issue_lifecycle_aggregates_per_stage() -> None:
+    """AC-1: matching issue runs aggregate per stage in chronological order."""
+    records = [
+        {
+            "run_id": "r3",
+            "stage": "review",
+            "issue_number": 42,
+            "repo_slug": "Org/Repo",
+            "attempts_used": 1,
+            "duration_seconds": 2.0,
+            "usage": {
+                "total_turns": 2,
+                "total_tokens": 300,
+                "total_cost_usd": 0.003,
+                "telemetry_available": True,
+            },
+            "used_skills": ["reviewer", "tdd-builder"],
+        },
+        {
+            "run_id": "r2",
+            "stage": "build",
+            "issue_number": 42,
+            "repo_slug": "org/repo",
+            "attempts_used": 2,
+            "duration_seconds": 2.5,
+            "usage": {
+                "total_turns": 2,
+                "total_tokens": 200,
+                "total_cost_usd": 0.002,
+                "telemetry_available": True,
+            },
+            "used_skills": ["builder-extra", "tdd-builder"],
+        },
+        {
+            "run_id": "r1",
+            "stage": "build",
+            "issue_number": 42,
+            "repo_slug": "org/repo",
+            "attempts_used": 1,
+            "duration_seconds": 1.0,
+            "usage": {
+                "total_turns": 1,
+                "total_tokens": 100,
+                "total_cost_usd": 0.001,
+                "telemetry_available": True,
+            },
+            "used_skills": ["tdd-builder"],
+        },
+        {
+            "run_id": "other-issue",
+            "stage": "build",
+            "issue_number": 7,
+            "repo_slug": "org/repo",
+        },
+        {
+            "run_id": "other-repo",
+            "stage": "review",
+            "issue_number": 42,
+            "repo_slug": "other/repo",
+        },
+        {
+            "run_id": "no-slug",
+            "stage": "triage",
+            "issue_number": 42,
+            "attempts_used": 1,
+            "duration_seconds": 0.5,
+        },
+    ]
+
+    summary = summarize_issue_lifecycle(records, issue_number=42, repo_slug="ORG/repo")
+
+    assert summary is not None
+    assert summary.source == "history"
+    assert [stage.stage for stage in summary.stages] == ["triage", "build", "review"]
+    build = summary.stages[1]
+    assert build.runs == 2
+    assert build.attempts == 3
+    assert build.duration_seconds == pytest.approx(3.5)
+    assert build.turns == 3
+    assert build.tokens == 300
+    assert build.cost_usd == pytest.approx(0.003)
+    assert build.telemetry_available is True
+    assert build.used_skills == ("builder-extra", "tdd-builder")
+    assert summary.total_runs == 4
+    assert summary.total_attempts == 5
+    assert summary.total_duration_seconds == pytest.approx(6.0)
+    assert summary.total_turns == 5
+    assert summary.total_tokens == 600
+    assert summary.total_cost_usd == pytest.approx(0.006)
+    assert summary.telemetry_available is True
+    assert summary.used_skills == ("builder-extra", "reviewer", "tdd-builder")
+
+
+@pytest.mark.parametrize(
+    "bad_record",
+    [
+        {
+            "issue_number": 7,
+            "stage": "build",
+            "attempts_used": True,
+            "duration_seconds": float("nan"),
+            "usage": "not-a-dict",
+            "used_skills": "tdd-builder",
+        },
+        {
+            "issue_number": 7,
+            "stage": "build",
+            "attempts_used": -2,
+            "duration_seconds": float("inf"),
+            "usage": {"total_turns": True, "total_tokens": -5, "total_cost_usd": -1},
+            "used_skills": [None, "", 3],
+        },
+    ],
+    ids=["non-dict-usage", "negative-and-bools"],
+)
+def test_summarize_issue_lifecycle_coerces_malformed_metrics(
+    bad_record: dict[str, object],
+) -> None:
+    """AC-1: malformed metric fields coerce to zero without raising."""
+    summary = summarize_issue_lifecycle([bad_record], issue_number=7)
+
+    assert summary is not None
+    assert summary.source == "history"
+    stage = summary.stages[0]
+    assert stage.stage == "build"
+    assert stage.attempts == 0
+    assert stage.duration_seconds == 0.0
+    assert stage.turns == 0
+    assert stage.tokens == 0
+    assert stage.cost_usd == 0.0
+    assert stage.telemetry_available is False
+    assert stage.used_skills == ()
+    assert summary.total_runs == 1
+
+
+@pytest.mark.parametrize(
+    ("factory_block", "expected"),
+    [
+        (
+            "<!-- factory:meta tokens=1234 cost=0.0567 turns=7 -->",
+            (1234, pytest.approx(0.0567), 7),
+        ),
+        ("", None),
+        ("<!-- factory:meta tokens=0 cost=0 turns=0 -->", None),
+        ("<!-- factory:meta tokens=abc cost=bad turns=-3 -->", None),
+    ],
+    ids=["populated", "absent", "all-zero", "malformed"],
+)
+def test_summarize_issue_lifecycle_meta_fallback(
+    factory_block: str, expected: tuple[int, float, int] | None
+) -> None:
+    """AC-3: absent local history falls back to factory meta totals or omits cleanly."""
+    summary = summarize_issue_lifecycle(
+        [], issue_number=99, factory_block=factory_block
+    )
+
+    if expected is None:
+        assert summary is None
+        return
+    assert summary is not None
+    assert summary.source == "meta"
+    assert summary.stages == ()
+    assert summary.total_runs == 0
+    assert summary.total_attempts == 0
+    assert summary.total_duration_seconds == 0.0
+    assert summary.total_tokens == expected[0]
+    assert summary.total_cost_usd == expected[1]
+    assert summary.total_turns == expected[2]
+    assert summary.telemetry_available is True
+    assert summary.used_skills == ()
+
+
+def test_summarize_issue_lifecycle_skips_unrelated_history(tmp_path: Path) -> None:
+    """AC-1: history read from disk only includes the target issue."""
+    runs_dir = tmp_path / ".factory" / "runs"
+    _write_run(
+        runs_dir,
+        "issue-7",
+        "2026-11-13T10:00:00+00:00",
+        issue_number=7,
+        attempts_used=1,
+        duration_seconds=1.0,
+    )
+    _write_run(
+        runs_dir,
+        "issue-8",
+        "2026-11-13T11:00:00+00:00",
+        issue_number=8,
+        attempts_used=1,
+        duration_seconds=2.0,
+    )
+
+    summary = summarize_issue_lifecycle(list_run_history(tmp_path), issue_number=7)
+
+    assert summary is not None
+    assert summary.total_runs == 1
+    assert summary.stages[0].runs == 1
+    assert summary.total_duration_seconds == pytest.approx(1.0)
