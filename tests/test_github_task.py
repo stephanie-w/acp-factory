@@ -6,6 +6,7 @@ import asyncio
 import json
 import subprocess
 import sys
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any, Literal
 from unittest.mock import AsyncMock, patch
@@ -1601,6 +1602,203 @@ async def test_run_gh_factory_token_override(tmp_path: Path) -> None:
     assert captured.get("env") is None
 
 
+class _FakeGhProc:
+    """Minimal stand-in for a finished `gh` subprocess."""
+
+    def __init__(
+        self, returncode: int, stdout: bytes = b"", stderr: bytes = b""
+    ) -> None:
+        self.returncode = returncode
+        self._stdout = stdout
+        self._stderr = stderr
+        self.received_stdin: bytes | None = None
+
+    async def communicate(self, input: bytes | None = None) -> tuple[bytes, bytes]:
+        self.received_stdin = input
+        return self._stdout, self._stderr
+
+
+def _fake_gh_exec(
+    procs: list[_FakeGhProc], calls: list[tuple[Any, Any]]
+) -> Callable[..., Awaitable[_FakeGhProc]]:
+    """Return a `create_subprocess_exec` stand-in serving `procs` in order."""
+
+    async def fake_exec(*args: object, **kwargs: Any) -> _FakeGhProc:
+        calls.append((args, kwargs))
+        return procs[len(calls) - 1]
+
+    return fake_exec
+
+
+@pytest.mark.parametrize(
+    ("args", "error"),
+    [
+        (["issue", "create", "--title", "t"], "dial tcp 140.82.121.5:443: i/o timeout"),
+        (["pr", "comment", "1", "--body", "x"], "TLS handshake timeout"),
+        (["issue", "view", "1"], "dial tcp: lookup api.github.com: no such host"),
+        (["issue", "edit", "1"], "error connecting to api.github.com"),
+    ],
+)
+async def test_run_gh_pre_connect_retries_and_succeeds(
+    tmp_path: Path, args: list[str], error: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    procs = [
+        _FakeGhProc(1, stderr=error.encode()),
+        _FakeGhProc(0, stdout=b"recovered\n"),
+    ]
+    calls: list[tuple[Any, Any]] = []
+
+    with (
+        patch(
+            "acp_factory.github.asyncio.create_subprocess_exec",
+            new=_fake_gh_exec(procs, calls),
+        ),
+        patch("acp_factory.github.asyncio.sleep", new=AsyncMock()) as sleep,
+        caplog.at_level("WARNING", logger="acp_factory.github"),
+    ):
+        out = await run_gh(args, cwd=tmp_path, input_text="payload", retry_backoff=1.0)
+
+    assert out == "recovered"
+    assert len(calls) == 2
+    assert [p.received_stdin for p in procs] == [b"payload", b"payload"]
+    sleep.assert_awaited_once_with(1.0)
+    assert error in caplog.text
+    assert "attempt 1/3" in caplog.text
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["issue", "view", "1"],
+        ["issue", "list"],
+        ["pr", "edit", "1", "--body-file", "-"],
+        ["issue", "status"],
+    ],
+)
+async def test_run_gh_post_connect_retries_for_idempotent_commands(
+    tmp_path: Path, args: list[str]
+) -> None:
+    procs = [
+        _FakeGhProc(1, stderr=b"HTTP 503: Service Unavailable"),
+        _FakeGhProc(0, stdout=b"ok"),
+    ]
+    calls: list[tuple[Any, Any]] = []
+
+    with (
+        patch(
+            "acp_factory.github.asyncio.create_subprocess_exec",
+            new=_fake_gh_exec(procs, calls),
+        ),
+        patch("acp_factory.github.asyncio.sleep", new=AsyncMock()),
+    ):
+        out = await run_gh(args, cwd=tmp_path, retry_backoff=0)
+
+    assert out == "ok"
+    assert len(calls) == 2
+
+
+@pytest.mark.parametrize(
+    ("args", "error"),
+    [
+        (["issue", "create", "--title", "t"], "connection reset by peer"),
+        (["pr", "comment", "1", "--body", "x"], "unexpected EOF"),
+        (["issue", "create", "--title", "t"], "HTTP 502: Bad Gateway"),
+        (["pr", "comment", "1", "--body", "x"], "HTTP 504 Gateway Timeout"),
+    ],
+)
+async def test_run_gh_post_connect_fails_fast_for_non_idempotent_commands(
+    tmp_path: Path, args: list[str], error: str
+) -> None:
+    procs = [_FakeGhProc(1, stderr=error.encode())]
+    calls: list[tuple[Any, Any]] = []
+
+    with (
+        patch(
+            "acp_factory.github.asyncio.create_subprocess_exec",
+            new=_fake_gh_exec(procs, calls),
+        ),
+        patch("acp_factory.github.asyncio.sleep", new=AsyncMock()) as sleep,
+        pytest.raises(GitHubError, match="failed \\(exit 1\\)"),
+    ):
+        await run_gh(args, cwd=tmp_path, retry_backoff=0)
+
+    assert len(calls) == 1
+    sleep.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        "HTTP 401: Bad credentials",
+        "HTTP 403: Resource not accessible by integration",
+        "HTTP 404: Not Found",
+        "HTTP 422: Validation Failed",
+        'Unknown JSON field: "blockedBy"',
+        "gh: authentication required",
+        "",
+    ],
+)
+async def test_run_gh_non_transient_errors_fail_fast(
+    tmp_path: Path, error: str
+) -> None:
+    procs = [_FakeGhProc(1, stderr=error.encode())]
+    calls: list[tuple[Any, Any]] = []
+
+    with (
+        patch(
+            "acp_factory.github.asyncio.create_subprocess_exec",
+            new=_fake_gh_exec(procs, calls),
+        ),
+        patch("acp_factory.github.asyncio.sleep", new=AsyncMock()) as sleep,
+        pytest.raises(GitHubError, match="failed \\(exit 1\\)"),
+    ):
+        await run_gh(["issue", "view", "1"], cwd=tmp_path)
+
+    assert len(calls) == 1
+    sleep.assert_not_awaited()
+
+
+async def test_run_gh_exhausts_transient_retries(tmp_path: Path) -> None:
+    procs = [_FakeGhProc(1, stderr=b"dial tcp: i/o timeout") for _ in range(3)]
+    calls: list[tuple[Any, Any]] = []
+
+    with (
+        patch(
+            "acp_factory.github.asyncio.create_subprocess_exec",
+            new=_fake_gh_exec(procs, calls),
+        ),
+        patch("acp_factory.github.asyncio.sleep", new=AsyncMock()) as sleep,
+        pytest.raises(GitHubError, match="failed \\(exit 1\\): dial tcp: i/o timeout"),
+    ):
+        await run_gh(
+            ["issue", "view", "1"], cwd=tmp_path, max_retries=2, retry_backoff=1.0
+        )
+
+    assert len(calls) == 3
+    assert [call.args[0] for call in sleep.await_args_list] == [1.0, 2.0]
+
+
+@pytest.mark.parametrize("max_retries", [0, -5])
+async def test_run_gh_zero_or_negative_max_retries_attempts_once(
+    tmp_path: Path, max_retries: int
+) -> None:
+    procs = [_FakeGhProc(1, stderr=b"dial tcp: i/o timeout")]
+    calls: list[tuple[Any, Any]] = []
+
+    with (
+        patch(
+            "acp_factory.github.asyncio.create_subprocess_exec",
+            new=_fake_gh_exec(procs, calls),
+        ),
+        patch("acp_factory.github.asyncio.sleep", new=AsyncMock()) as sleep,
+        pytest.raises(GitHubError),
+    ):
+        await run_gh(["issue", "view", "1"], cwd=tmp_path, max_retries=max_retries)
+
+    assert len(calls) == 1
+    sleep.assert_not_awaited()
+
+
 async def test_run_gh_timeout_kills_subprocess_and_raises(tmp_path: Path) -> None:
     class _StuckProc:
         returncode: int | None = None
@@ -1618,8 +1816,10 @@ async def test_run_gh_timeout_kills_subprocess_and_raises(tmp_path: Path) -> Non
             return self.returncode or 0
 
     proc = _StuckProc()
+    calls: list[tuple[Any, Any]] = []
 
     async def fake_exec(*args: object, **kwargs: Any) -> _StuckProc:
+        calls.append((args, kwargs))
         return proc
 
     with (
@@ -1629,6 +1829,7 @@ async def test_run_gh_timeout_kills_subprocess_and_raises(tmp_path: Path) -> Non
         await run_gh(["issue", "view", "1"], cwd=tmp_path, timeout=0.01)
 
     assert proc.killed is True
+    assert len(calls) == 1
 
 
 def test_render_pr_body_preserves_external_text() -> None:
