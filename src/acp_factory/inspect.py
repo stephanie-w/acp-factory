@@ -101,6 +101,7 @@ def _find_branch_transcript(branch_dir: Path, attempt: int) -> Path | None:
 
 def _resolve_branch_transcript(run_dir: Path, branch: str, attempt: int) -> Path:
     """Resolve `<run-dir>/<branch>` for `attempt`, listing branches on failure."""
+    _validate_branch_slug(branch)
     found = _find_branch_transcript(run_dir / branch, attempt)
     if found is not None:
         return found
@@ -142,11 +143,13 @@ def _iter_run_transcripts(run_dir: Path) -> list[tuple[str | None, str, Path]]:
         (p for p in run_dir.glob("attempt-*") if p.is_dir()), key=_attempt_sort_key
     )
     if flat_dirs:
-        return [
+        flat_entries = [
             (None, attempt_dir.name, path)
             for attempt_dir in flat_dirs
             if (path := _pick_transcript_in_attempt(attempt_dir)) is not None
         ]
+        if flat_entries:
+            return flat_entries
     entries: list[tuple[str | None, str, Path]] = []
     for slug in discover_run_branches(run_dir):
         for attempt_dir in _branch_attempt_dirs(run_dir / slug):
@@ -368,6 +371,19 @@ def search_text_lines(text: str, pattern: str) -> list[tuple[int, str]]:
     ]
 
 
+def _new_kind_bucket(kind: str) -> dict[str, Any]:
+    """Return an empty per-kind aggregation bucket."""
+    return {
+        "kind": kind,
+        "count": 0,
+        "failed": 0,
+        "total_duration_seconds": 0.0,
+        "timed_count": 0,
+        "max_duration_seconds": None,
+        "total_output_chars": 0,
+    }
+
+
 def _is_tool_call_failed(tc: dict[str, Any]) -> bool:
     exit_code = extract_tool_exit_code(tc)
     status = str(tc.get("status", ""))
@@ -398,18 +414,7 @@ def compute_transcript_stats(data: dict[str, Any], *, top: int = 10) -> dict[str
             failed_count += 1
         total_output_chars += out_len
 
-        bucket = by_kind_map.setdefault(
-            kind,
-            {
-                "kind": kind,
-                "count": 0,
-                "failed": 0,
-                "total_duration_seconds": 0.0,
-                "timed_count": 0,
-                "max_duration_seconds": None,
-                "total_output_chars": 0,
-            },
-        )
+        bucket = by_kind_map.setdefault(kind, _new_kind_bucket(kind))
         bucket["count"] += 1
         if failed:
             bucket["failed"] += 1
@@ -560,18 +565,7 @@ def compute_branched_run_stats(
                 )
             for kind_row in stats["by_kind"]:
                 kind = str(kind_row["kind"])
-                bucket = by_kind_map.setdefault(
-                    kind,
-                    {
-                        "kind": kind,
-                        "count": 0,
-                        "failed": 0,
-                        "total_duration_seconds": 0.0,
-                        "timed_count": 0,
-                        "max_duration_seconds": None,
-                        "total_output_chars": 0,
-                    },
-                )
+                bucket = by_kind_map.setdefault(kind, _new_kind_bucket(kind))
                 bucket["count"] += int(kind_row["count"])
                 bucket["failed"] += int(kind_row["failed"])
                 bucket["total_duration_seconds"] = round(

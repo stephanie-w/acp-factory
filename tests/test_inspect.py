@@ -1458,3 +1458,24 @@ def test_cli_stats_omits_skill_table_without_skill_runs(tmp_path: Path) -> None:
     res = CliRunner().invoke(app, ["stats", "--workspace", str(tmp_path)])
     assert res.exit_code == 0, res.output
     assert "Skill Usage" not in res.stdout
+
+
+def test_resolve_branch_transcript_validates_slug_directly(tmp_path: Path) -> None:
+    """`_resolve_branch_transcript` rejects path-traversal slugs even if called directly."""
+    from acp_factory.inspect import _resolve_branch_transcript
+
+    run_dir = _write_branched_run(tmp_path)
+    with pytest.raises(ValueError, match="Invalid branch slug"):
+        _resolve_branch_transcript(run_dir, "../../etc", 1)
+
+
+def test_iter_run_transcripts_falls_through_empty_flat_attempt(tmp_path: Path) -> None:
+    """Empty top-level `attempt-*` dirs fall through to branch transcript discovery."""
+    from acp_factory.inspect import _iter_run_transcripts
+
+    run_dir = _write_branched_run(tmp_path)
+    (run_dir / "attempt-1").mkdir()
+
+    entries = _iter_run_transcripts(run_dir)
+    branches = [branch for branch, _, _ in entries]
+    assert branches == ["prime", "security-auditor", "code-reviewer"]

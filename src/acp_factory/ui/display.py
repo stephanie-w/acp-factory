@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Sequence
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
@@ -25,6 +26,37 @@ if TYPE_CHECKING:
 
 
 console = Console(highlight=False)
+
+_CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]+")
+
+
+def _sanitize_terminal_text(value: str) -> str:
+    """Strip C0/C1 terminal control characters (including ANSI/OSC escapes)."""
+    return _CONTROL_CHARS_RE.sub("", value)
+
+
+def _safe_markup(value: str) -> str:
+    """Sanitize terminal control characters and escape Rich markup brackets."""
+    return escape(_sanitize_terminal_text(value))
+
+
+def _branch_status_line(
+    name: str,
+    *,
+    succeeded: bool,
+    attempts_used: int,
+    failure_reason: str | None = None,
+) -> str:
+    """Format the shared single-line pass/fail status for a completed stage branch."""
+    prefix = _safe_markup(f"[{name}]")
+    attempts = f"{attempts_used} attempt{'' if attempts_used == 1 else 's'}"
+    if succeeded:
+        line = f"[bold green]{prefix} ✓ passed[/bold green] ({attempts})"
+    else:
+        line = f"[bold red]{prefix} ✗ failed[/bold red] ({attempts})"
+    if failure_reason:
+        line += f": {_safe_markup(failure_reason)}"
+    return line
 
 
 class FactoryDisplay:
@@ -276,8 +308,8 @@ class FactoryDisplay:
         for index, stage in enumerate(summary.stages):
             tokens_cell = f"{stage.tokens:,}" if stage.telemetry_available else "-"
             cost_cell = f"${stage.cost_usd:.4f}" if stage.telemetry_available else "-"
-            row = [
-                stage.stage,
+            row: list[str | Text] = [
+                Text(_sanitize_terminal_text(stage.stage)),
                 str(stage.runs),
                 str(stage.attempts),
                 f"{stage.duration_seconds:.1f}s",
@@ -286,10 +318,14 @@ class FactoryDisplay:
                 cost_cell,
             ]
             if show_skills:
-                row.append(", ".join(stage.used_skills) or "-")
+                skills_text = (
+                    ", ".join(_sanitize_terminal_text(s) for s in stage.used_skills)
+                    or "-"
+                )
+                row.append(Text(skills_text))
             table.add_row(*row, end_section=index == last_index)
 
-        total_row = [
+        total_row: list[str | Text] = [
             "[bold]Total[/bold]",
             f"[bold]{summary.total_runs}[/bold]",
             f"[bold]{summary.total_attempts}[/bold]",
@@ -307,7 +343,10 @@ class FactoryDisplay:
             ),
         ]
         if show_skills:
-            total_row.append(f"[bold]{', '.join(summary.used_skills)}[/bold]")
+            total_skills = ", ".join(
+                _sanitize_terminal_text(s) for s in summary.used_skills
+            )
+            total_row.append(Text(total_skills, style="bold"))
         table.add_row(*total_row)
         self.console.print(table)
 
@@ -421,18 +460,14 @@ class FactoryDisplay:
 
         self.console.print()
         for outcome in outcomes:
-            prefix = escape(f"[{outcome.name}]")
-            attempts = (
-                f"{outcome.attempts_used} attempt"
-                f"{'' if outcome.attempts_used == 1 else 's'}"
+            self.console.print(
+                _branch_status_line(
+                    outcome.name,
+                    succeeded=outcome.succeeded,
+                    attempts_used=outcome.attempts_used,
+                    failure_reason=outcome.failure_reason,
+                )
             )
-            if outcome.succeeded:
-                line = f"[bold green]{prefix} ✓ passed[/bold green] ({attempts})"
-            else:
-                line = f"[bold red]{prefix} ✗ failed[/bold red] ({attempts})"
-            if outcome.failure_reason:
-                line += f": {escape(outcome.failure_reason)}"
-            self.console.print(line)
 
             if not outcome.succeeded and outcome.check_history:
                 for result in outcome.check_history[-1]:
@@ -442,7 +477,9 @@ class FactoryDisplay:
             if outcome.last_response_text.strip():
                 self.show_response_preview(
                     outcome.last_response_text,
-                    title=(f"[dim]{escape(outcome.name)} — Response (truncated)[/dim]"),
+                    title=(
+                        f"[dim]{_safe_markup(outcome.name)} — Response (truncated)[/dim]"
+                    ),
                 )
 
 
@@ -494,6 +531,10 @@ class ConcurrentBranchDisplay:
                 for state in self._states:
                     if state.status in {"pending", "running", "checking"}:
                         state.status = "skipped"
+                        if self._live is None:
+                            self._emit(
+                                f"[dim]{_safe_markup(f'[{state.name}]')} skipped[/dim]"
+                            )
                 self._refresh()
         finally:
             if self._live is not None:
@@ -519,19 +560,15 @@ class ConcurrentBranchDisplay:
         state.status = "passed" if outcome.succeeded else "failed"
         state.attempt = outcome.attempts_used
         state.max_attempts = max(state.max_attempts, outcome.attempts_used)
-
-        prefix = escape(f"[{outcome.name}]")
-        attempts = (
-            f"{outcome.attempts_used} attempt"
-            f"{'' if outcome.attempts_used == 1 else 's'}"
-        )
-        if outcome.succeeded:
-            line = f"[bold green]{prefix} ✓ passed[/bold green] ({attempts})"
-        else:
-            line = f"[bold red]{prefix} ✗ failed[/bold red] ({attempts})"
         if outcome.failure_reason:
             state.detail = outcome.failure_reason
-            line += f": {escape(outcome.failure_reason)}"
+
+        line = _branch_status_line(
+            outcome.name,
+            succeeded=outcome.succeeded,
+            attempts_used=outcome.attempts_used,
+            failure_reason=outcome.failure_reason,
+        )
 
         self._emit(line)
         self._refresh()
@@ -573,10 +610,10 @@ class ConcurrentBranchDisplay:
                 f"{state.attempt}/{state.max_attempts}" if state.max_attempts else "-"
             )
             table.add_row(
-                escape(state.name),
+                _safe_markup(state.name),
                 state.status,
                 attempt,
-                escape(state.detail),
+                _safe_markup(state.detail),
             )
         return table
 
@@ -596,7 +633,7 @@ class _BranchDisplay(FactoryDisplay):
 
     @property
     def _prefix(self) -> str:
-        return escape(f"[{self._branch_name}]")
+        return _safe_markup(f"[{self._branch_name}]")
 
     def agent_turn_status(
         self,
@@ -623,7 +660,7 @@ class _BranchDisplay(FactoryDisplay):
     def show_phase_banner(self, title: str, style: str = "cyan") -> None:
         """Emit one atomic phase/check line for this branch."""
         self._coordinator._record_checking(self._branch_name, title)
-        self._coordinator._emit(f"{self._prefix} {escape(title)}")
+        self._coordinator._emit(f"{self._prefix} {_safe_markup(title)}")
         self._coordinator._refresh()
 
     def show_check_result(self, result: CheckResult) -> None:
@@ -633,13 +670,13 @@ class _BranchDisplay(FactoryDisplay):
         if result.passed:
             line = (
                 f"{self._prefix} [bold green]✓ PASS[/bold green] "
-                f"{escape(f'[{kind}]')} [bold]{escape(result.name)}[/bold] "
+                f"{escape(f'[{kind}]')} [bold]{_safe_markup(result.name)}[/bold] "
                 f"[dim]({result.duration_seconds:.2f}s)[/dim]"
             )
         else:
             line = (
                 f"{self._prefix} [bold red]✗ FAIL[/bold red] "
-                f"{escape(f'[{kind}]')} [bold]{escape(result.name)}[/bold] "
+                f"{escape(f'[{kind}]')} [bold]{_safe_markup(result.name)}[/bold] "
                 f"[dim](exit={result.exit_code}, "
                 f"{result.duration_seconds:.2f}s)[/dim]"
             )

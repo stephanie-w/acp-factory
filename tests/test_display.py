@@ -91,7 +91,8 @@ def test_concurrent_branch_display_non_tty_emits_atomic_prefixed_lines() -> None
     output = buffer.getvalue()
     lines = [line for line in output.splitlines() if line.strip()]
     assert lines
-    assert all(line.startswith("[code-reviewer]") for line in lines)
+    assert all(line.startswith("[code-reviewer]") for line in lines[:-1])
+    assert lines[-1] == "[security-auditor] skipped"
     assert "Validation Checks (Attempt 1/2)" in output
     assert "✓ PASS" not in output
     assert "✗ FAIL" in output
@@ -240,3 +241,80 @@ def test_concurrent_branch_display_exported_from_ui_package() -> None:
     from acp_factory.ui import ConcurrentBranchDisplay as Exported
 
     assert Exported is ConcurrentBranchDisplay
+
+
+def test_concurrent_branch_display_emits_skipped_in_non_tty() -> None:
+    """Pending branches emit an atomic skipped line on exit in non-TTY mode."""
+    display, buffer = _display(terminal=False)
+    with ConcurrentBranchDisplay(
+        display, ["code-reviewer", "security-auditor"]
+    ) as coord:
+        coord.mark_completed(
+            BranchRunOutcome(
+                name="code-reviewer",
+                agent="opencode",
+                succeeded=False,
+                attempts_used=1,
+                failure_reason="Budget cap breached",
+            )
+        )
+
+    output = buffer.getvalue()
+    assert "[code-reviewer] ✗ failed (1 attempt): Budget cap breached" in output
+    assert "[security-auditor] skipped" in output
+
+
+def test_display_sanitizes_control_chars_and_rich_markup() -> None:
+    """Untrusted stage/skill/branch strings cannot inject OSC escapes or Rich links."""
+    from acp_factory.history import IssueLifecycleSummary, StageLifecycleStats
+
+    display, buffer = _display(terminal=True)
+    summary = IssueLifecycleSummary(
+        issue_number=161,
+        source="history",
+        stages=(
+            StageLifecycleStats(
+                stage="[link=https://evil.example]spec[/link]\x1b]52;c;ZGF0YQ==\x07",
+                runs=1,
+                attempts=1,
+                duration_seconds=1.0,
+                turns=1,
+                tokens=100,
+                cost_usd=0.001,
+                telemetry_available=True,
+                used_skills=("[reverse]skill-a[/reverse]\x1b[31m",),
+            ),
+        ),
+        total_runs=1,
+        total_attempts=1,
+        total_duration_seconds=1.0,
+        total_turns=1,
+        total_tokens=100,
+        total_cost_usd=0.001,
+        telemetry_available=True,
+        used_skills=("[reverse]skill-a[/reverse]\x1b[31m",),
+    )
+    display.show_issue_lifecycle_summary(summary)
+
+    rendered = buffer.getvalue()
+    assert "\x1b]8;" not in rendered
+    assert "\x1b]52;" not in rendered
+    assert "[link=https://evil.example]spec[/link]" in rendered
+
+    display2, buffer2 = _display(terminal=False)
+    with ConcurrentBranchDisplay(display2, ["rev\x1b]52;c;abc\x07"]) as coord:
+        branch_ui = coord.for_branch("rev\x1b]52;c;abc\x07")
+        branch_ui.show_attempt_banner(1, 2)
+        coord.mark_completed(
+            BranchRunOutcome(
+                name="rev\x1b]52;c;abc\x07",
+                agent="opencode",
+                succeeded=False,
+                attempts_used=1,
+                failure_reason="err\x1b]52;c;def\x07",
+            )
+        )
+
+    out2 = buffer2.getvalue()
+    assert "\x1b]52;" not in out2
+    assert "\x07" not in out2
