@@ -906,6 +906,10 @@ def _state_description(
 ) -> str:
     """Render a human-gate/stage description for a task's `factory:*` labels."""
     fac_labels = [lbl for lbl in t.labels if lbl.startswith("factory:")]
+    if t.state.upper() != "CLOSED" and len(fac_labels) > 1:
+        return (
+            f"[bold red]⚠️ Multiple factory labels ({', '.join(fac_labels)})[/bold red]"
+        )
     active_stage = t.stage_for_config(config)
     if active_stage:
         if blockers:

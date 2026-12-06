@@ -384,3 +384,113 @@ def test_issue_cli_force_runs_blocked_issue(tmp_path: Path) -> None:
 
     assert result.exit_code == 0, result.output
     mock_run.assert_awaited_once()
+
+
+def test_status_cmd_flags_multiple_factory_labels(tmp_path: Path) -> None:
+    """`status` flags open issues with more than one `factory:*` label."""
+    from acp_factory.task import LABEL_SPEC_READY
+
+    tasks = [
+        TaskContext(
+            issue_number=60,
+            title="Multiple labels",
+            url="https://github.com/acme/repo/issues/60",
+            labels=[LABEL_SPEC_READY, LABEL_BUILD],
+        ),
+        TaskContext(
+            issue_number=61,
+            title="Normal single label",
+            url="https://github.com/acme/repo/issues/61",
+            labels=[LABEL_SPEC],
+        ),
+    ]
+    out = StringIO()
+    with (
+        patch(
+            "acp_factory.cli.list_all_factory_issues",
+            new_callable=AsyncMock,
+            return_value=tasks,
+        ),
+        patch(
+            "acp_factory.cli.console",
+            new=Console(file=out, force_terminal=False, width=220),
+        ),
+    ):
+        status_cmd(workspace=tmp_path, fleet=False)
+
+    rendered = " ".join(out.getvalue().split())
+    assert "Multiple factory labels (factory:spec-ready, factory:build)" in rendered
+    assert "Actionable (spec)" in rendered
+
+
+def test_issue_cli_rejects_multiple_factory_labels_without_force(
+    tmp_path: Path,
+) -> None:
+    """`issue <N>` fails fast when more than one `factory:*` label is present."""
+    from acp_factory.task import LABEL_SPEC_READY
+
+    task = TaskContext(
+        issue_number=70,
+        title="Multiple labels",
+        url="https://github.com/acme/repo/issues/70",
+        labels=[LABEL_SPEC_READY, LABEL_BUILD],
+    )
+    run_factory = AsyncMock()
+
+    with (
+        patch("acp_factory.runner.loop.fetch_issue", new=AsyncMock(return_value=task)),
+        patch("acp_factory.runner.loop.run_factory", new=run_factory),
+    ):
+        result = CliRunner().invoke(
+            app, ["issue", "70", "--workspace", str(tmp_path), "--offline"]
+        )
+
+    assert result.exit_code == 1
+    assert "Issue Stage Error" in result.output
+    assert "multiple factory:* labels" in result.output
+    assert "factory:spec-ready" in result.output
+    assert "factory:build" in result.output
+    run_factory.assert_not_awaited()
+
+
+def test_issue_cli_force_overrides_multiple_factory_labels(tmp_path: Path) -> None:
+    """`issue <N> --force` bypasses the multiple-label guard."""
+    from acp_factory.task import LABEL_SPEC_READY
+
+    task = TaskContext(
+        issue_number=71,
+        title="Force multiple labels",
+        url="https://github.com/acme/repo/issues/71",
+        labels=[LABEL_SPEC_READY, LABEL_BUILD],
+    )
+    outcome = FactoryRunOutcome(
+        succeeded=True,
+        exit_code=0,
+        attempts_used=1,
+        total_duration_seconds=0.1,
+        last_response_text="Implemented.\nSTATUS: READY",
+    )
+
+    with (
+        patch("acp_factory.runner.loop.fetch_issue", new=AsyncMock(return_value=task)),
+        patch(
+            "acp_factory.runner.loop.run_factory",
+            new=AsyncMock(return_value=outcome),
+        ) as mock_run,
+        patch("acp_factory.runner.loop.update_issue_factory_block", new=AsyncMock()),
+        patch("acp_factory.runner.loop.transition_issue_label", new=AsyncMock()),
+    ):
+        result = CliRunner().invoke(
+            app,
+            [
+                "issue",
+                "71",
+                "--workspace",
+                str(tmp_path),
+                "--offline",
+                "--force",
+            ],
+        )
+
+    assert result.exit_code == 0, result.output
+    mock_run.assert_awaited_once()

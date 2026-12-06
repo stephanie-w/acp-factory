@@ -194,6 +194,13 @@ async def run_issue_stage(
     if not effective_repo_slug:
         effective_repo_slug = resolved_workspace.name
 
+    factory_labels = [lbl for lbl in task.labels if lbl.startswith("factory:")]
+    if task.state.upper() != "CLOSED" and len(factory_labels) > 1 and not force:
+        raise ValueError(
+            f"Issue #{issue_number} has multiple factory:* labels: "
+            f"{', '.join(factory_labels)}. Keep only one or pass --force to override."
+        )
+
     current_stage = task.stage_for_config(base_cfg)
     requested_stage = (stage_override or "").strip() or None
     if requested_stage is not None and not force:
