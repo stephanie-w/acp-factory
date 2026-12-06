@@ -3,14 +3,22 @@
 from __future__ import annotations
 
 import ast
+import asyncio
+import json
 import logging
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from acp_factory.acp.events import UsageTotals
-from acp_factory.config import FactoryConfig, StageBranchConfig
+from acp_factory.acp.client import TurnResult
+from acp_factory.acp.events import TurnSummary, UsageTotals
+from acp_factory.config import (
+    AgentConfig,
+    BudgetConfig,
+    FactoryConfig,
+    StageBranchConfig,
+)
 from acp_factory.runner import FactoryRunOutcome, loop, orchestrator, run_factory
 from acp_factory.runner.artifacts import BranchRunOutcome
 from acp_factory.runner.checks import CheckResult
@@ -18,6 +26,8 @@ from acp_factory.runner.orchestrator import (
     _assemble_branch_results,
     _BranchExecutionResult,
     _execute_branch,
+    _run_session_loop,
+    _RunBudgetCoordinator,
     _SessionLoopOutcome,
 )
 from acp_factory.ui.display import FactoryDisplay
@@ -211,3 +221,496 @@ async def test_execute_branch_agent_override_starts_fresh_session(
     assert result.outcome.forked is False
     assert result.outcome.parent_session_id is None
     assert result.outcome.failure_reason == "budget exhausted"
+
+
+def _concurrent_branch_config(
+    *branches: StageBranchConfig, concurrency: int
+) -> FactoryConfig:
+    return FactoryConfig(
+        task="Review the change.\n\n## Task Context\nIssue #168 review context.",
+        active_stage="review",
+        agent=AgentConfig(read_only=True),
+        branch_concurrency=concurrency,
+        branches=list(branches),
+    )
+
+
+def _install_branch_session_loop(monkeypatch: pytest.MonkeyPatch, handler: Any) -> None:
+    """Fake branch sessions while keeping the prime turn a simple success."""
+
+    async def fake_session_loop(**kwargs: Any) -> _SessionLoopOutcome:
+        context_tag = kwargs["context_tag"]
+        if " · " not in context_tag:
+            return _SessionLoopOutcome(
+                succeeded=True,
+                attempts_used=1,
+                last_response_text="prime context",
+                turns_used=1,
+            )
+        return await handler(context_tag.split(" · ", 1)[1], kwargs)
+
+    monkeypatch.setattr(orchestrator, "_run_session_loop", fake_session_loop)
+
+
+def _branch_session_outcome(
+    name: str,
+    *,
+    succeeded: bool = True,
+    budget_breached: bool = False,
+    failure_reason: str | None = None,
+    check_names: tuple[str, ...] = (),
+) -> _SessionLoopOutcome:
+    return _SessionLoopOutcome(
+        succeeded=succeeded,
+        attempts_used=1,
+        last_response_text=f"{name} report\nSTATUS: PASS",
+        failure_reason=failure_reason,
+        budget_breached=budget_breached,
+        turns_used=1,
+        check_history=[[_check_result(name) for name in check_names]]
+        if check_names
+        else [],
+    )
+
+
+async def test_branch_concurrency_bounds_parallel_branches(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """AC-1: three read-only branches with concurrency 2 never exceed 2 active."""
+    branches = [
+        StageBranchConfig(name=f"branch-{index}", prompt=f"Review {index}.")
+        for index in range(1, 4)
+    ]
+    cfg = _concurrent_branch_config(*branches, concurrency=2)
+    active = 0
+    max_active = 0
+    overlap = asyncio.Event()
+
+    async def handler(name: str, kwargs: dict[str, Any]) -> _SessionLoopOutcome:
+        nonlocal active, max_active
+        active += 1
+        max_active = max(max_active, active)
+        try:
+            if active >= 2:
+                overlap.set()
+            await asyncio.wait_for(overlap.wait(), timeout=2)
+            return _branch_session_outcome(name)
+        finally:
+            active -= 1
+
+    _install_branch_session_loop(monkeypatch, handler)
+
+    outcome = await run_factory(cfg, tmp_path)
+
+    assert outcome.succeeded is True
+    assert [branch.name for branch in outcome.branch_outcomes] == [
+        "branch-1",
+        "branch-2",
+        "branch-3",
+    ]
+    assert max_active == 2
+
+
+async def test_branch_concurrency_one_stays_sequential(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """AC-1: concurrency 1 keeps branch execution serialized."""
+    branches = [
+        StageBranchConfig(name=f"branch-{index}", prompt=f"Review {index}.")
+        for index in range(1, 4)
+    ]
+    cfg = _concurrent_branch_config(*branches, concurrency=1)
+    active = 0
+    max_active = 0
+
+    async def handler(name: str, kwargs: dict[str, Any]) -> _SessionLoopOutcome:
+        nonlocal active, max_active
+        active += 1
+        max_active = max(max_active, active)
+        try:
+            # Yielding twice would expose overlap if branches ran concurrently.
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+            return _branch_session_outcome(name)
+        finally:
+            active -= 1
+
+    _install_branch_session_loop(monkeypatch, handler)
+
+    outcome = await run_factory(cfg, tmp_path)
+
+    assert outcome.succeeded is True
+    assert max_active == 1
+
+
+async def test_branch_concurrency_preserves_declared_order(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """AC-2: branch 2 finishing first still yields declared-order outputs."""
+    branches = [
+        StageBranchConfig(name="branch-1", prompt="Review one."),
+        StageBranchConfig(name="branch-2", prompt="Review two."),
+    ]
+    cfg = _concurrent_branch_config(*branches, concurrency=2)
+    branch_two_done = asyncio.Event()
+    completion_order: list[str] = []
+
+    async def handler(name: str, kwargs: dict[str, Any]) -> _SessionLoopOutcome:
+        if name == "branch-1":
+            await asyncio.wait_for(branch_two_done.wait(), timeout=2)
+        else:
+            branch_two_done.set()
+        completion_order.append(name)
+        return _branch_session_outcome(name, check_names=(f"check-{name}",))
+
+    _install_branch_session_loop(monkeypatch, handler)
+
+    outcome = await run_factory(cfg, tmp_path)
+
+    assert completion_order == ["branch-2", "branch-1"]
+    assert [branch.name for branch in outcome.branch_outcomes] == [
+        "branch-1",
+        "branch-2",
+    ]
+    assert [result.name for results in outcome.check_history for result in results] == [
+        "check-branch-1",
+        "check-branch-2",
+    ]
+    assert outcome.run_dir is not None
+    run_meta = json.loads((outcome.run_dir / "run.json").read_text(encoding="utf-8"))
+    assert [branch["name"] for branch in run_meta["branches"]] == [
+        "branch-1",
+        "branch-2",
+    ]
+    report = (outcome.run_dir / "report.md").read_text(encoding="utf-8")
+    assert report.index("branch-1 report") < report.index("branch-2 report")
+
+
+async def test_branch_concurrency_read_only_guard_falls_back_to_sequential(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """AC-3: a writable branch bypassing validation forces sequential fallback."""
+    branches = [
+        StageBranchConfig(name=f"branch-{index}", prompt=f"Review {index}.")
+        for index in range(1, 4)
+    ]
+    cfg = _concurrent_branch_config(*branches, concurrency=2)
+    # Simulate a validation bypass (mutation/model_construct) after construction.
+    cfg.agent = cfg.agent.model_copy(update={"read_only": False})
+    active = 0
+    max_active = 0
+
+    async def handler(name: str, kwargs: dict[str, Any]) -> _SessionLoopOutcome:
+        nonlocal active, max_active
+        active += 1
+        max_active = max(max_active, active)
+        try:
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+            return _branch_session_outcome(name)
+        finally:
+            active -= 1
+
+    _install_branch_session_loop(monkeypatch, handler)
+
+    with caplog.at_level(logging.WARNING, logger="acp_factory.runner.orchestrator"):
+        outcome = await run_factory(cfg, tmp_path)
+
+    assert outcome.succeeded is True
+    assert max_active == 1
+    assert "falling back to sequential execution" in caplog.text
+
+
+def _fake_loop_client(
+    *,
+    usage: dict[str, Any],
+    barrier: asyncio.Event | None = None,
+    counter: list[int] | None = None,
+) -> type:
+    class FakeLoopClient:
+        def __init__(self, **kwargs: Any) -> None:
+            self.kwargs = kwargs
+            self.session_id = "fake-session"
+            self.forked = False
+            self.tracker = type("Tracker", (), {"history": []})()
+
+        async def __aenter__(self) -> FakeLoopClient:
+            return self
+
+        async def __aexit__(self, *args: object) -> None:
+            return None
+
+        async def send_prompt(
+            self,
+            prompt: str,
+            *,
+            timeout: float | None = None,
+            budget_check: Any = None,
+        ) -> TurnResult:
+            breach = budget_check and budget_check(
+                *(
+                    (
+                        usage.get("total_tokens", 0),
+                        0.0,
+                    )
+                    if "total_tokens" in usage
+                    else (0, usage.get("cost", {}).get("amount", 0.0))
+                )
+            )
+            if counter is not None:
+                counter[0] += 1
+                if barrier is not None and counter[0] >= 2:
+                    barrier.set()
+            if barrier is not None:
+                await barrier.wait()
+            effective_usage = {} if breach else usage
+            summary = TurnSummary(
+                prompt=prompt,
+                response_text="done",
+                thought_text="",
+                stop_reason="cancelled" if breach else "end_turn",
+                duration_seconds=0.01,
+                tool_call_count=0,
+                usage=effective_usage,
+            )
+            return TurnResult(
+                stop_reason=summary.stop_reason,
+                summary=summary,
+                budget_breach=breach,
+            )
+
+    return FakeLoopClient
+
+
+async def test_shared_budget_turn_reservation_is_atomic(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """AC-4: two concurrent sessions share one max_turns slot."""
+    run_usage = UsageTotals()
+    cumulative_usage = UsageTotals()
+    coordinator = _RunBudgetCoordinator(
+        BudgetConfig(max_turns=1), run_usage, cumulative_usage
+    )
+    fake_client = _fake_loop_client(usage={"total_tokens": 5})
+    monkeypatch.setattr(orchestrator, "FactoryACPClient", fake_client)
+    config = FactoryConfig(task="review")
+
+    async def run_one() -> _SessionLoopOutcome:
+        return await _run_session_loop(
+            config=config,
+            agent_config=config.agent,
+            task="review",
+            checks=[],
+            active_cwd=tmp_path,
+            ui=FactoryDisplay(quiet=True),
+            run_id="run-168",
+            run_usage=run_usage,
+            cumulative_usage=cumulative_usage,
+            turns_used=coordinator.turns_reserved,
+            context_tag="review",
+            budget_coordinator=coordinator,
+        )
+
+    first, second = await asyncio.gather(run_one(), run_one())
+
+    assert coordinator.turns_reserved == 1
+    assert run_usage.turns == 1
+    assert cumulative_usage.turns == 1
+    assert [first.budget_breached, second.budget_breached] == [False, True]
+    assert "max_turns" in (second.failure_reason or "")
+
+
+@pytest.mark.parametrize(
+    ("usage", "budget", "expected_tokens", "expected_cost", "reason_fragment"),
+    [
+        (
+            {"total_tokens": 60},
+            BudgetConfig(max_tokens_per_run=100),
+            60,
+            0.0,
+            "max_tokens_per_run",
+        ),
+        (
+            {"cost": {"amount": 0.6}},
+            BudgetConfig(max_cost_usd=1.0),
+            0,
+            0.6,
+            "max_cost_usd",
+        ),
+    ],
+    ids=["tokens", "cost"],
+)
+async def test_shared_budget_combines_in_flight_usage(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    usage: dict[str, Any],
+    budget: BudgetConfig,
+    expected_tokens: int,
+    expected_cost: float,
+    reason_fragment: str,
+) -> None:
+    """AC-4: concurrent in-flight turns are summed for a mid-turn usage breach."""
+    run_usage = UsageTotals()
+    cumulative_usage = UsageTotals()
+    coordinator = _RunBudgetCoordinator(budget, run_usage, cumulative_usage)
+    barrier = asyncio.Event()
+    counter = [0]
+    fake_client = _fake_loop_client(usage=usage, barrier=barrier, counter=counter)
+    monkeypatch.setattr(orchestrator, "FactoryACPClient", fake_client)
+    config = FactoryConfig(task="review")
+
+    async def run_one() -> _SessionLoopOutcome:
+        return await _run_session_loop(
+            config=config,
+            agent_config=config.agent,
+            task="review",
+            checks=[],
+            active_cwd=tmp_path,
+            ui=FactoryDisplay(quiet=True),
+            run_id="run-168",
+            run_usage=run_usage,
+            cumulative_usage=cumulative_usage,
+            turns_used=coordinator.turns_reserved,
+            context_tag="review",
+            budget_coordinator=coordinator,
+        )
+
+    await asyncio.gather(run_one(), run_one())
+
+    assert coordinator.in_flight_usage == {}
+    assert coordinator.breach_reason is not None
+    assert reason_fragment in coordinator.breach_reason
+    # Only the non-breaching turn contributes completed usage; the breach itself
+    # came from combining both in-flight turns.
+    assert run_usage.tokens == expected_tokens
+    assert run_usage.cost_usd == pytest.approx(expected_cost)
+
+
+async def test_branch_concurrency_cancels_siblings_on_budget_breach(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """AC-5: a budget breach cancels in-flight siblings and never starts queue."""
+    branches = [
+        StageBranchConfig(name=f"branch-{index}", prompt=f"Review {index}.")
+        for index in range(1, 4)
+    ]
+    cfg = _concurrent_branch_config(*branches, concurrency=2)
+    started: list[str] = []
+    teardown: list[str] = []
+    branch_two_started = asyncio.Event()
+
+    async def handler(name: str, kwargs: dict[str, Any]) -> _SessionLoopOutcome:
+        started.append(name)
+        if name == "branch-1":
+            await asyncio.wait_for(branch_two_started.wait(), timeout=2)
+            return _branch_session_outcome(
+                name,
+                succeeded=False,
+                budget_breached=True,
+                failure_reason=(
+                    "Budget cap breached: run tokens 120 exceeded "
+                    "max_tokens_per_run (100)"
+                ),
+            )
+        if name == "branch-2":
+            branch_two_started.set()
+            try:
+                await asyncio.wait_for(asyncio.Event().wait(), timeout=2)
+            except asyncio.CancelledError:
+                teardown.append(name)
+                raise
+        return _branch_session_outcome(name)
+
+    _install_branch_session_loop(monkeypatch, handler)
+
+    outcome = await run_factory(cfg, tmp_path)
+
+    assert teardown == ["branch-2"]
+    assert "branch-3" not in started
+    assert outcome.succeeded is False
+    assert outcome.budget_breached is True
+    assert "max_tokens_per_run" in (outcome.failure_reason or "")
+    assert [branch.name for branch in outcome.branch_outcomes] == ["branch-1"]
+
+
+async def test_branch_concurrency_non_budget_failure_keeps_siblings(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """AC-5: a non-budget branch failure lets sibling branches finish."""
+    branches = [
+        StageBranchConfig(name="branch-1", prompt="Review one."),
+        StageBranchConfig(name="branch-2", prompt="Review two."),
+    ]
+    cfg = _concurrent_branch_config(*branches, concurrency=2)
+    branch_two_started = asyncio.Event()
+    branch_one_done = asyncio.Event()
+    teardown: list[str] = []
+
+    async def handler(name: str, kwargs: dict[str, Any]) -> _SessionLoopOutcome:
+        try:
+            if name == "branch-1":
+                await asyncio.wait_for(branch_two_started.wait(), timeout=2)
+                branch_one_done.set()
+                return _branch_session_outcome(
+                    name, succeeded=False, failure_reason="review incomplete"
+                )
+            branch_two_started.set()
+            await asyncio.wait_for(branch_one_done.wait(), timeout=2)
+            return _branch_session_outcome(name)
+        except asyncio.CancelledError:
+            teardown.append(name)
+            raise
+
+    _install_branch_session_loop(monkeypatch, handler)
+
+    outcome = await run_factory(cfg, tmp_path)
+
+    assert teardown == []
+    assert [branch.name for branch in outcome.branch_outcomes] == [
+        "branch-1",
+        "branch-2",
+    ]
+    assert outcome.succeeded is False
+    assert outcome.budget_breached is False
+    assert "Branch 'branch-1' failed: review incomplete" in (
+        outcome.failure_reason or ""
+    )
+
+
+async def test_branch_concurrency_external_cancel_tears_down_siblings(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """AC-5: cancelling the run tears down every in-flight branch task."""
+    branches = [
+        StageBranchConfig(name="branch-1", prompt="Review one."),
+        StageBranchConfig(name="branch-2", prompt="Review two."),
+    ]
+    cfg = _concurrent_branch_config(*branches, concurrency=2)
+    both_started = asyncio.Event()
+    active = 0
+    teardown: list[str] = []
+
+    async def handler(name: str, kwargs: dict[str, Any]) -> _SessionLoopOutcome:
+        nonlocal active
+        active += 1
+        if active >= 2:
+            both_started.set()
+        try:
+            await asyncio.wait_for(asyncio.Event().wait(), timeout=2)
+        except asyncio.CancelledError:
+            teardown.append(name)
+            raise
+        return _branch_session_outcome(name)
+
+    _install_branch_session_loop(monkeypatch, handler)
+
+    run_task = asyncio.create_task(run_factory(cfg, tmp_path))
+    await asyncio.wait_for(both_started.wait(), timeout=2)
+    run_task.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await run_task
+
+    assert sorted(teardown) == ["branch-1", "branch-2"]

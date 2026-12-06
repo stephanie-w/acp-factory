@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import logging
 import re
@@ -17,7 +18,13 @@ from typing import Any
 from ..acp.client import FactoryACPClient
 from ..acp.events import UsageTotals
 from ..acp.spawn import ProcessSpawner
-from ..config import AgentConfig, CheckConfig, FactoryConfig, StageBranchConfig
+from ..config import (
+    AgentConfig,
+    BudgetConfig,
+    CheckConfig,
+    FactoryConfig,
+    StageBranchConfig,
+)
 from ..github import DryRunPlan
 from ..task import format_dirty_files_block
 from ..ui.display import FactoryDisplay
@@ -189,6 +196,98 @@ def _branch_checks(branch: StageBranchConfig) -> list[CheckConfig]:
     ]
 
 
+class _RunBudgetCoordinator:
+    """Coordinate shared run usage and turn accounting across branch sessions.
+
+    Synchronous methods rely on asyncio's single-threaded cooperative scheduling:
+    no method awaits between reading and mutating shared state, so each call is
+    atomic with respect to other branch tasks.
+    """
+
+    def __init__(
+        self,
+        budget: BudgetConfig,
+        run_usage: UsageTotals,
+        cumulative_usage: UsageTotals,
+        *,
+        turns_reserved: int = 0,
+    ) -> None:
+        self._budget = budget
+        self._run_usage = run_usage
+        self._cumulative_usage = cumulative_usage
+        self.turns_reserved = turns_reserved
+        self.in_flight_usage: dict[int, tuple[int, float]] = {}
+        self.breach_reason: str | None = None
+        self._next_turn_token = 0
+
+    def trip_breach(self, reason: str | None) -> None:
+        """Record the first run-level breach so sibling failures keep the root cause."""
+        if reason is not None and self.breach_reason is None:
+            self.breach_reason = reason
+
+    def check_turn_breach(self) -> str | None:
+        """Return a turn-cap breach without reserving another turn."""
+        if self.breach_reason is not None:
+            return self.breach_reason
+        breach = check_turn_cap(self.turns_reserved, self._budget)
+        self.trip_breach(breach)
+        return breach
+
+    def reserve_turn(self) -> str | None:
+        """Atomically reserve one turn, returning a breach reason when capped."""
+        breach = self.check_turn_breach()
+        if breach is not None:
+            return breach
+        self.turns_reserved += 1
+        return None
+
+    def begin_turn(self) -> int:
+        """Register an in-flight turn and return its unique usage token."""
+        token = self._next_turn_token
+        self._next_turn_token += 1
+        self.in_flight_usage[token] = (0, 0.0)
+        return token
+
+    def check_mid_turn(
+        self, token: int, turn_tokens: int, turn_cost_usd: float
+    ) -> str | None:
+        """Evaluate a live turn against completed plus other in-flight usage."""
+        if self.breach_reason is not None:
+            return self.breach_reason
+        self.in_flight_usage[token] = (turn_tokens, turn_cost_usd)
+        total_tokens = self._run_usage.tokens + sum(
+            tokens for tokens, _ in self.in_flight_usage.values()
+        )
+        total_cost = self._run_usage.cost_usd + sum(
+            cost for _, cost in self.in_flight_usage.values()
+        )
+        breach = check_usage_cap(total_tokens, total_cost, self._budget)
+        self.trip_breach(breach)
+        return breach
+
+    def end_turn(self, token: int) -> None:
+        """Drop an in-flight turn so cancelled or failed turns cannot leak usage."""
+        self.in_flight_usage.pop(token, None)
+
+    def record_turn(
+        self,
+        *,
+        tokens: int,
+        cost_usd: float,
+        turn_breach: str | None = None,
+    ) -> str | None:
+        """Fold a completed turn into both usage totals and return any breach."""
+        for totals in (self._run_usage, self._cumulative_usage):
+            totals.turns += 1
+            totals.tokens += tokens
+            totals.cost_usd += cost_usd
+        breach = turn_breach or check_usage_cap(
+            self._run_usage.tokens, self._run_usage.cost_usd, self._budget
+        )
+        self.trip_breach(breach)
+        return self.breach_reason
+
+
 async def _run_session_loop(
     *,
     config: FactoryConfig,
@@ -212,6 +311,7 @@ async def _run_session_loop(
     export_transcript: Path | None = None,
     exit_stack: contextlib.AsyncExitStack | None = None,
     require_clean_worktree_after: bool = False,
+    budget_coordinator: _RunBudgetCoordinator | None = None,
 ) -> _SessionLoopOutcome:
     """Run one ACP session through its isolated attempt/check loop.
 
@@ -286,7 +386,12 @@ async def _run_session_loop(
                 for attempt in range(1, effective_max_attempts + 1):
                     # Pre-turn budget check: halt before dispatching another turn once the
                     # run's agent turn cap has been reached (no further agent turns run).
-                    turn_breach = check_turn_cap(outcome.turns_used, config.budget)
+                    if budget_coordinator is not None:
+                        turn_breach = budget_coordinator.reserve_turn()
+                        if turn_breach is None:
+                            outcome.turns_used = budget_coordinator.turns_reserved
+                    else:
+                        turn_breach = check_turn_cap(outcome.turns_used, config.budget)
                     if turn_breach is not None:
                         outcome.failure_reason = turn_breach
                         outcome.budget_breached = True
@@ -298,7 +403,25 @@ async def _run_session_loop(
                     )
 
                     budget_check: Callable[[int, float], str | None] | None = None
-                    if (
+                    in_flight_token: int | None = None
+                    if budget_coordinator is not None:
+                        in_flight_token = budget_coordinator.begin_turn()
+                        token = in_flight_token
+                        coordinator = budget_coordinator
+
+                        def _coordinated_budget_check(
+                            turn_tokens: int,
+                            turn_cost_usd: float,
+                            *,
+                            _token: int = token,
+                            _coordinator: _RunBudgetCoordinator = coordinator,
+                        ) -> str | None:
+                            return _coordinator.check_mid_turn(
+                                _token, turn_tokens, turn_cost_usd
+                            )
+
+                        budget_check = _coordinated_budget_check
+                    elif (
                         config.budget.max_tokens_per_run is not None
                         or config.budget.max_cost_usd is not None
                     ):
@@ -320,17 +443,24 @@ async def _run_session_loop(
 
                         budget_check = _mid_turn_budget_check
 
-                    with ui.agent_turn_status(enabled=not verbose):
-                        if budget_check is None:
-                            turn_res = await acp_client.send_prompt(
-                                prompt, timeout=agent_config.timeout
-                            )
-                        else:
-                            turn_res = await acp_client.send_prompt(
-                                prompt,
-                                timeout=agent_config.timeout,
-                                budget_check=budget_check,
-                            )
+                    try:
+                        with ui.agent_turn_status(enabled=not verbose):
+                            if budget_check is None:
+                                turn_res = await acp_client.send_prompt(
+                                    prompt, timeout=agent_config.timeout
+                                )
+                            else:
+                                turn_res = await acp_client.send_prompt(
+                                    prompt,
+                                    timeout=agent_config.timeout,
+                                    budget_check=budget_check,
+                                )
+                    finally:
+                        if (
+                            budget_coordinator is not None
+                            and in_flight_token is not None
+                        ):
+                            budget_coordinator.end_turn(in_flight_token)
                     outcome.last_response_text = turn_res.summary.response_text
                     if ui.quiet and outcome.last_response_text.strip():
                         ui.show_response_preview(outcome.last_response_text)
@@ -338,22 +468,29 @@ async def _run_session_loop(
                     # Post-turn accumulation: fold this turn's usage into both the
                     # per-session totals and the shared run/issue totals used for
                     # budget enforcement.
-                    outcome.turns_used += 1
                     outcome.usage.turns += 1
                     outcome.usage.tokens += turn_res.summary.tokens
                     outcome.usage.cost_usd += turn_res.summary.cost_usd
-                    run_usage.turns += 1
-                    run_usage.tokens += turn_res.summary.tokens
-                    run_usage.cost_usd += turn_res.summary.cost_usd
-                    cumulative_usage.turns += 1
-                    cumulative_usage.tokens += turn_res.summary.tokens
-                    cumulative_usage.cost_usd += turn_res.summary.cost_usd
+                    if budget_coordinator is not None:
+                        usage_breach = budget_coordinator.record_turn(
+                            tokens=turn_res.summary.tokens,
+                            cost_usd=turn_res.summary.cost_usd,
+                            turn_breach=getattr(turn_res, "budget_breach", None),
+                        )
+                    else:
+                        outcome.turns_used += 1
+                        run_usage.turns += 1
+                        run_usage.tokens += turn_res.summary.tokens
+                        run_usage.cost_usd += turn_res.summary.cost_usd
+                        cumulative_usage.turns += 1
+                        cumulative_usage.tokens += turn_res.summary.tokens
+                        cumulative_usage.cost_usd += turn_res.summary.cost_usd
 
-                    usage_breach = getattr(
-                        turn_res, "budget_breach", None
-                    ) or check_usage_cap(
-                        run_usage.tokens, run_usage.cost_usd, config.budget
-                    )
+                        usage_breach = getattr(
+                            turn_res, "budget_breach", None
+                        ) or check_usage_cap(
+                            run_usage.tokens, run_usage.cost_usd, config.budget
+                        )
                     if usage_breach is not None:
                         outcome.failure_reason = usage_breach
                         outcome.budget_breached = True
@@ -554,6 +691,7 @@ async def _execute_branch(
     spill_dir: Path | None,
     spawner: ProcessSpawner | None,
     require_clean_worktree_after: bool,
+    budget_coordinator: _RunBudgetCoordinator | None = None,
 ) -> _BranchExecutionResult:
     """Execute one configured branch session and project its run outcome.
 
@@ -597,6 +735,7 @@ async def _execute_branch(
         spill_dir=spill_dir,
         spawner=spawner,
         require_clean_worktree_after=require_clean_worktree_after,
+        budget_coordinator=budget_coordinator,
     )
     outcome = BranchRunOutcome(
         name=branch.name,
@@ -641,6 +780,32 @@ def _assemble_branch_results(
         branch_outcomes.append(slot)
         check_history.extend(slot.check_history)
     return branch_outcomes, check_history
+
+
+def _resolve_branch_concurrency(config: FactoryConfig) -> int:
+    """Return a safe branch concurrency, falling back when a branch can write.
+
+    Config validation normally rejects concurrent branches unless the resolved
+    agent is read-only; this re-checks every resolved branch as defense in depth
+    against validation bypass (mutation or ``model_construct``).
+    """
+    requested = config.branch_concurrency
+    if requested <= 1:
+        return 1
+    writable = [
+        branch.name
+        for branch in config.branches
+        if not _branch_agent_config(config, branch).read_only
+    ]
+    if writable:
+        logger.warning(
+            "branch_concurrency=%d requires read-only branch agents; writable "
+            "branch(es) %s detected, falling back to sequential execution.",
+            requested,
+            ", ".join(writable),
+        )
+        return 1
+    return requested
 
 
 async def run_factory(
@@ -881,36 +1046,109 @@ async def run_factory(
                     branch_slots: list[BranchRunOutcome | None] = [None] * len(
                         config.branches
                     )
-                    for branch_index, stage_branch in enumerate(config.branches):
-                        branch_breach = check_turn_cap(run_turns_used, config.budget)
-                        if branch_breach is not None:
-                            failure_reason = branch_breach
-                            budget_breached = True
-                            break
+                    coordinator = _RunBudgetCoordinator(
+                        config.budget,
+                        run_usage,
+                        cumulative_usage,
+                        turns_reserved=run_turns_used,
+                    )
+                    effective_concurrency = _resolve_branch_concurrency(config)
+                    if effective_concurrency == 1:
+                        for branch_index, stage_branch in enumerate(config.branches):
+                            branch_breach = coordinator.check_turn_breach()
+                            if branch_breach is not None:
+                                failure_reason = branch_breach
+                                budget_breached = True
+                                break
 
-                        branch_result = await _execute_branch(
-                            config=config,
-                            branch=stage_branch,
-                            active_cwd=active_cwd,
-                            ui=ui,
-                            run_id=run_id,
-                            run_usage=run_usage,
-                            cumulative_usage=cumulative_usage,
-                            turns_used=run_turns_used,
-                            context_tag=context_tag,
-                            base_session_id=base_session_id,
-                            verbose=verbose,
-                            spill_dir=spill_dir,
-                            spawner=spawner,
-                            require_clean_worktree_after=require_clean_worktree_after,
-                        )
-                        branch_slots[branch_index] = branch_result.outcome
-                        run_turns_used = branch_result.turns_used
+                            branch_result = await _execute_branch(
+                                config=config,
+                                branch=stage_branch,
+                                active_cwd=active_cwd,
+                                ui=ui,
+                                run_id=run_id,
+                                run_usage=run_usage,
+                                cumulative_usage=cumulative_usage,
+                                turns_used=coordinator.turns_reserved,
+                                context_tag=context_tag,
+                                base_session_id=base_session_id,
+                                verbose=verbose,
+                                spill_dir=spill_dir,
+                                spawner=spawner,
+                                require_clean_worktree_after=require_clean_worktree_after,
+                                budget_coordinator=coordinator,
+                            )
+                            branch_slots[branch_index] = branch_result.outcome
+                            run_turns_used = coordinator.turns_reserved
 
-                        if branch_result.budget_breached:
-                            failure_reason = branch_result.outcome.failure_reason
-                            budget_breached = True
-                            break
+                            if branch_result.budget_breached:
+                                failure_reason = (
+                                    branch_result.outcome.failure_reason
+                                    or coordinator.breach_reason
+                                )
+                                budget_breached = True
+                                break
+                    else:
+                        semaphore = asyncio.Semaphore(effective_concurrency)
+                        tasks: list[asyncio.Task[None]] = []
+
+                        async def _run_one(
+                            branch_index: int, stage_branch: StageBranchConfig
+                        ) -> None:
+                            # Check before and after waiting so a breach tripped by
+                            # a sibling suppresses this branch while it is queued.
+                            if coordinator.breach_reason is not None:
+                                return
+                            async with semaphore:
+                                if coordinator.breach_reason is not None:
+                                    return
+                                branch_result = await _execute_branch(
+                                    config=config,
+                                    branch=stage_branch,
+                                    active_cwd=active_cwd,
+                                    ui=ui,
+                                    run_id=run_id,
+                                    run_usage=run_usage,
+                                    cumulative_usage=cumulative_usage,
+                                    turns_used=coordinator.turns_reserved,
+                                    context_tag=context_tag,
+                                    base_session_id=base_session_id,
+                                    verbose=verbose,
+                                    spill_dir=spill_dir,
+                                    spawner=spawner,
+                                    require_clean_worktree_after=(
+                                        require_clean_worktree_after
+                                    ),
+                                    budget_coordinator=coordinator,
+                                )
+                                branch_slots[branch_index] = branch_result.outcome
+                                if branch_result.budget_breached:
+                                    coordinator.trip_breach(
+                                        branch_result.outcome.failure_reason
+                                    )
+                                    current = asyncio.current_task()
+                                    for task in tasks:
+                                        if task is not current and not task.done():
+                                            task.cancel()
+
+                        tasks = [
+                            asyncio.create_task(_run_one(index, stage_branch))
+                            for index, stage_branch in enumerate(config.branches)
+                        ]
+                        try:
+                            await asyncio.gather(*tasks, return_exceptions=True)
+                        finally:
+                            # Outer cancellation (or an unexpected failure) must not
+                            # leave sibling branch tasks or their subprocesses running.
+                            for task in tasks:
+                                if not task.done():
+                                    task.cancel()
+                            await asyncio.gather(*tasks, return_exceptions=True)
+                        run_turns_used = coordinator.turns_reserved
+
+                    if coordinator.breach_reason is not None:
+                        budget_breached = True
+                        failure_reason = failure_reason or coordinator.breach_reason
 
                     branch_outcomes, check_history = _assemble_branch_results(
                         branch_slots
