@@ -8,6 +8,23 @@ Each attempt in `<runs-dir>/<run-id>/attempt-<N>/` writes three transcript files
 
 `transcript.summary.json` is designed for fast inspection with `jq`.
 
+## Branched Run Layout
+
+Branched stages (for example a multi-branch `review` with `prime` and reviewer
+branches) write each session under a branch slug instead of the run root:
+
+```text
+<runs-dir>/<run-id>/run.json
+<runs-dir>/<run-id>/prime/attempt-1/transcript.summary.json
+<runs-dir>/<run-id>/code-reviewer/attempt-1/transcript.summary.json
+<runs-dir>/<run-id>/security-auditor/attempt-1/transcript.summary.json
+```
+
+Branch slugs are the `dir` values recorded in `run.json["branches"]`, plus
+`prime` for the parent session. `acp-factory inspect` and `acp-factory stats`
+understand this layout; pass `--branch <slug>` to select one branch, or omit it
+to default to `prime` when present (inspect) or aggregate every branch (stats).
+
 ## Pick a File
 
 Set a shell variable to the summary you want to inspect (for example, the newest run's first attempt):
@@ -260,6 +277,21 @@ for r in <RUN_A> <RUN_B>; do
 done
 ```
 
+When the target is a branched run, `acp-factory stats <run-id>` aggregates
+`prime` and every declared branch, adds a `Stats by Branch` table, and tags
+slowest/largest call rows with their branch. Use `--branch <slug>` for a single
+branch and `--attempt <n>` to restrict the aggregate to one attempt.
+
+```bash
+# Aggregate every branch and attempt
+uv run acp-factory stats <BRANCHED_RUN_ID>
+uv run acp-factory stats <BRANCHED_RUN_ID> --json
+
+# Single branch, or one attempt across branches
+uv run acp-factory stats <BRANCHED_RUN_ID> --branch code-reviewer
+uv run acp-factory stats <BRANCHED_RUN_ID> --attempt 2
+```
+
 Even when an ACP agent does not emit provider-level `usage_update` token telemetry (`Tokens: 0`), `acp-factory stats` computes a deterministic character-based token estimate (`~4 chars/token`) split across four buckets:
 
 | Bucket | What It Measures | Which Optimizations Affect It |
@@ -305,6 +337,18 @@ uv run acp-factory inspect <RUN_ID> --call 7
 # Inspect intermediate thoughts/narration or final response
 uv run acp-factory inspect <RUN_ID> --thoughts
 uv run acp-factory inspect <RUN_ID> --response
+```
+
+For a branched run, select one branch with `--branch`/`-b`. Omitting `--branch`
+defaults to `prime` when it has the requested attempt; a branches-only run exits
+`1` and lists the available slugs.
+
+```bash
+# Inspect a reviewer branch
+uv run acp-factory inspect <BRANCHED_RUN_ID> --branch security-auditor
+
+# Defaults to prime/attempt-1
+uv run acp-factory inspect <BRANCHED_RUN_ID>
 ```
 
 Add `--raw` to print the exact selected text to stdout with no `Transcript:` header
