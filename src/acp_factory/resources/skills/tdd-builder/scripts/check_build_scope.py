@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import re
 import subprocess
 import sys
@@ -32,6 +33,38 @@ def _is_exempt_file(path_str: str) -> bool:
     return False
 
 
+def _auto_diff_candidates(cwd: Path) -> list[str]:
+    """Return ordered, de-duplicated diff bases, honoring the repo's integration branch."""
+    candidates: list[str] = []
+
+    def add(candidate: str) -> None:
+        if candidate not in candidates:
+            candidates.append(candidate)
+
+    env_base = os.environ.get("FACTORY_BASE_BRANCH", "").strip()
+    if env_base:
+        if not env_base.startswith("origin/"):
+            add(f"origin/{env_base}")
+        add(env_base)
+
+    proc = subprocess.run(
+        ["git", "symbolic-ref", "--short", "refs/remotes/origin/HEAD"],
+        cwd=str(cwd),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    remote_head = proc.stdout.strip()
+    if proc.returncode == 0 and remote_head:
+        add(remote_head)
+        if remote_head.startswith("origin/"):
+            add(remote_head[len("origin/") :])
+
+    for fallback in ("origin/main", "main", "HEAD", ""):
+        add(fallback)
+    return candidates
+
+
 def check_diff_for_host_paths(
     cwd: Path, base_ref: str | None = None
 ) -> tuple[list[str], str | None]:
@@ -53,9 +86,8 @@ def check_diff_for_host_paths(
             )
             return errors, f"Failed to diff against '{base_ref}': {err_msg}"
     else:
-        # Auto-detect diff base: try origin/main -> main -> HEAD -> unstaged
         proc = None
-        for candidate in ("origin/main", "main", "HEAD", ""):
+        for candidate in _auto_diff_candidates(cwd):
             cmd = ["git", "diff", "--unified=0"]
             if candidate:
                 cmd.append(candidate)

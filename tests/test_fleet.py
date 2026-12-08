@@ -324,7 +324,7 @@ async def test_advance_fleet_repo_threads_central_config(tmp_path: Path) -> None
             new=AsyncMock(return_value=tmp_path),
         ),
         patch(
-            "acp_factory.runner.loop.detect_default_branch",
+            "acp_factory.runner.loop.resolve_base_branch",
             new=AsyncMock(return_value="main"),
         ),
         patch(
@@ -378,7 +378,7 @@ async def test_advance_fleet_repo_pr_ready_blocks_new_build(tmp_path: Path) -> N
             new=AsyncMock(return_value=tmp_path),
         ),
         patch(
-            "acp_factory.runner.loop.detect_default_branch",
+            "acp_factory.runner.loop.resolve_base_branch",
             new=AsyncMock(return_value="main"),
         ),
         patch(
@@ -1131,7 +1131,7 @@ async def test_runner_loop_overlays_fleet_when_none(
             new=AsyncMock(return_value=tmp_path),
         ),
         patch(
-            "acp_factory.runner.loop.detect_default_branch",
+            "acp_factory.runner.loop.resolve_base_branch",
             new=AsyncMock(return_value="main"),
         ),
         patch(
@@ -1555,7 +1555,7 @@ async def test_run_fleet_next_blocker_skips_build_issue(tmp_path: Path) -> None:
             new=AsyncMock(return_value=tasks),
         ),
         patch(
-            "acp_factory.runner.loop.detect_default_branch",
+            "acp_factory.runner.loop.resolve_base_branch",
             new=AsyncMock(return_value="main"),
         ),
         patch("acp_factory.runner.loop.run_issue_stage", new=run_stage),
@@ -1745,3 +1745,108 @@ async def test_run_fleet_next_forwards_blocked_by_config(tmp_path: Path) -> None
 
     forwarded = mock_list.call_args.kwargs["config"]
     assert forwarded.github.blocked_by == "off"
+
+
+async def test_advance_fleet_repo_uses_repo_base_branch(tmp_path: Path) -> None:
+    """AC-4: fleet worktrees branch from the repo-local base_branch."""
+    from acp_factory.runner.loop import _advance_fleet_repo
+    from acp_factory.ui.display import FactoryDisplay
+
+    repo = tmp_path / "core"
+    (repo / ".factory").mkdir(parents=True)
+    (repo / ".factory" / "config.toml").write_text(
+        'version = "1"\nbase_branch = "develop"\n', encoding="utf-8"
+    )
+    central = FactoryConfig.model_validate(
+        {"fleet": {"repositories": {"acme/core": str(repo)}}}
+    )
+    build_task = TaskContext(issue_number=11, title="Build", labels=[LABEL_BUILD])
+
+    with (
+        patch(
+            "acp_factory.runner.loop.ensure_fleet_repo_checkout",
+            new=AsyncMock(return_value=repo),
+        ),
+        patch(
+            "acp_factory.runner.loop.list_actionable_issues",
+            new=AsyncMock(return_value=[build_task]),
+        ),
+        patch(
+            "acp_factory.runner.loop.run_issue_stage",
+            new=AsyncMock(
+                return_value=FactoryRunOutcome(
+                    succeeded=True,
+                    exit_code=0,
+                    attempts_used=1,
+                    total_duration_seconds=0.0,
+                )
+            ),
+        ) as mock_run,
+    ):
+        await _advance_fleet_repo(
+            central,
+            "acme/core",
+            str(repo),
+            dry_run=True,
+            verbose=False,
+            display=FactoryDisplay(),
+        )
+
+    assert mock_run.call_args.kwargs["base_ref"] == "origin/develop"
+
+
+async def test_run_issue_stage_resolves_fleet_base_branch(tmp_path: Path) -> None:
+    """AC-4: run_issue_stage threads the base branch into worktree refs and prompts."""
+    from acp_factory.runner.loop import run_issue_stage
+    from acp_factory.runner.orchestrator import FactoryRunOutcome
+
+    repo = tmp_path / "core"
+    (repo / ".factory").mkdir(parents=True)
+    (repo / ".factory" / "config.toml").write_text(
+        'version = "1"\nbase_branch = "develop"\n', encoding="utf-8"
+    )
+    central = FactoryConfig.model_validate(
+        {
+            "fleet": {"repositories": {"acme/core": str(repo)}},
+            "stages": {"build": {}},
+        }
+    )
+    build_task = TaskContext(
+        issue_number=12,
+        title="Build",
+        labels=[LABEL_BUILD],
+        url="https://github.com/acme/core/issues/12",
+    )
+    outcome = FactoryRunOutcome(
+        succeeded=True,
+        exit_code=0,
+        attempts_used=1,
+        total_duration_seconds=0.0,
+    )
+
+    with (
+        patch(
+            "acp_factory.runner.loop.fetch_issue",
+            new=AsyncMock(return_value=build_task),
+        ),
+        patch(
+            "acp_factory.runner.loop.run_factory",
+            new=AsyncMock(return_value=outcome),
+        ) as mock_run_factory,
+        patch(
+            "acp_factory.runner.loop.apply_stage_outcome",
+            new=AsyncMock(return_value=outcome),
+        ),
+    ):
+        await run_issue_stage(
+            repo,
+            12,
+            base_config=central,
+            repo_slug="acme/core",
+            dry_run=True,
+        )
+
+    assert mock_run_factory.call_args.kwargs["base_ref"] == "origin/develop"
+    assert mock_run_factory.call_args.kwargs["base_branch"] == "develop"
+    resolved = mock_run_factory.call_args.args[0]
+    assert "- **Base Branch:** `develop`" in resolved.task
