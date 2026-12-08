@@ -963,3 +963,12 @@ async def test_run_factory_resolves_configured_base_branch(
 
     assert outcome.succeeded is True
     assert captured["base_branch"] == "develop"
+
+
+@pytest.mark.parametrize("bad_base", ["--git-dir=/tmp/evil", "main develop"])
+async def test_run_factory_rejects_unsafe_base_branch_arg(
+    tmp_path: Path, bad_base: str
+) -> None:
+    """Direct run_factory(base_branch=...) validates refs before exporting FACTORY_BASE_BRANCH."""
+    with pytest.raises(ValueError, match="base_branch"):
+        await run_factory(FactoryConfig(task="work"), tmp_path, base_branch=bad_base)

@@ -344,6 +344,7 @@ def test_concurrent_branch_display_tty_suppresses_interleaved_lines_and_shows_ve
 
     output = buffer.getvalue()
     assert "[code-reviewer] attempt 1/3 started" not in output
+    assert "[code-reviewer] ✓ PASS" not in output
     assert "[code-reviewer] ✓ passed" not in output
     final_frame = output[output.rfind("Stage Branches") :]
     assert "ACCEPTED" in final_frame

@@ -24,6 +24,7 @@ from ..config import (
     CheckConfig,
     FactoryConfig,
     StageBranchConfig,
+    validate_base_branch,
 )
 from ..github import DryRunPlan
 from ..task import format_dirty_files_block
@@ -842,9 +843,10 @@ async def run_factory(
             "No task specified. Provide a task via configuration or the CLI (--task / argument)."
         )
 
+    explicit_base_branch = validate_base_branch(base_branch)
     effective_base_branch = (
-        base_branch.strip()
-        if base_branch and base_branch.strip()
+        explicit_base_branch
+        if explicit_base_branch is not None
         else await resolve_base_branch(workspace, configured=config.base_branch)
     )
 
