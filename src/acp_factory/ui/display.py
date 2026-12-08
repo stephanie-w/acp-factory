@@ -594,10 +594,10 @@ class ConcurrentBranchDisplay:
             self._live = Live(
                 self._render_table(),
                 console=self.console,
-                refresh_per_second=4,
-                transient=False,
+                auto_refresh=False,
+                transient=True,
             )
-            self._live.start()
+            self._live.start(refresh=True)
         return self
 
     def __exit__(
@@ -606,12 +606,13 @@ class ConcurrentBranchDisplay:
         exc: BaseException | None,
         traceback: Any,
     ) -> None:
+        had_live = self._live is not None
         try:
             if exc_type is None:
                 for state in self._states:
                     if state.status in {"pending", "running", "checking"}:
                         state.status = "skipped"
-                        if self._live is None:
+                        if not had_live:
                             self._emit(
                                 f"[dim]{_safe_markup(f'[{state.name}]')} skipped[/dim]"
                             )
@@ -620,6 +621,8 @@ class ConcurrentBranchDisplay:
             if self._live is not None:
                 self._live.stop()
                 self._live = None
+        if had_live and exc_type is None:
+            self.console.print(self._render_table())
 
     def for_branch(self, branch_name: str) -> FactoryDisplay:
         """Return a quiet, branch-scoped display that emits atomic event lines."""
@@ -689,7 +692,7 @@ class ConcurrentBranchDisplay:
         table.add_column("Branch", no_wrap=True)
         table.add_column("Status", no_wrap=True)
         table.add_column("Attempt", justify="right", no_wrap=True)
-        table.add_column("Detail", overflow="fold")
+        table.add_column("Detail", no_wrap=True, overflow="ellipsis", max_width=32)
         for state in self._states:
             attempt = (
                 f"{state.attempt}/{state.max_attempts}" if state.max_attempts else "-"
