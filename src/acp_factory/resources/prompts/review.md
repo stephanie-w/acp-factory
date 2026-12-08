@@ -1,4 +1,4 @@
-Execute the `code-reviewer` skill against the workspace diff (`git diff main...HEAD`). Do not modify any files:
+Execute the `code-reviewer` skill against the workspace diff (`git diff <base>...HEAD`, using the base branch named in `## Task Context` or falling back to `origin/HEAD`). Do not modify any files:
 1. Conduct a Two-Axis Review:
    - Axis 1 (Spec Fidelity): Verify every `AC-n` row and test falsifiability. If a Builder Implementation Summary is present in the context, treat its claimed tests and Before/After evidence as claims to verify against the diff.
    - Axis 2 (Craftsmanship & Code Smells): Audit against AGENTS.md and the Fowler Code Smell Baseline (flag Speculative Generality, Duplicated Code, Shotgun Surgery, etc. as `[major]`).

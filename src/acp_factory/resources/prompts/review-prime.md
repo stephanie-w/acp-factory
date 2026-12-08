@@ -1,5 +1,5 @@
 Perform a short, read-only priming turn before the review branches fork. Do not modify any files:
-1. Inspect the workspace diff with `git diff main...HEAD`, or the base/branch pair named in the supplied `## Task Context`.
+1. Inspect the workspace diff with `git diff <base>...HEAD` using the base/branch pair named in the supplied `## Task Context` (or `git diff origin/HEAD...HEAD` if no base branch is specified).
 2. Read the touched files as needed to understand the change.
 3. Output a brief factual summary of the changed files and the scope of the diff.
 

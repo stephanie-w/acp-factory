@@ -12,12 +12,12 @@ Use this skill during the `refactor-review` stage to audit a refactoring branch 
 
 ## 1. Two-Axis Refactor Review Procedure
 
-Evaluate the diff (`git diff main...HEAD`) along two separate axes:
+Evaluate the diff (`git diff <base>...HEAD`, using the base branch named in `## Task Context` or `origin/HEAD`) along two separate axes:
 
 ### Axis 1: Behavior Preservation & Contract Fidelity
 1. **Inspect Full Context**:
    - Read `AGENTS.md` / `CLAUDE.md`, the approved Refactor Contract (`## Invariant`, `## Target Seam & Dependency Direction`, `## Compatibility & Re-export Policy`, `## Files to Touch`, `## Baseline & Seam Tests`), and any prior review findings.
-   - Run `git status --short`, `git log --oneline -n 5`, and `git diff main...HEAD`.
+   - Run `git status --short`, `git log --oneline -n 5`, and `git diff <base>...HEAD` (using the base branch from `## Task Context`, or `origin/HEAD` if omitted).
 2. **Verify Zero Unintended Behavior Changes**:
    - Inspect every modified logic block, default argument, exception type, return value, and side effect.
    - Flag any uncontracted behavior change, silent coercion, or altered error message/type as `[blocking]`.
