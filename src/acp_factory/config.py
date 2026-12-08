@@ -1215,12 +1215,16 @@ def _validate_branch_concurrency(config: FactoryConfig) -> None:
         )
 
 
+_SAFE_BASE_REF_RE = re.compile(r"^[A-Za-z0-9._/@^~+-]+$")
+
+
 def validate_base_branch(value: object) -> str | None:
     """Normalize a base branch ref and reject unsafe/ambiguous values.
 
     Blank strings mean "auto-detect", so they normalize to ``None``. Refs
-    beginning with ``-`` could be parsed as command options, and embedded
-    whitespace cannot form a single valid git/gh argument.
+    beginning with ``-`` could be parsed as command options, embedded
+    whitespace cannot form a single valid git/gh argument, and shell/markdown
+    metacharacters are rejected as defense-in-depth.
     """
     if value is None:
         return None
@@ -1233,6 +1237,11 @@ def validate_base_branch(value: object) -> str | None:
         raise ValueError("base_branch must not start with '-'")
     if any(char.isspace() for char in stripped):
         raise ValueError("base_branch must not contain whitespace")
+    if not _SAFE_BASE_REF_RE.fullmatch(stripped):
+        raise ValueError(
+            "base_branch contains unsafe characters; only git ref characters "
+            "(letters, digits, '.', '_', '/', '@', '^', '~', '+', '-') are allowed"
+        )
     return stripped
 
 
