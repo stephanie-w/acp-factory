@@ -59,6 +59,75 @@ def _branch_status_line(
     return line
 
 
+_STATUS_LINE_RE = re.compile(r"(?m)^STATUS:\s*([A-Z][A-Z0-9_]*)\b")
+_RISK_LINE_RE = re.compile(r"(?m)^###\s+Risk Classification:\s*(.+?)\s*$")
+_FINDINGS_COUNT_RE = re.compile(r"(?m)^-\s+\*\*Findings Count\*\*:\s*(.+?)\s*$")
+_FINDINGS_HEADING_RE = re.compile(r"(?m)^###\s+(?:Security\s+)?Findings\s*$")
+_SECTION_BOUNDARY_RE = re.compile(r"(?m)^(?:###\s+|STATUS:\s*)")
+
+
+def _extract_status_token(response_text: str) -> str | None:
+    """Return the final line-anchored `STATUS: <TOKEN>` value, if present."""
+    matches = _STATUS_LINE_RE.findall(response_text)
+    return matches[-1] if matches else None
+
+
+def _extract_branch_review_summary(response_text: str) -> str | None:
+    """Extract verdict, risk/counts, and findings from a structured review report.
+
+    Returns ``None`` when ``response_text`` does not look like a structured
+    review/security report so callers can fall back to generic truncation.
+    """
+    status = _extract_status_token(response_text)
+    findings_match = _FINDINGS_HEADING_RE.search(response_text)
+    risk_match = _RISK_LINE_RE.search(response_text)
+    count_match = _FINDINGS_COUNT_RE.search(response_text)
+    if findings_match is None and risk_match is None and count_match is None:
+        return None
+
+    header_parts: list[str] = []
+    if status is not None:
+        header_parts.append(f"Status: {status}")
+
+    if risk_match is not None:
+        header_parts.append(f"Risk: {risk_match.group(1).strip()}")
+
+    if count_match is not None:
+        header_parts.append(f"Findings: {count_match.group(1).strip()}")
+
+    lines: list[str] = []
+    if header_parts:
+        lines.append(" | ".join(header_parts))
+
+    if findings_match is not None:
+        section_start = findings_match.end()
+        tail = response_text[section_start:]
+        boundary = _SECTION_BOUNDARY_RE.search(tail)
+        raw_section = tail[: boundary.start()] if boundary is not None else tail
+        section_body = raw_section.strip()
+        if not section_body or section_body.casefold() in {
+            "- none.",
+            "- none",
+            "none",
+            "none.",
+        }:
+            if count_match is None:
+                lines.append("Findings: None")
+        else:
+            if lines:
+                lines.append("")
+            lines.append(findings_match.group(0).strip())
+            lines.append(section_body)
+
+    if not lines:
+        return None
+
+    sanitized = [
+        _sanitize_terminal_text(line) for line in "\n".join(lines).splitlines()
+    ]
+    return "\n".join(sanitized).strip()
+
+
 class FactoryDisplay:
     """Renders structured Rich terminal UI for the acp-factory orchestration loop."""
 
@@ -475,12 +544,23 @@ class FactoryDisplay:
                         self.show_check_result(result)
 
             if outcome.last_response_text.strip():
-                self.show_response_preview(
-                    outcome.last_response_text,
-                    title=(
-                        f"[dim]{_safe_markup(outcome.name)} — Response (truncated)[/dim]"
-                    ),
+                structured_summary = _extract_branch_review_summary(
+                    outcome.last_response_text
                 )
+                if structured_summary is not None:
+                    self.show_response_preview(
+                        structured_summary,
+                        max_lines=24,
+                        max_chars=1600,
+                        title=f"[dim]{_safe_markup(outcome.name)} — Summary[/dim]",
+                    )
+                else:
+                    self.show_response_preview(
+                        outcome.last_response_text,
+                        title=(
+                            f"[dim]{_safe_markup(outcome.name)} — Response (truncated)[/dim]"
+                        ),
+                    )
 
 
 @dataclass
@@ -562,6 +642,10 @@ class ConcurrentBranchDisplay:
         state.max_attempts = max(state.max_attempts, outcome.attempts_used)
         if outcome.failure_reason:
             state.detail = outcome.failure_reason
+        elif outcome.succeeded:
+            verdict_status = _extract_status_token(outcome.last_response_text)
+            if verdict_status is not None:
+                state.detail = verdict_status
 
         line = _branch_status_line(
             outcome.name,
@@ -588,8 +672,9 @@ class ConcurrentBranchDisplay:
         state.detail = detail
 
     def _emit(self, line: str) -> None:
-        console = self._live.console if self._live is not None else self.console
-        console.print(line)
+        if self._live is not None:
+            return
+        self.console.print(line)
 
     def _refresh(self) -> None:
         if self._live is not None:
@@ -602,8 +687,8 @@ class ConcurrentBranchDisplay:
             expand=False,
         )
         table.add_column("Branch", no_wrap=True)
-        table.add_column("Status")
-        table.add_column("Attempt", justify="right")
+        table.add_column("Status", no_wrap=True)
+        table.add_column("Attempt", justify="right", no_wrap=True)
         table.add_column("Detail", overflow="fold")
         for state in self._states:
             attempt = (

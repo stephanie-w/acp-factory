@@ -318,3 +318,91 @@ def test_display_sanitizes_control_chars_and_rich_markup() -> None:
     out2 = buffer2.getvalue()
     assert "\x1b]52;" not in out2
     assert "\x07" not in out2
+
+
+def test_concurrent_branch_display_tty_suppresses_interleaved_lines_and_shows_verdict() -> (
+    None
+):
+    """TTY Live mode updates the table in place without interleaving prefixed lines."""
+    display, buffer = _display(terminal=True)
+    coordinator = display.concurrent_branches(["code-reviewer", "security-auditor"])
+
+    review_text = (
+        "### Risk Classification: MEDIUM\n"
+        "- **Reason**: Touches config and runner.\n\n"
+        "### Findings\n"
+        "- None.\n\n"
+        "STATUS: ACCEPTED\n"
+    )
+
+    with coordinator:
+        branch = coordinator.for_branch("code-reviewer")
+        branch.show_attempt_banner(1, 3)
+        branch.show_phase_banner("Validation Checks (Attempt 1/3)")
+        branch.show_check_result(_check("validate-review", passed=True))
+        coordinator.mark_completed(_outcome("code-reviewer", response_text=review_text))
+
+    output = buffer.getvalue()
+    assert "[code-reviewer] attempt 1/3 started" not in output
+    assert "[code-reviewer] ✓ passed" not in output
+    final_frame = output[output.rfind("Stage Branches") :]
+    assert "ACCEPTED" in final_frame
+
+
+def test_show_branch_summaries_renders_findings_first_for_review_and_security() -> None:
+    """Structured review and security reports show verdict and findings instead of preamble."""
+    display, buffer = _display(terminal=False)
+    long_ac_table = "\n".join(
+        f"| AC-{i} | PASS | `src/acp_factory/mod.py:{i}` long evidence text here |"
+        for i in range(1, 20)
+    )
+    code_review = (
+        "### Risk Classification: MEDIUM\n"
+        "- **Reason**: Ordinary feature change.\n\n"
+        "### Acceptance Criteria Verification\n"
+        "| ID | Status | Evidence |\n"
+        "| :--- | :--- | :--- |\n"
+        f"{long_ac_table}\n\n"
+        "### Findings\n"
+        "1. `[major]` `src/acp_factory/cli.py:42`\n"
+        "   - **Problem**: Missing validation on --base.\n\n"
+        "STATUS: REVISION_NEEDED\n"
+    )
+    security_review = (
+        "### Security Audit Summary\n"
+        "- **Untrusted Inputs Traced**: `base_branch`, `FACTORY_BASE_BRANCH`\n"
+        "- **Findings Count**: 0 blocking, 0 major, 1 minor\n\n"
+        "### Security Findings\n"
+        "1. `[minor]` `src/acp_factory/runner/loop.py:443`\n"
+        "   - **Problem**: Validate CLI --base like config base_branch.\n\n"
+        "STATUS: ACCEPTED\n"
+    )
+    clean_review = (
+        "### Risk Classification: LOW\n"
+        "- **Reason**: Docs only.\n\n"
+        "### Findings\n"
+        "- None.\n\n"
+        "STATUS: ACCEPTED\n"
+    )
+
+    display.show_branch_summaries(
+        [
+            _outcome("code-reviewer", response_text=code_review),
+            _outcome("security-auditor", response_text=security_review),
+            _outcome("refactor-reviewer", response_text=clean_review),
+        ]
+    )
+
+    output = buffer.getvalue()
+    assert "code-reviewer — Summary" in output
+    assert "Status: REVISION_NEEDED | Risk: MEDIUM" in output
+    assert "Missing validation on --base." in output
+    assert "AC-10" not in output  # AC table preamble skipped in favor of findings
+
+    assert "security-auditor — Summary" in output
+    assert "Status: ACCEPTED | Findings: 0 blocking, 0 major, 1 minor" in output
+    assert "Validate CLI --base like config base_branch." in output
+
+    assert "refactor-reviewer — Summary" in output
+    assert "Status: ACCEPTED | Risk: LOW" in output
+    assert "Findings: None" in output
