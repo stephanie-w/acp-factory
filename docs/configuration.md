@@ -1,0 +1,331 @@
+# Configuration Guide (`.factory/config.toml`)
+
+This guide covers how `acp-factory` discovers configuration, the key sections of `.factory/config.toml`, and practical recipes for `pre-commit`, secret scanning, dependency auditing, GitFlow branches, and strict ACP agents like GitHub Copilot.
+
+---
+
+## 1. Discovery & Precedence
+
+`acp-factory` resolves configuration in this order (highest precedence first):
+
+1. **Explicit CLI flag**: `--config <path>` (`-c`).
+2. **Repo-local config**: `.factory/config.toml`, `.factory/config.yaml`, `.factory/config.yml`, `factory.toml`, `factory.yaml`, or `factory.yml`.
+3. **User-level config**: `~/.acp-factory/config.toml`, then `~/.config/acp-factory/config.toml`.
+4. **Built-in defaults**: `FactoryConfig()` + bundled resources (`agents/`, `prompts/`, `skills/`).
+
+> **Note:** Fleet runs (`acp-factory next --fleet`) intentionally skip user-level fallback so target repositories do not inherit personal `pre`/`checks` settings.
+
+---
+
+## 2. Top-Level Settings
+
+```toml
+version = "1"
+
+# Optional integration/base branch for worktrees, reviews, and PRs.
+# When omitted, acp-factory auto-detects the repository default branch (origin/HEAD).
+# Set explicitly for GitFlow repos where GitHub's default is `main` but PRs target `develop`.
+base_branch = "develop"
+
+# Optional run-artifact directory (FACTORY_RUNS_DIR env var takes precedence).
+# Relative paths anchor at the main repository root so linked worktrees share one bucket.
+# When unset, artifacts are stored under ${XDG_DATA_HOME:-~/.local/share}/acp-factory/runs/<slug>-<hash12>.
+# runs_dir = ".factory/runs"
+
+# Optional external AI resource catalogs (layered before bundled defaults).
+# resource_dirs = ["~/org-ai-resources"]
+
+# Auto-discover workspace/APM skills and instructions (.agents/skills/, .apm/, .github/instructions/).
+discover_apm_resources = true
+
+# Review-round circuit breaker before escalating to factory:needs-human.
+max_review_rounds = 3
+
+# Forward specific host env vars stripped by default (e.g. API keys or proxy tokens).
+# keep_env = ["HTTPS_PROXY", "SSL_CERT_FILE"]
+```
+
+---
+
+## 3. Agents & Stages (`[agent]`, `[stages.<name>]`)
+
+Define defaults under `[agent]` and override per stage under `[stages.<name>]` (`triage`, `spec`, `build`, `review`, `retro`, plus `refactor-plan`, `refactor-apply`, `refactor-review` for `flow:refactor`):
+
+```toml
+[agent]
+name = "opencode"
+timeout = 600
+
+[stages.build]
+agent = "opencode"
+mode = "build"
+model = "deepseek/deepseek-flash"
+read_only = false
+pre = [
+    "uv sync --frozen",
+    "uv run --frozen ruff check",
+    "uv run --frozen ty check",
+]
+persona = "agents/implementer.agent.md"
+skills = ["tdd-builder"]
+prompt = "prompts/build.md"
+checks = ["pre-commit", "test"]
+```
+
+Key stage fields:
+- `read_only`: `true` for inspection stages (`triage`, `spec`, `review`, `retro`, `refactor-plan`, `refactor-review`); `false` for mutating stages (`build`, `refactor-apply`).
+- `pre`: Deterministic shell commands executed **before** the agent starts. If any `pre` command fails, the run aborts immediately with zero LLM tokens spent.
+- `checks`: Ordered list of named checks (`[checks.<name>]`) run after each agent attempt. The first failure loops back into the retry prompt.
+- `thought_level`: Optional ACP reasoning level (e.g. `"medium"`, `"high"`) applied via ACP `set_config_option` when supported by the agent.
+
+---
+
+## 4. Review Stage Patterns (Parallel vs. Sequential vs. Copilot)
+
+### A. Parallel Branched Review (Fork-Capable Agents like `opencode`)
+
+When your agent supports ACP `session/fork`, a short read-only prime turn reads the diff once and forks parallel review branches:
+
+```toml
+[stages.review]
+agent = "opencode"
+mode = "plan"
+read_only = true          # Required: branch_concurrency > 1 only allows read-only branches
+branch_concurrency = 2    # Set to 1 (or omit) to run branches sequentially with live streaming
+persona = "agents/reviewer.agent.md"
+prompt = "prompts/review-prime.md"
+checks = []
+
+[[stages.review.branches]]
+name = "code-reviewer"
+persona = "agents/reviewer.agent.md"
+skills = ["code-reviewer"]
+prompt = "prompts/review.md"
+checks = ["validate-review"]
+
+[[stages.review.branches]]
+name = "security-auditor"
+persona = "agents/security.agent.md"
+skills = ["security-auditor"]
+prompt = "prompts/security.md"
+checks = ["validate-security"]
+```
+
+- Set `branch_concurrency = 1` (the default) if you prefer sequential execution with full live token/tool streaming instead of the compact concurrent status table.
+
+### B. Unbranched Review (Agents Without `session/fork`, e.g. `copilot`)
+
+If your agent does not support `session/fork`, omit `[[stages.review.branches]]` so no prime turn is wasted, and attach `security` as a prompt check instead:
+
+```toml
+[stages.review]
+agent = "copilot-ro"
+read_only = true
+persona = "agents/reviewer.agent.md"
+skills = ["code-reviewer"]
+prompt = "prompts/review.md"
+checks = ["validate-review", "security"]
+
+[checks.security]
+persona = "agents/security.agent.md"
+skills = ["security-auditor"]
+prompt = "prompts/security.md"
+```
+
+### C. Read-Only Agent Alias for Strict ACP Agents (`~/.acpterm/config.json`)
+
+Strict agents like `copilot` send `session/request_permission` for every shell command, which `acpterm` denies in `read_only = true`. Define a dedicated read-only alias once in `~/.acpterm/config.json` (see also [`docs/guardrails.md`](guardrails.md#strict-acp-agents-in-read-only-stages-eg-github-copilot)):
+
+```json
+{
+  "agents": {
+    "copilot": "copilot --acp",
+    "copilot-ro": "copilot --acp --allow-tool 'shell(git diff:*)' --allow-tool 'shell(git log:*)' --allow-tool 'shell(git status:*)' --allow-tool 'shell(git show:*)' --allow-tool 'shell(rg:*)'"
+  }
+}
+```
+
+---
+
+## 5. Check Recipes (`[checks.<name>]`)
+
+A named check with `command = "..."` runs as a deterministic shell check; one with `prompt = "..."` runs as an agent review check.
+
+### Environment Variables Available to Checks & Agents
+
+| Variable | Available in | Meaning |
+| :--- | :--- | :--- |
+| `FACTORY_BASE_BRANCH` | Agent sessions & checks | Resolved base branch name (e.g. `main` or `develop`). |
+| `FACTORY_BASE_REF` | Agent sessions & checks | Verified git ref in the active checkout (local `<base>` or `origin/<base>`). Always quote it: `"$FACTORY_BASE_REF"`. |
+| `FACTORY_RESPONSE_FILE` | Checks | Path to a temp file containing the agent's final response text (for `validate_*.py`). |
+| `FACTORY_SKILLS_DIR` | Agent sessions & checks | Resolved skills directory. |
+| `FACTORY_STAGE` | Checks | Active stage name (`triage`, `spec`, `build`, `review`, etc.). |
+| `FACTORY_RUN_ID` | Checks | Unique identifier for the current run. |
+
+### Recipe 1: `pre-commit` on the Branch Diff
+
+If your repository already maintains `.pre-commit-config.yaml` (formatting, ruff, secret scanning, YAML/TOML validation), running `pre-commit` keeps humans, CI, and the factory on one source of truth:
+
+```toml
+[stages.build]
+checks = ["pre-commit", "test"]
+
+[checks.pre-commit]
+# Scan every file touched since the base ref (not just HEAD~1, since builders can make multiple commits)
+command = "pre-commit run --from-ref \"${FACTORY_BASE_REF:-main}\" --to-ref HEAD"
+timeout = 120
+
+[checks.test]
+command = "uv run --frozen pytest -m 'not slow'"
+```
+
+**Guidelines for `pre-commit` in the factory:**
+- **Only run `pre-commit` in `build`, not `review`**: Auto-fixing hooks (`ruff-format`, `end-of-file-fixer`) modify files on disk. In `build`, that's helpful (the check fails and the builder commits the fix); in `review`, modifying files trips the clean-worktree integrity guard.
+- **Keep `pytest` separate**: Fast file-level hooks belong in `pre-commit`; keeping `[checks.test]` separate gives cleaner retry output on test failures.
+- **Offline / corporate proxies**: Ensure hook environments are cached in `~/.cache/pre-commit` or use `repo: local` hooks backed by `uv run --frozen`.
+
+### Recipe 2: Diff-Scoped `ruff` Lint (Without `pre-commit`)
+
+```toml
+[checks.lint]
+command = "git diff --name-only --diff-filter=ACMR \"${FACTORY_BASE_REF:-main}\" -- '*.py' | xargs -r uv run --frozen ruff check"
+```
+
+*(If your `pyproject.toml` enables Ruff's `"S"` (`flake8-bandit`) rules, this check already covers most Bandit SAST rules at native speed.)*
+
+### Recipe 3: Secret Scanning (`detect-secrets` / `gitleaks`) & Dependency Audit (`uv audit`)
+
+Run deterministic security scanners as `[checks.*]` on `[stages.build]` rather than inside LLM skills — they run outside the agent's read-only sandbox, cost 0 tokens, and never mutate `pyproject.toml` or `uv.lock`:
+
+```toml
+[stages.build]
+checks = ["lint", "secrets", "audit", "test"]
+
+[checks.secrets]
+# Diff-scoped detect-secrets (no .secrets.baseline file required)
+command = "git diff --name-only --diff-filter=ACMR \"${FACTORY_BASE_REF:-main}\" | xargs -r uvx --from detect-secrets==1.5.0 detect-secrets-hook"
+# Or with gitleaks:
+# command = "gitleaks git --log-opts=\"${FACTORY_BASE_REF:-main}..HEAD\" --redact"
+timeout = 60
+
+[checks.audit]
+# Queries PyPA/OSV over HTTPS; remove if running fully offline
+command = "uv audit"
+timeout = 120
+```
+
+*(For offline/air-gapped work environments where `uvx` cannot reach PyPI, add `detect-secrets` to your repo's `dev` dependencies and run `uv run --frozen detect-secrets-hook`.)*
+
+### Recipe 4: Stage Response Validators
+
+```toml
+[checks.validate-triage]
+command = "uv run --frozen python \"$FACTORY_SKILLS_DIR/issue-triage/scripts/validate_triage.py\" \"$FACTORY_RESPONSE_FILE\""
+
+[checks.validate-spec]
+command = "uv run --frozen python \"$FACTORY_SKILLS_DIR/spec-writer/scripts/validate_spec.py\" \"$FACTORY_RESPONSE_FILE\""
+
+[checks.validate-review]
+command = "uv run --frozen python \"$FACTORY_SKILLS_DIR/code-reviewer/scripts/validate_review.py\" \"$FACTORY_RESPONSE_FILE\""
+
+[checks.validate-security]
+command = "uv run --frozen python \"$FACTORY_SKILLS_DIR/security-auditor/scripts/validate_security.py\" \"$FACTORY_RESPONSE_FILE\""
+```
+
+---
+
+## 6. Retry, Budget & Guardrails
+
+```toml
+[retry]
+max_attempts = 3
+keep_worktree_on_failure = true
+
+[budget]
+max_tokens_per_run = 150000
+max_cost_usd = 2.00
+max_turns = 5
+
+[guardrails]
+enabled = true
+allowed_paths = []
+blocked_paths = ["dist", ".venv"]
+denied_commands = []
+```
+
+See [`docs/token-economy.md`](token-economy.md) and [`docs/guardrails.md`](guardrails.md) for full details.
+
+---
+
+## 7. Complete Example: Work Repo (GitFlow `develop` + `copilot` + `pre-commit`)
+
+```toml
+version = "1"
+base_branch = "develop"
+
+[agent]
+name = "copilot"
+timeout = 600
+
+[retry]
+max_attempts = 3
+keep_worktree_on_failure = true
+
+[stages.triage]
+agent = "copilot-ro"
+read_only = true
+persona = "agents/triage.agent.md"
+skills = ["issue-triage"]
+prompt = "prompts/triage.md"
+checks = ["validate-triage"]
+
+[stages.spec]
+agent = "copilot-ro"
+read_only = true
+persona = "agents/architect.agent.md"
+skills = ["spec-writer"]
+prompt = "prompts/spec.md"
+checks = ["validate-spec"]
+
+[stages.build]
+agent = "copilot"
+read_only = false
+pre = ["uv sync --frozen"]
+persona = "agents/implementer.agent.md"
+skills = ["tdd-builder"]
+prompt = "prompts/build.md"
+checks = ["pre-commit", "audit", "test"]
+
+[stages.review]
+agent = "copilot-ro"
+read_only = true
+persona = "agents/reviewer.agent.md"
+skills = ["code-reviewer"]
+prompt = "prompts/review.md"
+checks = ["validate-review", "security"]
+
+[checks.pre-commit]
+command = "pre-commit run --from-ref \"${FACTORY_BASE_REF:-develop}\" --to-ref HEAD"
+timeout = 120
+
+[checks.audit]
+command = "uv audit"
+timeout = 120
+
+[checks.test]
+command = "uv run --frozen pytest -m 'not slow'"
+
+[checks.validate-triage]
+command = "uv run --frozen python \"$FACTORY_SKILLS_DIR/issue-triage/scripts/validate_triage.py\" \"$FACTORY_RESPONSE_FILE\""
+
+[checks.validate-spec]
+command = "uv run --frozen python \"$FACTORY_SKILLS_DIR/spec-writer/scripts/validate_spec.py\" \"$FACTORY_RESPONSE_FILE\""
+
+[checks.validate-review]
+command = "uv run --frozen python \"$FACTORY_SKILLS_DIR/code-reviewer/scripts/validate_review.py\" \"$FACTORY_RESPONSE_FILE\""
+
+[checks.security]
+persona = "agents/security.agent.md"
+skills = ["security-auditor"]
+prompt = "prompts/security.md"
+```

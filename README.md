@@ -287,6 +287,7 @@ acp-factory issue 42 --max-turns 5
 
 ## Documentation & Roadmap
 
+- **[Configuration Guide (`docs/configuration.md`)](docs/configuration.md)**: Full `.factory/config.toml` reference with recipes for `pre-commit`, secret scanning, `uv audit`, GitFlow `base_branch`, parallel vs. sequential review, and strict ACP agents (`copilot-ro`).
 - **[Workflow & Core Concepts (`docs/workflow.md`)](docs/workflow.md)**: Detailed guide to the 5-stage GitHub label state machine, Task definition, in-place Issue Body spec contract, two-tier open questions handling, and worktree lifecycle.
 - **[Model Selection & Reasoning Strategy (`docs/model-selection.md`)](docs/model-selection.md)**: Guide to choosing models across stages, cognitive postures, turn timeout prevention on builds, and cross-model skeptical verification.
 - **[Token Economy, Prompt Caching & Budget Caps (`docs/token-economy.md`)](docs/token-economy.md)**: How `acp-factory` measures tokens, excludes `cached_read_tokens` from per-run caps, and tracks cross-stage usage.
