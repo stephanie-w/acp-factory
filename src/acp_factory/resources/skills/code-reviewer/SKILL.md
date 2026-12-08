@@ -18,7 +18,7 @@ Evaluate the diff along two separate axes so code style doesn't mask broken requ
 ### Axis 1: Spec Fidelity & AC Coverage
 1. **Inspect Full Context**:
    - Read `AGENTS.md` / `CLAUDE.md`, the approved specification (`## Behavior`, `## Files to Touch`, `## Decisions`, `## Acceptance Criteria`), and any prior review findings.
-   - Run `git status --short`, `git log --oneline -n 5`, and `git diff <base>...HEAD` (using the base branch named in `## Task Context`, or `origin/HEAD` if omitted).
+   - Run `git status --short`, `git log --oneline -n 5`, and `git diff "$FACTORY_BASE_REF"...HEAD` (using the `Base Ref` supplied in `## Task Context`, or the `FACTORY_BASE_REF` environment variable).
 2. **Verify Every `AC-n` & Test Effectiveness**:
    - Confirm every `AC-n` row in `## Acceptance Criteria` is satisfied by the code and verified by an executable test or deterministic check.
    - Inspect new tests critically: would each test actually fail if the production change were reverted? Flag tautological tests or mock-only tests as at least `[major]`.

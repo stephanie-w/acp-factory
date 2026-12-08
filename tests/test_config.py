@@ -2346,9 +2346,22 @@ def test_base_branch_normalizes_and_survives_stage_resolution() -> None:
     assert FactoryConfig(base_branch="   ").base_branch is None
 
 
-@pytest.mark.parametrize("value", ["-develop", "dev elop", "develop\tx", " --help "])
+@pytest.mark.parametrize(
+    "value",
+    [
+        "-develop",
+        "dev elop",
+        "develop\tx",
+        " --help ",
+        "x`y",
+        "a;b",
+        "$(id)",
+        "main|cat",
+        "main#comment",
+    ],
+)
 def test_base_branch_rejects_unsafe_refs(value: str) -> None:
-    """AC-1: option-like or whitespace-containing refs are rejected explicitly."""
+    """AC-1: option-like, whitespace, or shell/markdown metacharacter refs are rejected."""
     with pytest.raises(ValidationError, match="base_branch"):
         FactoryConfig(base_branch=value)
 

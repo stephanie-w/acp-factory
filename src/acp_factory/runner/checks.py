@@ -323,9 +323,23 @@ async def run_single_check(
             timeout=check.timeout,
         )
         # Persona/instructions/skills are injected by _FactoryACPClient on first turn.
+        base_branch_env = ""
+        base_ref_env = ""
+        if extra_env:
+            base_branch_env = extra_env.get("FACTORY_BASE_BRANCH", "").strip()
+            base_ref_env = extra_env.get("FACTORY_BASE_REF", "").strip()
+        base_context = ""
+        if base_ref_env:
+            if base_branch_env:
+                base_context += f"**Base Branch:** `{base_branch_env}`\n"
+            base_context += (
+                f"**Base Ref:** `{base_ref_env}` "
+                f"(compare using `git diff {base_ref_env}...HEAD`)\n"
+            )
         dedicated_instruction = (
             "## Verification Review Check\n"
-            f"**Check Name:** {check.name}\n\n"
+            f"**Check Name:** {check.name}\n"
+            f"{base_context}\n"
             "Evaluate the current workspace implementation against the following criteria. "
             "Do NOT modify any files during this review check.\n\n"
             f"**Criteria:**\n{check.prompt}\n\n"

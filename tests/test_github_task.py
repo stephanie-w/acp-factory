@@ -566,7 +566,7 @@ async def test_run_issue_stage_spec_and_done(tmp_path: Path) -> None:
         patch(
             "acp_factory.runner.loop.run_factory",
             new=AsyncMock(return_value=fake_outcome),
-        ),
+        ) as mock_run_factory,
         patch(
             "acp_factory.runner.loop.update_issue_factory_block", new=AsyncMock()
         ) as mock_update,
@@ -577,6 +577,7 @@ async def test_run_issue_stage_spec_and_done(tmp_path: Path) -> None:
         outcome = await run_issue_stage(tmp_path, 7)
         assert outcome.stage_verdict is not None
         assert outcome.stage_verdict.target_label == LABEL_SPEC_READY
+        assert "- **Base Ref:** `main`" in mock_run_factory.call_args.args[0].task
         mock_update.assert_awaited_once()
         mock_transition.assert_awaited_once()
         transition_args = mock_transition.await_args
@@ -3743,6 +3744,25 @@ def test_format_task_prompt_context_base_branch() -> None:
     )
 
 
+def test_format_task_prompt_context_base_ref() -> None:
+    """AC-5: the resolved base ref renders immediately after the base branch."""
+    task = TaskContext(issue_number=7, title="Base ref", branch="factory/issue-7")
+
+    prompt_ctx = format_task_prompt_context(
+        task, base_branch="develop", base_ref="origin/develop"
+    )
+
+    assert prompt_ctx.index("- **Base Branch:** `develop`") < prompt_ctx.index(
+        "- **Base Ref:** `origin/develop`"
+    )
+    no_branch = format_task_prompt_context(task, base_ref="origin/develop")
+    assert no_branch.index("- **Target Branch:**") < no_branch.index(
+        "- **Base Ref:** `origin/develop`"
+    )
+    assert "- **Base Ref:**" not in format_task_prompt_context(task)
+    assert "- **Base Ref:**" not in format_task_prompt_context(task, base_ref="   ")
+
+
 @pytest.mark.parametrize(
     ("base_branch", "expected"),
     [("develop", "--base develop"), (None, None), ("  ", None)],
@@ -3887,6 +3907,11 @@ async def test_branch_review_base_branch_resolution(
         )
         assert (
             f"- **Base Branch**: `{expected}`"
+            in mock_run_factory.call_args.args[0].task
+        )
+        assert (
+            f"- **Base Ref**: `{expected}` "
+            f"(compare using `git diff {expected}...feat/my-branch`)"
             in mock_run_factory.call_args.args[0].task
         )
         assert dry_res.dry_run_plan is not None

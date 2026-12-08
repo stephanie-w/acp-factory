@@ -902,6 +902,96 @@ async def test_factory_base_branch_exported_to_checks(
     assert captured["extra_env"]["FACTORY_BASE_BRANCH"] == "develop"
 
 
+async def test_factory_base_ref_exported_to_session_and_checks(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """AC-2: sessions and checks receive the resolved ref without mutating config.env."""
+    config = FactoryConfig(task="work", env={"EXISTING": "1"})
+    captured_client: list[dict[str, Any]] = []
+    monkeypatch.setattr(
+        orchestrator,
+        "FactoryACPClient",
+        _fake_loop_client(usage={}, captured=captured_client),
+    )
+    captured_checks: dict[str, Any] = {}
+
+    async def fake_checks(
+        checks: list[CheckConfig], cwd: Path, **kwargs: Any
+    ) -> tuple[bool, list[CheckResult]]:
+        captured_checks["extra_env"] = kwargs["extra_env"]
+        return True, [_check_result("env")]
+
+    monkeypatch.setattr(orchestrator, "run_checks_sequential", fake_checks)
+
+    outcome = await _run_session_loop(
+        config=config,
+        agent_config=config.agent,
+        task="work",
+        checks=[CheckConfig(name="env", cmd="true")],
+        active_cwd=tmp_path,
+        ui=FactoryDisplay(quiet=True),
+        run_id="run-182",
+        run_usage=UsageTotals(),
+        cumulative_usage=UsageTotals(),
+        turns_used=0,
+        context_tag="work",
+        base_branch="develop",
+        base_ref="origin/develop",
+    )
+
+    assert outcome.succeeded is True
+    assert captured_client[0]["extra_env"] == {
+        "EXISTING": "1",
+        "FACTORY_BASE_BRANCH": "develop",
+        "FACTORY_BASE_REF": "origin/develop",
+    }
+    assert captured_checks["extra_env"]["FACTORY_BASE_BRANCH"] == "develop"
+    assert captured_checks["extra_env"]["FACTORY_BASE_REF"] == "origin/develop"
+    assert config.env == {"EXISTING": "1"}
+
+
+async def test_factory_base_env_omits_blank_values(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """AC-2: blank base values do not leak empty env entries into sessions or checks."""
+    config = FactoryConfig(task="work", env={"EXISTING": "1"})
+    captured_client: list[dict[str, Any]] = []
+    monkeypatch.setattr(
+        orchestrator,
+        "FactoryACPClient",
+        _fake_loop_client(usage={}, captured=captured_client),
+    )
+    captured_checks: dict[str, Any] = {}
+
+    async def fake_checks(
+        checks: list[CheckConfig], cwd: Path, **kwargs: Any
+    ) -> tuple[bool, list[CheckResult]]:
+        captured_checks["extra_env"] = kwargs["extra_env"]
+        return True, [_check_result("env")]
+
+    monkeypatch.setattr(orchestrator, "run_checks_sequential", fake_checks)
+
+    await _run_session_loop(
+        config=config,
+        agent_config=config.agent,
+        task="work",
+        checks=[CheckConfig(name="env", cmd="true")],
+        active_cwd=tmp_path,
+        ui=FactoryDisplay(quiet=True),
+        run_id="run-182",
+        run_usage=UsageTotals(),
+        cumulative_usage=UsageTotals(),
+        turns_used=0,
+        context_tag="work",
+        base_branch="   ",
+        base_ref="",
+    )
+
+    assert captured_client[0]["extra_env"] == {"EXISTING": "1"}
+    assert "FACTORY_BASE_BRANCH" not in captured_checks["extra_env"]
+    assert "FACTORY_BASE_REF" not in captured_checks["extra_env"]
+
+
 async def test_execute_branch_forwards_base_branch(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -936,9 +1026,11 @@ async def test_execute_branch_forwards_base_branch(
         spawner=None,
         require_clean_worktree_after=False,
         base_branch="develop",
+        base_ref="origin/develop",
     )
 
     assert captured["base_branch"] == "develop"
+    assert captured["base_ref"] == "origin/develop"
 
 
 async def test_run_factory_resolves_configured_base_branch(
@@ -963,6 +1055,34 @@ async def test_run_factory_resolves_configured_base_branch(
 
     assert outcome.succeeded is True
     assert captured["base_branch"] == "develop"
+    assert captured["base_ref"] == "develop"
+
+
+async def test_run_factory_forwards_base_ref_to_prime_and_branches(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """AC-3: prime and branched sessions receive the resolved branch and ref."""
+    captured: list[dict[str, Any]] = []
+
+    async def fake_session_loop(**kwargs: Any) -> _SessionLoopOutcome:
+        captured.append(kwargs)
+        return _SessionLoopOutcome(
+            succeeded=True,
+            attempts_used=1,
+            last_response_text="done",
+            turns_used=1,
+        )
+
+    monkeypatch.setattr(orchestrator, "_run_session_loop", fake_session_loop)
+    cfg = _concurrent_branch_config(
+        StageBranchConfig(name="branch-1", prompt="Review."), concurrency=1
+    ).model_copy(update={"base_branch": "develop"})
+
+    outcome = await run_factory(cfg, tmp_path)
+
+    assert outcome.succeeded is True
+    assert [session["base_branch"] for session in captured] == ["develop", "develop"]
+    assert [session["base_ref"] for session in captured] == ["develop", "develop"]
 
 
 @pytest.mark.parametrize("bad_base", ["--git-dir=/tmp/evil", "main develop"])

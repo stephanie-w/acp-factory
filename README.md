@@ -82,7 +82,7 @@ runs_dir = ".factory/runs"   # overridden by FACTORY_RUNS_DIR when set
 base_branch = "develop"
 ```
 
-`base_branch` is useful for GitFlow repositories where the GitHub default branch is `main` but feature branches and pull requests target `develop`. The resolved branch is injected into check subprocesses as `FACTORY_BASE_BRANCH`, so the bundled lint check can diff against `"${FACTORY_BASE_BRANCH:-main}"` instead of a hardcoded `main`.
+`base_branch` is useful for GitFlow repositories where the GitHub default branch is `main` but feature branches and pull requests target `develop`. The resolved branch (`FACTORY_BASE_BRANCH`) and a verified git ref resolved against the active checkout (`FACTORY_BASE_REF`, preferring a local branch and falling back to `origin/<branch>`) are exported to agent sessions and check subprocesses, including prompt checks such as `[checks.security]`. Review and prompt-check contexts also carry the resolved `Base Ref`, so agents can diff with `git diff "$FACTORY_BASE_REF"...HEAD` instead of guessing at `origin/HEAD`. The bundled lint check can diff against `"${FACTORY_BASE_BRANCH:-main}"` instead of a hardcoded `main`.
 
 Example `~/.acp-factory/config.toml`:
 
