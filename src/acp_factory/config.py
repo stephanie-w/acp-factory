@@ -1215,6 +1215,27 @@ def _validate_branch_concurrency(config: FactoryConfig) -> None:
         )
 
 
+def validate_base_branch(value: object) -> str | None:
+    """Normalize a base branch ref and reject unsafe/ambiguous values.
+
+    Blank strings mean "auto-detect", so they normalize to ``None``. Refs
+    beginning with ``-`` could be parsed as command options, and embedded
+    whitespace cannot form a single valid git/gh argument.
+    """
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError("base_branch must be a string or null")
+    stripped = value.strip()
+    if not stripped:
+        return None
+    if stripped.startswith("-"):
+        raise ValueError("base_branch must not start with '-'")
+    if any(char.isspace() for char in stripped):
+        raise ValueError("base_branch must not contain whitespace")
+    return stripped
+
+
 class FactoryConfig(BaseModel):
     """Top-level configuration for an acp-factory run."""
 
@@ -1328,24 +1349,8 @@ class FactoryConfig(BaseModel):
     @field_validator("base_branch", mode="before")
     @classmethod
     def _normalize_base_branch(cls, value: object) -> str | None:
-        """Strip a configured base branch and reject unsafe/ambiguous refs.
-
-        Blank strings mean "auto-detect", so they normalize to ``None``. Refs
-        beginning with ``-`` could be parsed as command options, and embedded
-        whitespace cannot form a single valid git/gh argument.
-        """
-        if value is None:
-            return None
-        if not isinstance(value, str):
-            raise ValueError("base_branch must be a string or null")
-        stripped = value.strip()
-        if not stripped:
-            return None
-        if stripped.startswith("-"):
-            raise ValueError("base_branch must not start with '-'")
-        if any(char.isspace() for char in stripped):
-            raise ValueError("base_branch must not contain whitespace")
-        return stripped
+        """Strip a configured base branch and reject unsafe/ambiguous refs."""
+        return validate_base_branch(value)
 
     @property
     def config_dir(self) -> Path | None:

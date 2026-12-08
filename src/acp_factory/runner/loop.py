@@ -435,6 +435,7 @@ async def run_branch_review(
     offline: bool = False,
 ) -> FactoryRunOutcome:
     """Review a local working branch against a base branch and optionally open a standalone PR."""
+    from ..config import validate_base_branch
     from ..resources import get_bundled_resources_dir
     from .worktree import _run_git
 
@@ -443,9 +444,10 @@ async def run_branch_review(
     await ensure_workspace_git_sync(resolved_workspace, offline=offline, display=ui)
     base_cfg = FactoryConfig.discover(resolved_workspace, config_file)
     effective_dry_run = base_cfg.dry_run if dry_run is None else dry_run
+    explicit_base = validate_base_branch(base)
     effective_base = (
-        base.strip()
-        if base and base.strip()
+        explicit_base
+        if explicit_base is not None
         else await resolve_base_branch(
             resolved_workspace, configured=base_cfg.base_branch
         )

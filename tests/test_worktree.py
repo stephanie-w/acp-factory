@@ -437,3 +437,38 @@ def test_check_build_scope_uses_origin_head(
 
     assert fatal is None
     assert any("/home/alice" in error for error in errors)
+
+
+@pytest.mark.parametrize("bad_ref", ["-x", "--upload-pack=evil", "main develop"])
+async def test_resolve_base_branch_rejects_unsafe_configured_ref(
+    tmp_path: Path, bad_ref: str
+) -> None:
+    """Unsafe configured refs raise ValueError in resolve_base_branch."""
+    with pytest.raises(ValueError, match="base_branch"):
+        await resolve_base_branch(tmp_path, configured=bad_ref)
+
+
+@pytest.mark.parametrize("bad_detected", ["-x", "bad branch"])
+async def test_resolve_base_branch_falls_back_on_unsafe_detected_ref(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, bad_detected: str
+) -> None:
+    """Unsafe remote-detected default branch names fall back safely to main."""
+
+    async def fake_detect(_repo: Path) -> str:
+        return bad_detected
+
+    monkeypatch.setattr(
+        "acp_factory.runner.worktree.detect_default_branch", fake_detect
+    )
+    assert await resolve_base_branch(tmp_path) == "main"
+
+
+@pytest.mark.parametrize("bad_base", ["-x", "main develop"])
+async def test_run_branch_review_rejects_unsafe_cli_base(
+    tmp_path: Path, bad_base: str
+) -> None:
+    """CLI --base values share the same ref validation guard as FactoryConfig.base_branch."""
+    from acp_factory.runner.loop import run_branch_review
+
+    with pytest.raises(ValueError, match="base_branch"):
+        await run_branch_review(tmp_path, base=bad_base, offline=True)

@@ -147,13 +147,19 @@ async def resolve_base_branch(repo: Path, configured: str | None = None) -> str:
 
     Precedence: an explicitly configured branch wins (without invoking git),
     then the repository's detected default branch, then ``"main"`` as a
-    last-resort fallback for non-git directories or unavailable remotes.
+    last-resort fallback for non-git directories, unavailable remotes, or
+    unsafe remote refs.
     """
-    if configured and configured.strip():
-        return configured.strip()
+    from ..config import validate_base_branch
+
+    validated = validate_base_branch(configured)
+    if validated is not None:
+        return validated
     try:
-        return await detect_default_branch(repo)
-    except (WorktreeError, OSError):
+        detected = await detect_default_branch(repo)
+        validated_detected = validate_base_branch(detected)
+        return validated_detected if validated_detected is not None else "main"
+    except (WorktreeError, OSError, ValueError):
         return "main"
 
 
