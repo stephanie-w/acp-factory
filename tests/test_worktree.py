@@ -6,7 +6,7 @@ import importlib.util
 import io
 import subprocess
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -19,6 +19,7 @@ from acp_factory.runner.worktree import (
     WorktreeManager,
     ensure_workspace_git_sync,
     resolve_base_branch,
+    resolve_base_ref,
 )
 from acp_factory.task import TaskContext
 
@@ -360,6 +361,60 @@ async def test_resolve_base_branch_falls_back_to_main(
     monkeypatch.setattr(worktree_module, "detect_default_branch", fail_detect)
 
     assert await resolve_base_branch(tmp_path) == "main"
+
+
+async def test_resolve_base_ref_prefers_local_branch(tmp_path: Path) -> None:
+    """AC-1: an existing local base branch resolves to itself."""
+    repo = _init_repo_on_branch(tmp_path / "repo", "develop")
+
+    assert await resolve_base_ref(repo, "  develop  ") == "develop"
+
+
+async def test_resolve_base_ref_falls_back_to_origin_tracking(tmp_path: Path) -> None:
+    """AC-1: a base branch absent locally resolves to its origin tracking ref."""
+    repo = _init_repo_on_branch(tmp_path / "repo", "main")
+    base_sha = _git("rev-parse", "HEAD", cwd=repo).stdout.strip()
+    _git("update-ref", "refs/remotes/origin/develop", base_sha, cwd=repo)
+
+    assert await resolve_base_ref(repo, "develop") == "origin/develop"
+
+
+async def test_resolve_base_ref_keeps_already_qualified_ref(tmp_path: Path) -> None:
+    """AC-1: an already-qualified origin ref is returned without re-prefixing."""
+    repo = _init_repo_on_branch(tmp_path / "repo", "main")
+    base_sha = _git("rev-parse", "HEAD", cwd=repo).stdout.strip()
+    _git("update-ref", "refs/remotes/origin/develop", base_sha, cwd=repo)
+
+    assert await resolve_base_ref(repo, "origin/develop") == "origin/develop"
+
+
+async def test_resolve_base_ref_falls_back_in_non_git_directory(tmp_path: Path) -> None:
+    """AC-1: non-git directories return the validated name unchanged."""
+    assert await resolve_base_ref(tmp_path, "develop") == "develop"
+
+
+async def test_resolve_base_ref_falls_back_when_git_is_unavailable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """AC-1: a missing git executable does not abort ref resolution."""
+
+    async def fail_git(*_args: object) -> tuple[int, str, str]:
+        raise OSError("git missing")
+
+    monkeypatch.setattr(worktree_module, "_run_git", fail_git)
+
+    assert await resolve_base_ref(tmp_path, "develop") == "develop"
+
+
+@pytest.mark.parametrize(
+    "bad_ref", [None, "", "   ", "-x", "--upload-pack=evil", "main develop"]
+)
+async def test_resolve_base_ref_rejects_blank_or_unsafe_ref(
+    tmp_path: Path, bad_ref: str | None
+) -> None:
+    """AC-1: blank and unsafe refs are rejected explicitly."""
+    with pytest.raises(ValueError, match="base_branch"):
+        await resolve_base_ref(tmp_path, cast(str, bad_ref))
 
 
 def _load_check_build_scope() -> Any:

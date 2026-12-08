@@ -903,7 +903,10 @@ def resolve_stage_from_labels(
 
 
 def format_task_prompt_context(
-    task: TaskContext, *, base_branch: str | None = None
+    task: TaskContext,
+    *,
+    base_branch: str | None = None,
+    base_ref: str | None = None,
 ) -> str:
     """Render the full GitHub Issue context (description, living spec, and human comments)."""
     lines: list[str] = [
@@ -918,6 +921,8 @@ def format_task_prompt_context(
     lines.append(f"- **Target Branch:** `{task.branch}`")
     if base_branch and base_branch.strip():
         lines.append(f"- **Base Branch:** `{base_branch.strip()}`")
+    if base_ref and base_ref.strip():
+        lines.append(f"- **Base Ref:** `{base_ref.strip()}`")
     lines.append("")
     lines.append("## Original Issue Description")
     lines.append(task.original_body or "(empty)")

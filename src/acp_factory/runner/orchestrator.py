@@ -53,6 +53,7 @@ from .worktree import (
     is_worktree_clean,
     list_dirty_worktree_files,
     resolve_base_branch,
+    resolve_base_ref,
 )
 
 logger = logging.getLogger(__name__)
@@ -315,6 +316,7 @@ async def _run_session_loop(
     require_clean_worktree_after: bool = False,
     budget_coordinator: _RunBudgetCoordinator | None = None,
     base_branch: str | None = None,
+    base_ref: str | None = None,
 ) -> _SessionLoopOutcome:
     """Run one ACP session through its isolated attempt/check loop.
 
@@ -343,6 +345,12 @@ async def _run_session_loop(
     )
     is_retro = config.active_stage == "retro"
 
+    session_env = dict(config.env)
+    if base_branch and base_branch.strip():
+        session_env["FACTORY_BASE_BRANCH"] = base_branch.strip()
+    if base_ref and base_ref.strip():
+        session_env["FACTORY_BASE_REF"] = base_ref.strip()
+
     try:
         async with contextlib.AsyncExitStack() as local_stack:
             client_stack = exit_stack if exit_stack is not None else local_stack
@@ -360,7 +368,7 @@ async def _run_session_loop(
                     allow_runs=is_retro,
                     verbose=verbose,
                     silent=ui.quiet,
-                    extra_env=config.env or None,
+                    extra_env=session_env or None,
                     strip_env=config.strip_env or None,
                     keep_env=config.keep_env or None,
                     thought_max_chars=config.thought_max_chars,
@@ -532,6 +540,8 @@ async def _run_session_loop(
                                 check_env["FACTORY_STAGE"] = config.active_stage
                             if base_branch and base_branch.strip():
                                 check_env["FACTORY_BASE_BRANCH"] = base_branch.strip()
+                            if base_ref and base_ref.strip():
+                                check_env["FACTORY_BASE_REF"] = base_ref.strip()
                             if resolved_res_dir is not None:
                                 skills_dir = (
                                     resolved_res_dir / "skills"
@@ -698,6 +708,7 @@ async def _execute_branch(
     require_clean_worktree_after: bool,
     budget_coordinator: _RunBudgetCoordinator | None = None,
     base_branch: str | None = None,
+    base_ref: str | None = None,
 ) -> _BranchExecutionResult:
     """Execute one configured branch session and project its run outcome.
 
@@ -743,6 +754,7 @@ async def _execute_branch(
         require_clean_worktree_after=require_clean_worktree_after,
         budget_coordinator=budget_coordinator,
         base_branch=base_branch,
+        base_ref=base_ref,
     )
     outcome = BranchRunOutcome(
         name=branch.name,
@@ -885,6 +897,7 @@ async def run_factory(
     head_sha: str | None = None
 
     active_cwd = await wt_manager.create(base_ref=base_ref)
+    effective_base_ref = await resolve_base_ref(active_cwd, effective_base_branch)
     # Spill files for truncated check output outlive retry attempts but are removed
     # with the run so agents can inspect omitted output without re-running checks.
     spill_tmp_dir = tempfile.TemporaryDirectory(prefix=f"acp-factory-spill-{run_id}-")
@@ -984,6 +997,7 @@ async def run_factory(
                 export_transcript=export_transcript,
                 require_clean_worktree_after=require_clean_worktree_after,
                 base_branch=effective_base_branch,
+                base_ref=effective_base_ref,
             )
             run_turns_used = session.turns_used
             succeeded = session.succeeded
@@ -1030,6 +1044,8 @@ async def run_factory(
                         spawner=spawner,
                         exit_stack=prime_cleanup,
                         require_clean_worktree_after=require_clean_worktree_after,
+                        base_branch=effective_base_branch,
+                        base_ref=effective_base_ref,
                     )
                     run_turns_used = prime.turns_used
                     prime_response_text = prime.last_response_text
@@ -1097,6 +1113,7 @@ async def run_factory(
                                 require_clean_worktree_after=require_clean_worktree_after,
                                 budget_coordinator=coordinator,
                                 base_branch=effective_base_branch,
+                                base_ref=effective_base_ref,
                             )
                             branch_slots[branch_index] = branch_result.outcome
                             run_turns_used = coordinator.turns_reserved
@@ -1154,6 +1171,7 @@ async def run_factory(
                                         ),
                                         budget_coordinator=coordinator,
                                         base_branch=effective_base_branch,
+                                        base_ref=effective_base_ref,
                                     )
                                     branch_slots[branch_index] = branch_result.outcome
                                     if branch_ui is not None:

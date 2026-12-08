@@ -163,6 +163,36 @@ async def resolve_base_branch(repo: Path, configured: str | None = None) -> str:
         return "main"
 
 
+async def resolve_base_ref(cwd: Path, base_branch: str) -> str:
+    """Resolve a base branch name to a git-resolvable ref in ``cwd``.
+
+    Prefers the exact branch ref, then ``origin/<branch>`` when only a remote
+    tracking ref exists. Invalid names are rejected and non-git directories (or
+    a missing git executable) fall back to the validated branch name so callers
+    never receive an unverified or unsafe ref.
+    """
+    from ..config import validate_base_branch
+
+    validated = validate_base_branch(base_branch)
+    if validated is None:
+        raise ValueError("base_branch must not be blank")
+
+    candidates = [validated]
+    if not validated.startswith(("origin/", "refs/")):
+        candidates.append(f"origin/{validated}")
+
+    for candidate in candidates:
+        try:
+            rc, _out, _err = await _run_git(
+                cwd, "rev-parse", "--verify", "--quiet", f"{candidate}^{{commit}}"
+            )
+        except OSError:
+            return validated
+        if rc == 0:
+            return candidate
+    return validated
+
+
 async def ensure_workspace_git_sync(
     repo_root: Path,
     *,

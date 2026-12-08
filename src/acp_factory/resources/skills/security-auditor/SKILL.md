@@ -14,7 +14,7 @@ Use this skill during `review` (or as a dedicated security check) to evaluate a 
 ## 1. Security Audit Procedure
 
 1. **Trace Untrusted Input from Source to Sink**:
-   - Inspect `git diff <base>...HEAD` (using the base branch named in `## Task Context`, or `origin/HEAD` if omitted) and read modified files in full.
+   - Inspect `git diff "$FACTORY_BASE_REF"...HEAD` (using the `Base Ref` supplied in `## Task Context`, or the `FACTORY_BASE_REF` environment variable) and read modified files in full.
    - Identify every external or untrusted input touched by the change: CLI arguments, HTTP request parameters/bodies/headers, environment variables, file paths, uploaded files, serialized artifacts/models, or responses from external services.
 2. **Audit Across 5 Security Vectors**:
    - **Injection**: Shell commands (`subprocess` with `shell=True` or unquoted interpolation), SQL queries built via string formatting, path traversal (`..` or unvalidated Paths escaping workspace roots), template/HTML injection, or unsafe deserialization (`pickle`, `yaml.load` without `SafeLoader`, `eval`/`exec`).

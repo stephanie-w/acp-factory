@@ -918,6 +918,7 @@ class _FakeReviewClient:
     """Async-context stand-in for a dedicated review sub-client."""
 
     captured: dict[str, object] = {}
+    captured_prompt: str = ""
 
     def __init__(self, **kwargs: object) -> None:
         type(self).captured = kwargs
@@ -929,6 +930,7 @@ class _FakeReviewClient:
         return False
 
     async def send_prompt(self, prompt: str, timeout: int | None = None) -> TurnResult:
+        type(self).captured_prompt = prompt
         return TurnResult(
             stop_reason="end_turn",
             summary=TurnSummary(
@@ -977,6 +979,60 @@ async def test_review_prompt_check_propagates_thought_level(
     review_agent = _FakeReviewClient.captured["agent_config"]
     assert isinstance(review_agent, AgentConfig)
     assert review_agent.thought_level == expected_level
+
+
+async def test_prompt_check_injects_resolved_base_ref(tmp_path: Path) -> None:
+    """AC-4: prompt checks receive and surface the resolved base ref."""
+    from acp_factory.acp.client import FactoryACPClient
+    from acp_factory.config import AgentConfig
+    from acp_factory.runner.checks import run_single_check
+
+    outer = FactoryACPClient(
+        workspace=tmp_path,
+        agent_config=AgentConfig(name="opencode"),
+        resource_dirs=[],
+        discover_apm_resources=False,
+        silent=True,
+    )
+    check = CheckConfig(name="Security", prompt="Audit the change")
+    extra_env = {
+        "FACTORY_BASE_BRANCH": "develop",
+        "FACTORY_BASE_REF": "origin/develop",
+    }
+
+    with patch("acp_factory.acp.client.FactoryACPClient", _FakeReviewClient):
+        result = await run_single_check(
+            check, tmp_path, acp_client=outer, extra_env=extra_env
+        )
+
+    assert result.passed is True
+    assert _FakeReviewClient.captured["extra_env"] == extra_env
+    assert "**Base Branch:** `develop`" in _FakeReviewClient.captured_prompt
+    assert "**Base Ref:** `origin/develop`" in _FakeReviewClient.captured_prompt
+    assert "git diff origin/develop...HEAD" in _FakeReviewClient.captured_prompt
+
+
+async def test_prompt_check_omits_base_ref_when_absent(tmp_path: Path) -> None:
+    """AC-4: prompt checks without base-ref env keep their original instruction."""
+    from acp_factory.acp.client import FactoryACPClient
+    from acp_factory.config import AgentConfig
+    from acp_factory.runner.checks import run_single_check
+
+    outer = FactoryACPClient(
+        workspace=tmp_path,
+        agent_config=AgentConfig(name="opencode"),
+        resource_dirs=[],
+        discover_apm_resources=False,
+        silent=True,
+    )
+    check = CheckConfig(name="Security", prompt="Audit the change")
+
+    with patch("acp_factory.acp.client.FactoryACPClient", _FakeReviewClient):
+        result = await run_single_check(check, tmp_path, acp_client=outer)
+
+    assert result.passed is True
+    assert "**Base Ref:**" not in _FakeReviewClient.captured_prompt
+    assert "**Base Branch:**" not in _FakeReviewClient.captured_prompt
 
 
 def test_persist_run_artifacts_records_thought_level(tmp_path: Path) -> None:
