@@ -85,6 +85,7 @@ class IssueGitHubAdapter(Protocol):
         pr_body: str,
         cwd: Path,
         repo_slug: str | None = None,
+        base_branch: str | None = None,
     ) -> str:
         """Push the issue branch and create or update its pull request."""
         ...
@@ -342,6 +343,7 @@ async def apply_stage_outcome(
                     workspace=workspace,
                     run_dir=outcome.run_dir,
                     runs_dir=base_cfg.resolve_runs_dir(workspace),
+                    base_branch=cfg.base_branch,
                 )
                 outcome.dry_run_plan = plan
                 display.show_dry_run_plan(plan)
@@ -370,6 +372,7 @@ async def apply_stage_outcome(
                 workspace=workspace,
                 run_dir=outcome.run_dir,
                 runs_dir=base_cfg.resolve_runs_dir(workspace),
+                base_branch=cfg.base_branch,
             )
             outcome.dry_run_plan = plan
             display.show_dry_run_plan(plan)
@@ -444,6 +447,7 @@ async def apply_stage_outcome(
             run_dir=outcome.run_dir,
             runs_dir=base_cfg.resolve_runs_dir(workspace),
             reviewed_sha=pre_review_sha,
+            base_branch=cfg.base_branch,
         )
         outcome.dry_run_plan = plan
         display.show_dry_run_plan(plan)
@@ -466,7 +470,11 @@ async def apply_stage_outcome(
         pr_cwd = wt_cwd if wt_cwd.exists() else workspace
         pr_body = build_issue_pr_body(task, verdict, reviewed_sha=pre_review_sha)
         await github.push_and_create_or_update_pr(
-            task, pr_body=pr_body, cwd=pr_cwd, repo_slug=repo_slug
+            task,
+            pr_body=pr_body,
+            cwd=pr_cwd,
+            repo_slug=repo_slug,
+            base_branch=cfg.base_branch,
         )
     elif task.pr_url and verdict.review_report.strip():
         # No push needed this round: splice the fresh report into the existing PR body.

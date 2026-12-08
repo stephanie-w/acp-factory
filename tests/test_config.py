@@ -351,7 +351,7 @@ def test_scaffolded_config_files_come_from_bundled_templates(tmp_path: Path) -> 
     # template content drift that would silently change `init` output.
     expected_sha256 = {
         "factory.yaml": "e8aac907dbc7b310bb9bad1562021e439bda21712c5b266686328a07da576c3f",
-        ".factory/config.toml": "cd94a03de4566133a70d3a67e447ff8e06365a1cad64fd96d87a399e180063e3",
+        ".factory/config.toml": "8b0bb03f3e04e1d2b4d91ebfcc66079c0dbf612f2616a6619ca761ffd28fdbea",
         "apm.yml": "95140312db2d7109299f321c36662e74b322085d784d549b60d251b673b6f1ce",
     }
     for relative_path, expected_digest in expected_sha256.items():
@@ -2330,3 +2330,51 @@ discover_apm_resources = false
         timeout=30,
     )
     assert overridden.agent == expected_override
+
+
+def test_base_branch_normalizes_and_survives_stage_resolution() -> None:
+    """AC-1: base_branch is normalized and preserved across stage resolution."""
+    cfg = FactoryConfig.model_validate(
+        {"base_branch": "  develop  ", "stages": {"build": {}}}
+    )
+
+    assert cfg.base_branch == "develop"
+    assert cfg.resolve_stage("build").base_branch == "develop"
+    assert cfg.with_overrides().base_branch == "develop"
+    assert cfg.with_overrides(stage="build").base_branch == "develop"
+    assert FactoryConfig().base_branch is None
+    assert FactoryConfig(base_branch="   ").base_branch is None
+
+
+@pytest.mark.parametrize("value", ["-develop", "dev elop", "develop\tx", " --help "])
+def test_base_branch_rejects_unsafe_refs(value: str) -> None:
+    """AC-1: option-like or whitespace-containing refs are rejected explicitly."""
+    with pytest.raises(ValidationError, match="base_branch"):
+        FactoryConfig(base_branch=value)
+
+
+def test_resolve_repo_stage_overlays_base_branch_without_leaking(
+    tmp_path: Path,
+) -> None:
+    """AC-1: a repo-local base_branch applies even without a stage section."""
+    central = FactoryConfig.model_validate({"stages": {"build": {}}})
+    repo = tmp_path / "repo"
+    (repo / ".factory").mkdir(parents=True)
+    (repo / ".factory" / "config.toml").write_text(
+        'version = "1"\nbase_branch = "develop"\n', encoding="utf-8"
+    )
+
+    resolved = central.resolve_repo_stage("build", repo, workspace=tmp_path)
+
+    assert resolved.base_branch == "develop"
+    assert central.base_branch is None
+
+    sibling = tmp_path / "sibling"
+    (sibling / ".factory").mkdir(parents=True)
+    (sibling / ".factory" / "config.toml").write_text(
+        'version = "1"\nbase_branch = "trunk"\n', encoding="utf-8"
+    )
+    assert (
+        central.resolve_repo_stage("build", sibling, workspace=tmp_path).base_branch
+        == "trunk"
+    )

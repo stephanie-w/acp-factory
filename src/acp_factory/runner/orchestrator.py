@@ -51,6 +51,7 @@ from .worktree import (
     get_head_sha,
     is_worktree_clean,
     list_dirty_worktree_files,
+    resolve_base_branch,
 )
 
 logger = logging.getLogger(__name__)
@@ -312,6 +313,7 @@ async def _run_session_loop(
     exit_stack: contextlib.AsyncExitStack | None = None,
     require_clean_worktree_after: bool = False,
     budget_coordinator: _RunBudgetCoordinator | None = None,
+    base_branch: str | None = None,
 ) -> _SessionLoopOutcome:
     """Run one ACP session through its isolated attempt/check loop.
 
@@ -527,6 +529,8 @@ async def _run_session_loop(
                             )
                             if config.active_stage:
                                 check_env["FACTORY_STAGE"] = config.active_stage
+                            if base_branch and base_branch.strip():
+                                check_env["FACTORY_BASE_BRANCH"] = base_branch.strip()
                             if resolved_res_dir is not None:
                                 skills_dir = (
                                     resolved_res_dir / "skills"
@@ -692,6 +696,7 @@ async def _execute_branch(
     spawner: ProcessSpawner | None,
     require_clean_worktree_after: bool,
     budget_coordinator: _RunBudgetCoordinator | None = None,
+    base_branch: str | None = None,
 ) -> _BranchExecutionResult:
     """Execute one configured branch session and project its run outcome.
 
@@ -736,6 +741,7 @@ async def _execute_branch(
         spawner=spawner,
         require_clean_worktree_after=require_clean_worktree_after,
         budget_coordinator=budget_coordinator,
+        base_branch=base_branch,
     )
     outcome = BranchRunOutcome(
         name=branch.name,
@@ -821,6 +827,7 @@ async def run_factory(
     verbose: bool = False,
     export_transcript: Path | None = None,
     base_ref: str | None = None,
+    base_branch: str | None = None,
     initial_usage: UsageTotals | None = None,
     spawner: ProcessSpawner | None = None,
     require_clean_worktree_after: bool = False,
@@ -834,6 +841,12 @@ async def run_factory(
         raise ValueError(
             "No task specified. Provide a task via configuration or the CLI (--task / argument)."
         )
+
+    effective_base_branch = (
+        base_branch.strip()
+        if base_branch and base_branch.strip()
+        else await resolve_base_branch(workspace, configured=config.base_branch)
+    )
 
     artifacts = RunArtifactStore(workspace, config)
 
@@ -968,6 +981,7 @@ async def run_factory(
                 spawner=spawner,
                 export_transcript=export_transcript,
                 require_clean_worktree_after=require_clean_worktree_after,
+                base_branch=effective_base_branch,
             )
             run_turns_used = session.turns_used
             succeeded = session.succeeded
@@ -1080,6 +1094,7 @@ async def run_factory(
                                 spawner=spawner,
                                 require_clean_worktree_after=require_clean_worktree_after,
                                 budget_coordinator=coordinator,
+                                base_branch=effective_base_branch,
                             )
                             branch_slots[branch_index] = branch_result.outcome
                             run_turns_used = coordinator.turns_reserved
@@ -1136,6 +1151,7 @@ async def run_factory(
                                             require_clean_worktree_after
                                         ),
                                         budget_coordinator=coordinator,
+                                        base_branch=effective_base_branch,
                                     )
                                     branch_slots[branch_index] = branch_result.outcome
                                     if branch_ui is not None:

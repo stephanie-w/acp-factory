@@ -570,12 +570,15 @@ def review_cmd(
         ),
     ] = None,
     base: Annotated[
-        str,
+        str | None,
         typer.Option(
             "--base",
-            help="Base branch to compare against.",
+            help=(
+                "Base branch to compare against (defaults to the configured "
+                "base_branch or the auto-detected repository default branch)."
+            ),
         ),
-    ] = "main",
+    ] = None,
     create_pr: Annotated[
         bool,
         typer.Option(

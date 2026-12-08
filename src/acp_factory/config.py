@@ -1241,6 +1241,13 @@ class FactoryConfig(BaseModel):
             "Layered after resources_dir and before package-bundled defaults."
         ),
     )
+    base_branch: str | None = Field(
+        default=None,
+        description=(
+            "Optional integration/base branch for worktrees, reviews, and pull requests. "
+            "When unset, the repository's default branch is auto-detected."
+        ),
+    )
     instructions: list[str] = Field(
         default_factory=list,
         description="Top-level instruction Markdown paths attached to all agent sessions",
@@ -1317,6 +1324,28 @@ class FactoryConfig(BaseModel):
     )
 
     _config_dir: Path | None = PrivateAttr(default=None)
+
+    @field_validator("base_branch", mode="before")
+    @classmethod
+    def _normalize_base_branch(cls, value: object) -> str | None:
+        """Strip a configured base branch and reject unsafe/ambiguous refs.
+
+        Blank strings mean "auto-detect", so they normalize to ``None``. Refs
+        beginning with ``-`` could be parsed as command options, and embedded
+        whitespace cannot form a single valid git/gh argument.
+        """
+        if value is None:
+            return None
+        if not isinstance(value, str):
+            raise ValueError("base_branch must be a string or null")
+        stripped = value.strip()
+        if not stripped:
+            return None
+        if stripped.startswith("-"):
+            raise ValueError("base_branch must not start with '-'")
+        if any(char.isspace() for char in stripped):
+            raise ValueError("base_branch must not contain whitespace")
+        return stripped
 
     @property
     def config_dir(self) -> Path | None:
@@ -1744,6 +1773,10 @@ class FactoryConfig(BaseModel):
             resolved.active_stage = stage_name
 
         repo_cfg = FactoryConfig.discover(repo_checkout, allow_user_defaults=False)
+        # Apply the repo's base branch before the "no stage definition" early return
+        # so repos that only set `base_branch` still route worktrees/PRs correctly.
+        if repo_cfg.base_branch is not None:
+            resolved.base_branch = repo_cfg.base_branch
         repo_stage = repo_cfg.stages.get(stage_name)
         if repo_stage is None:
             if repo_cfg.instructions:

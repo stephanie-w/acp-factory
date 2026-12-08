@@ -20,6 +20,7 @@ from acp_factory.acp.events import TurnSummary, UsageTotals
 from acp_factory.config import (
     AgentConfig,
     BudgetConfig,
+    CheckConfig,
     FactoryConfig,
     StageBranchConfig,
 )
@@ -863,3 +864,102 @@ async def test_branch_concurrency_external_cancel_tears_down_siblings(
         await run_task
 
     assert sorted(teardown) == ["branch-1", "branch-2"]
+
+
+async def test_factory_base_branch_exported_to_checks(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """AC-7: `FACTORY_BASE_BRANCH` reaches the check subprocess environment."""
+    config = FactoryConfig(task="work")
+    fake_client = _fake_loop_client(usage={})
+    monkeypatch.setattr(orchestrator, "FactoryACPClient", fake_client)
+    captured: dict[str, Any] = {}
+
+    async def fake_checks(
+        checks: list[CheckConfig], cwd: Path, **kwargs: Any
+    ) -> tuple[bool, list[CheckResult]]:
+        captured["extra_env"] = kwargs["extra_env"]
+        return True, [_check_result("env")]
+
+    monkeypatch.setattr(orchestrator, "run_checks_sequential", fake_checks)
+
+    outcome = await _run_session_loop(
+        config=config,
+        agent_config=config.agent,
+        task="work",
+        checks=[CheckConfig(name="env", cmd="true")],
+        active_cwd=tmp_path,
+        ui=FactoryDisplay(quiet=True),
+        run_id="run-178",
+        run_usage=UsageTotals(),
+        cumulative_usage=UsageTotals(),
+        turns_used=0,
+        context_tag="work",
+        base_branch="develop",
+    )
+
+    assert outcome.succeeded is True
+    assert captured["extra_env"]["FACTORY_BASE_BRANCH"] == "develop"
+
+
+async def test_execute_branch_forwards_base_branch(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """AC-7: branched sessions inherit the resolved base branch from the run."""
+    captured: dict[str, Any] = {}
+
+    async def fake_session_loop(**kwargs: Any) -> _SessionLoopOutcome:
+        captured.update(kwargs)
+        return _SessionLoopOutcome(
+            succeeded=True,
+            attempts_used=1,
+            last_response_text="branch done",
+            turns_used=1,
+        )
+
+    monkeypatch.setattr(orchestrator, "_run_session_loop", fake_session_loop)
+    branch = StageBranchConfig(name="code-reviewer", prompt="Review.")
+
+    await _execute_branch(
+        config=_branch_config(branch),
+        branch=branch,
+        active_cwd=tmp_path,
+        ui=FactoryDisplay(quiet=True),
+        run_id="run-178",
+        run_usage=UsageTotals(),
+        cumulative_usage=UsageTotals(),
+        turns_used=0,
+        context_tag="#178 · review",
+        base_session_id=None,
+        verbose=False,
+        spill_dir=None,
+        spawner=None,
+        require_clean_worktree_after=False,
+        base_branch="develop",
+    )
+
+    assert captured["base_branch"] == "develop"
+
+
+async def test_run_factory_resolves_configured_base_branch(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """AC-7: standalone runs resolve and forward the configured base branch."""
+    captured: dict[str, Any] = {}
+
+    async def fake_session_loop(**kwargs: Any) -> _SessionLoopOutcome:
+        captured.update(kwargs)
+        return _SessionLoopOutcome(
+            succeeded=True,
+            attempts_used=1,
+            last_response_text="done",
+            turns_used=1,
+        )
+
+    monkeypatch.setattr(orchestrator, "_run_session_loop", fake_session_loop)
+    outcome = await run_factory(
+        FactoryConfig(task="work", base_branch="develop"), tmp_path
+    )
+
+    assert outcome.succeeded is True
+    assert captured["base_branch"] == "develop"

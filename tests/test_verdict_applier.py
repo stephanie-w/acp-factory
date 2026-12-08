@@ -52,6 +52,7 @@ class _FakeGitHubAdapter:
         self.updated_blocks: list[str] = []
         self.transitions: list[str] = []
         self.pushed_prs: list[str] = []
+        self.pushed_pr_bases: list[str | None] = []
         self.review_sections: list[str] = []
 
     async def fetch_issue(
@@ -94,8 +95,10 @@ class _FakeGitHubAdapter:
         pr_body: str,
         cwd: Path,
         repo_slug: str | None = None,
+        base_branch: str | None = None,
     ) -> str:
         self.pushed_prs.append(pr_body)
+        self.pushed_pr_bases.append(base_branch)
         return "https://example.test/pr/1"
 
     async def update_pr_review_section(
@@ -383,6 +386,40 @@ async def test_apply_stage_outcome_accepted_review_publishes_pr(
     assert result.stage_verdict.target_label == LABEL_PR_READY
     assert len(fake.pushed_prs) == 1
     assert fake.transitions == [LABEL_PR_READY]
+
+
+@pytest.mark.parametrize(
+    ("base_branch", "expected"), [("develop", "develop"), (None, None)]
+)
+async def test_apply_stage_outcome_pr_base_branch(
+    tmp_path: Path, base_branch: str | None, expected: str | None
+) -> None:
+    """AC-5/AC-3: configured base branches flow into PR publication."""
+    task = TaskContext(issue_number=15, title="Review", labels=["factory:review"])
+    fake = _FakeGitHubAdapter(task)
+    outcome = _success("### Findings\n- None.\n\nSTATUS: ACCEPTED")
+
+    await apply_stage_outcome(
+        task=task,
+        stage="review",
+        flow_name="pr",
+        flow=FactoryConfig().get_flow("pr"),
+        outcome=outcome,
+        caps=FactoryConfig().stage_capabilities("review"),
+        cfg=FactoryConfig(base_branch=base_branch),
+        base_cfg=FactoryConfig(),
+        workspace=tmp_path,
+        issue_number=15,
+        repo_slug=None,
+        dry_run=False,
+        display=FactoryDisplay(),
+        github=fake,
+        pre_review_sha=None,
+        review_snapshot=None,
+        review_wt_path=None,
+    )
+
+    assert fake.pushed_pr_bases == [expected]
 
 
 async def test_apply_stage_outcome_clean_review_clears_dirty_bounces(

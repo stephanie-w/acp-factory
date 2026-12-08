@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import importlib.util
 import io
 import subprocess
 from pathlib import Path
+from typing import Any
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -13,8 +15,10 @@ from rich.console import Console
 from acp_factory.runner import worktree as worktree_module
 from acp_factory.runner.worktree import (
     GitSyncError,
+    WorktreeError,
     WorktreeManager,
     ensure_workspace_git_sync,
+    resolve_base_branch,
 )
 from acp_factory.task import TaskContext
 
@@ -316,3 +320,120 @@ async def test_ensure_workspace_git_sync_diverged_aborts(tmp_path: Path) -> None
 
     with pytest.raises(GitSyncError, match="diverged"):
         await ensure_workspace_git_sync(local)
+
+
+async def test_resolve_base_branch_uses_configured_without_git(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """AC-2: an explicit base branch wins without invoking git detection."""
+
+    async def fail_detect(_repo: Path) -> str:
+        raise AssertionError("git detection must not run for a configured branch")
+
+    monkeypatch.setattr(worktree_module, "detect_default_branch", fail_detect)
+
+    assert await resolve_base_branch(tmp_path, configured="  develop  ") == "develop"
+
+
+async def test_resolve_base_branch_detects_repository_default(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """AC-2: without configuration the detected default branch is returned."""
+
+    async def detected(_repo: Path) -> str:
+        return "trunk"
+
+    monkeypatch.setattr(worktree_module, "detect_default_branch", detected)
+
+    assert await resolve_base_branch(tmp_path) == "trunk"
+
+
+@pytest.mark.parametrize("exc", [WorktreeError("no origin"), OSError("git missing")])
+async def test_resolve_base_branch_falls_back_to_main(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, exc: Exception
+) -> None:
+    """AC-2: detection failures fall back to `main` instead of aborting."""
+
+    async def fail_detect(_repo: Path) -> str:
+        raise exc
+
+    monkeypatch.setattr(worktree_module, "detect_default_branch", fail_detect)
+
+    assert await resolve_base_branch(tmp_path) == "main"
+
+
+def _load_check_build_scope() -> Any:
+    path = (
+        Path(__file__).resolve().parents[1]
+        / "src"
+        / "acp_factory"
+        / "resources"
+        / "skills"
+        / "tdd-builder"
+        / "scripts"
+        / "check_build_scope.py"
+    )
+    spec = importlib.util.spec_from_file_location("check_build_scope", path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _init_repo_on_branch(path: Path, branch: str) -> Path:
+    path.mkdir(parents=True)
+    _git("init", "-q", "-b", branch, cwd=path)
+    _git("config", "user.email", "factory@example.com", cwd=path)
+    _git("config", "user.name", "Factory Tests", cwd=path)
+    (path / "README.md").write_text("initial\n", encoding="utf-8")
+    _git("add", "README.md", cwd=path)
+    _git("commit", "-qm", "initial", cwd=path)
+    return path.resolve()
+
+
+def _commit_host_path_leak(repo: Path) -> None:
+    _git("checkout", "-qb", "feature", cwd=repo)
+    (repo / "settings.py").write_text(
+        'SECRET = "/home/alice/private"\n', encoding="utf-8"
+    )
+    _git("add", "settings.py", cwd=repo)
+    _git("commit", "-qm", "leak host path", cwd=repo)
+
+
+def test_check_build_scope_uses_factory_base_branch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """AC-8: `FACTORY_BASE_BRANCH` supplies the diff base on a develop-only repo."""
+    module = _load_check_build_scope()
+    repo = _init_repo_on_branch(tmp_path / "repo", "develop")
+    _commit_host_path_leak(repo)
+    monkeypatch.setenv("FACTORY_BASE_BRANCH", "develop")
+
+    errors, fatal = module.check_diff_for_host_paths(repo)
+
+    assert fatal is None
+    assert any("settings.py" in error for error in errors)
+    assert any("/home/alice" in error for error in errors)
+
+
+def test_check_build_scope_uses_origin_head(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """AC-8: `refs/remotes/origin/HEAD` detects the base without a `main` branch."""
+    module = _load_check_build_scope()
+    repo = _init_repo_on_branch(tmp_path / "repo", "develop")
+    base_sha = _git("rev-parse", "HEAD", cwd=repo).stdout.strip()
+    _git("update-ref", "refs/remotes/origin/develop", base_sha, cwd=repo)
+    _git(
+        "symbolic-ref",
+        "refs/remotes/origin/HEAD",
+        "refs/remotes/origin/develop",
+        cwd=repo,
+    )
+    _commit_host_path_leak(repo)
+    monkeypatch.delenv("FACTORY_BASE_BRANCH", raising=False)
+
+    errors, fatal = module.check_diff_for_host_paths(repo)
+
+    assert fatal is None
+    assert any("/home/alice" in error for error in errors)

@@ -3723,3 +3723,184 @@ async def test_blocked_by_run_issue_stage_forwards_config(tmp_path: Path) -> Non
 
     assert mock_fetch.await_args is not None
     assert mock_fetch.await_args.kwargs["blocked_by_mode"] == "off"
+
+
+def test_format_task_prompt_context_base_branch() -> None:
+    """AC-6: the base branch renders immediately after the target branch."""
+    task = TaskContext(issue_number=7, title="Base branch", branch="factory/issue-7")
+
+    prompt_ctx = format_task_prompt_context(task, base_branch="develop")
+
+    target_idx = prompt_ctx.index("- **Target Branch:** `factory/issue-7`")
+    base_idx = prompt_ctx.index("- **Base Branch:** `develop`")
+    assert base_idx > target_idx
+    assert prompt_ctx[target_idx:base_idx] == (
+        "- **Target Branch:** `factory/issue-7`\n"
+    )
+    assert "- **Base Branch:**" not in format_task_prompt_context(task)
+    assert "- **Base Branch:**" not in format_task_prompt_context(
+        task, base_branch="   "
+    )
+
+
+@pytest.mark.parametrize(
+    ("base_branch", "expected"),
+    [("develop", "--base develop"), (None, None), ("  ", None)],
+    ids=["configured", "unset", "blank"],
+)
+def test_build_dry_run_gh_plan_pr_base_branch(
+    tmp_path: Path, base_branch: str | None, expected: str | None
+) -> None:
+    """AC-5: dry-run `gh pr create` only carries `--base` for an explicit branch."""
+    from acp_factory.github import build_dry_run_gh_plan
+
+    task = TaskContext(
+        issue_number=42,
+        title="Add filter",
+        branch="factory/issue-42",
+        original_body="orig",
+        factory_block="## Specification\n- Add filter.",
+        labels=[LABEL_BUILD],
+    )
+    verdict = StageVerdict(
+        stage="build",
+        status="accepted",
+        target_label=LABEL_PR_READY,
+        updated_factory_block=task.factory_block,
+        publish_pr=True,
+    )
+
+    plan = build_dry_run_gh_plan(
+        task, verdict, workspace=tmp_path, base_branch=base_branch
+    )
+
+    create_commands = [cmd for cmd in plan.commands if "gh pr create" in cmd]
+    assert len(create_commands) == 1
+    if expected is None:
+        assert "--base" not in create_commands[0]
+    else:
+        assert expected in create_commands[0]
+
+
+@pytest.mark.parametrize(
+    ("base_branch", "expect_base"),
+    [("develop", True), (None, False)],
+    ids=["configured", "unset"],
+)
+async def test_push_and_create_or_update_pr_base_branch(
+    tmp_path: Path, base_branch: str | None, expect_base: bool
+) -> None:
+    """AC-5: live `gh pr create` targets `--base` only for an explicit branch."""
+    from acp_factory.github import push_and_create_or_update_pr
+
+    task = TaskContext(issue_number=42, title="Add filter", branch="factory/issue-42")
+
+    class _FakeProc:
+        returncode = 0
+
+        async def communicate(self) -> tuple[bytes, bytes]:
+            return b"", b""
+
+    async def fake_exec(*args: object, **kwargs: object) -> _FakeProc:
+        return _FakeProc()
+
+    calls: list[list[str]] = []
+
+    async def fake_run_gh(
+        args: list[str], cwd: Path, *, input_text: str | None = None
+    ) -> str:
+        calls.append(args)
+        if args[:2] == ["pr", "list"]:
+            return "[]"
+        if args[:2] == ["pr", "create"]:
+            return "https://example.test/pr/1"
+        raise AssertionError(f"unexpected gh call: {args}")
+
+    with (
+        patch("acp_factory.github.run_gh", new=AsyncMock(side_effect=fake_run_gh)),
+        patch("acp_factory.github.asyncio.create_subprocess_exec", new=fake_exec),
+    ):
+        await push_and_create_or_update_pr(
+            task,
+            pr_body="body",
+            cwd=tmp_path,
+            base_branch=base_branch,
+        )
+
+    create_call = next(call for call in calls if call[:2] == ["pr", "create"])
+    if expect_base:
+        assert create_call[create_call.index("--base") :][:2] == ["--base", "develop"]
+    else:
+        assert "--base" not in create_call
+
+
+@pytest.mark.parametrize(
+    ("configured_base", "cli_base", "expected"),
+    [
+        ("develop", None, "develop"),
+        ("develop", "release", "release"),
+    ],
+    ids=["auto_detected_from_config", "explicit_override"],
+)
+async def test_branch_review_base_branch_resolution(
+    tmp_path: Path,
+    configured_base: str,
+    cli_base: str | None,
+    expected: str,
+) -> None:
+    """AC-3: branch reviews resolve the configured base and honor `--base`."""
+    from acp_factory.runner.loop import run_branch_review
+
+    (tmp_path / ".factory").mkdir()
+    (tmp_path / ".factory" / "config.toml").write_text(
+        f'version = "1"\nbase_branch = "{configured_base}"\n', encoding="utf-8"
+    )
+    accepted_outcome = FactoryRunOutcome(
+        succeeded=True,
+        exit_code=0,
+        attempts_used=1,
+        total_duration_seconds=0.1,
+        last_response_text="### Findings\n- None.\n\nSTATUS: ACCEPTED",
+    )
+
+    with (
+        patch(
+            "acp_factory.runner.worktree._run_git",
+            new=AsyncMock(side_effect=_fake_git),
+        ),
+        patch(
+            "acp_factory.runner.loop.run_factory",
+            new=AsyncMock(return_value=accepted_outcome),
+        ) as mock_run_factory,
+        patch(
+            "acp_factory.runner.loop.push_and_create_or_update_standalone_pr",
+            new=AsyncMock(return_value="https://github.com/org/repo/pull/99"),
+        ) as mock_pr,
+    ):
+        dry_res = await run_branch_review(
+            tmp_path,
+            branch="feat/my-branch",
+            description="Change it",
+            base=cli_base,
+            create_pr=True,
+            dry_run=True,
+        )
+        assert (
+            f"- **Base Branch**: `{expected}`"
+            in mock_run_factory.call_args.args[0].task
+        )
+        assert dry_res.dry_run_plan is not None
+        assert any(
+            f"gh pr create --base {expected}" in command
+            for command in dry_res.dry_run_plan.commands
+        )
+
+        await run_branch_review(
+            tmp_path,
+            branch="feat/my-branch",
+            description="Change it",
+            base=cli_base,
+            create_pr=True,
+            dry_run=False,
+        )
+        assert mock_pr.call_args.kwargs["base"] == expected

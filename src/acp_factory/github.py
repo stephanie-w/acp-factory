@@ -840,8 +840,12 @@ async def push_and_create_or_update_pr(
     pr_body: str,
     cwd: Path,
     repo_slug: str | None = None,
+    base_branch: str | None = None,
 ) -> str:
     """Push `task.branch` to origin and open or update a GitHub Pull Request (without ever merging)."""
+    effective_base = (
+        base_branch.strip() if base_branch and base_branch.strip() else None
+    )
     proc = await asyncio.create_subprocess_exec(
         "git",
         "push",
@@ -934,6 +938,7 @@ async def push_and_create_or_update_pr(
             "create",
             "--head",
             task.branch,
+            *(["--base", effective_base] if effective_base else []),
             "--title",
             pr_title,
             "--body-file",
@@ -1090,8 +1095,12 @@ def build_dry_run_gh_plan(
     run_dir: Path | None = None,
     runs_dir: Path | None = None,
     reviewed_sha: str | None = None,
+    base_branch: str | None = None,
 ) -> DryRunPlan:
     """Save proposed Issue/PR bodies locally and return the exact `gh` commands for the human."""
+    effective_base = (
+        base_branch.strip() if base_branch and base_branch.strip() else None
+    )
     out_dir = run_dir or ((runs_dir or resolve_runs_dir(workspace)) / "dry-run")
     out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -1161,8 +1170,11 @@ def build_dry_run_gh_plan(
                 f"--body-file {shlex.quote(str(rel_pr_file))}"
             )
         else:
+            base_flag = (
+                f" --base {shlex.quote(effective_base)}" if effective_base else ""
+            )
             commands.append(
-                f"gh pr create{repo_flag} --head {shlex.quote(task.branch)} "
+                f"gh pr create{repo_flag}{base_flag} --head {shlex.quote(task.branch)} "
                 f"--title {shlex.quote(pr_title)} "
                 f"--body-file {shlex.quote(str(rel_pr_file))}"
             )

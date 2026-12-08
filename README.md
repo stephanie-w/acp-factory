@@ -76,7 +76,13 @@ Every run persists its artifacts (`run.json`, attempts, reports, and implementat
 ```toml
 version = "1"
 runs_dir = ".factory/runs"   # overridden by FACTORY_RUNS_DIR when set
+
+# Optional integration/base branch for worktrees, reviews, and PRs.
+# When omitted, acp-factory auto-detects the repository default branch.
+base_branch = "develop"
 ```
+
+`base_branch` is useful for GitFlow repositories where the GitHub default branch is `main` but feature branches and pull requests target `develop`. The resolved branch is injected into check subprocesses as `FACTORY_BASE_BRANCH`, so the bundled lint check can diff against `"${FACTORY_BASE_BRANCH:-main}"` instead of a hardcoded `main`.
 
 Example `~/.acp-factory/config.toml`:
 
@@ -219,6 +225,8 @@ acp-factory review "Short description of what this branch changes" \
   --create-pr \
   --dry-run
 ```
+
+`--base` is optional: when omitted, the review compares against the configured `base_branch`, or the repository's auto-detected default branch. Pass `--base <ref>` to override either.
 
 ### 4. Run an Ad-Hoc Stage or Task Locally
 

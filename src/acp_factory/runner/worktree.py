@@ -142,6 +142,21 @@ async def detect_default_branch(repo: Path) -> str:
     raise WorktreeError(f"Cannot parse default branch from ls-remote in {repo}: {out}")
 
 
+async def resolve_base_branch(repo: Path, configured: str | None = None) -> str:
+    """Resolve the base branch for worktree, review, and PR operations.
+
+    Precedence: an explicitly configured branch wins (without invoking git),
+    then the repository's detected default branch, then ``"main"`` as a
+    last-resort fallback for non-git directories or unavailable remotes.
+    """
+    if configured and configured.strip():
+        return configured.strip()
+    try:
+        return await detect_default_branch(repo)
+    except (WorktreeError, OSError):
+        return "main"
+
+
 async def ensure_workspace_git_sync(
     repo_root: Path,
     *,
