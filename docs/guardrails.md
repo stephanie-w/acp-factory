@@ -93,6 +93,37 @@ Because a fleet target repository's own `.factory/config.toml` can add `keep_env
 - **Pre-publish integrity check:** Before `review` publishes or pushes a PR, `run_issue_stage()` verifies that `HEAD` SHA is unchanged (`post_review_sha == pre_review_sha`) and the worktree is clean (`is_worktree_clean`). Any unexpected modification aborts publication and escalates the issue to `factory:needs-human`.
 - **Baseline pre-checks (`[stages.build] pre`):** Running `uv run --frozen ruff check` and `uv run --frozen ty check` in `pre` aborts a `build` run with zero agent turns if the base branch is already broken.
 
+### Strict ACP Agents in Read-Only Stages (e.g. GitHub Copilot)
+
+ACP does not define a protocol-wide read-only shell mode. When `read_only = true`, `acpterm` disables `fs/write_text_file` at handshake and hard-denies every `session/request_permission` call whose kind is not `"read"` (including `kind = "execute"`) before permission hooks run.
+
+- Agents like `opencode` run read-only shell commands (`git diff`, `git log`, `rg`) internally without sending `session/request_permission`, so they work out of the box.
+- Stricter agents like `copilot` send `session/request_permission(kind="execute")` for every shell command, so `git diff` is denied in `review`, `spec`, `triage`, or `retro`.
+
+To unblock strict agents without duplicating CLI flags across repositories, define a dedicated read-only alias in `~/.acpterm/config.json`:
+
+```json
+{
+  "agents": {
+    "copilot": "copilot --acp",
+    "copilot-ro": "copilot --acp --allow-tool 'shell(git diff:*)' --allow-tool 'shell(git log:*)' --allow-tool 'shell(git status:*)' --allow-tool 'shell(git show:*)' --allow-tool 'shell(rg:*)'"
+  }
+}
+```
+
+Then point read-only stages at the alias in `.factory/config.toml`:
+
+```toml
+[stages.build]
+agent = "copilot"
+
+[stages.review]
+agent = "copilot-ro"
+read_only = true
+```
+
+Keep `--allow-tool` patterns narrow (avoid broad patterns like `shell(git:*)`, which would permit mutating subcommands such as `git checkout` or `git reset`). Even with `--allow-tool`, `acpterm` still disables `fs/write_text_file` at the ACP handshake and `acp-factory`'s pre-publish integrity check aborts if any file or `HEAD` changes during `review`.
+
 ---
 
 ## 5. Budget & Retry Caps (`config.py`, `runner/loop.py`)
