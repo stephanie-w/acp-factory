@@ -50,6 +50,10 @@ Define **two** entries in `~/.acpterm/config.json`:
   1. Your Copilot CLI version honours `--sandbox` alongside `--acp`.
   2. Git worktrees work inside the sandbox (`.worktrees/issue-<id>` requires write access to the main repository's `.git/worktrees/`).
   3. External `resource_dirs`, bundled skills, `runs_dir` (for `retro`), and package manager caches (`uv`) remain readable.
+- **Alternative without `copilot-ro` (`--sandbox` + `read_only = false`):** If you prefer a single `copilot --acp --sandbox` alias without maintaining `--allow-tool` patterns, you can set `read_only = false` on read-only stages **and** on `[checks.security]`. In this mode:
+  - Every shell command still passes through `factory-guardrails` (nothing is bypassed by `--allow-tool`).
+  - `acp-factory` keeps report-only prompt framing for non-mutating stages (`triage`, `spec`, `review`, `retro`, `refactor-plan`, `refactor-review`), and `review` still enforces the clean-worktree / `HEAD` SHA integrity check before publication.
+  - **Trade-off:** `fs/write_text_file` remains enabled inside the workspace (including your main checkout during `triage`/`spec`/`retro`), and `branch_concurrency > 1` is disallowed when `read_only = false`.
 
 ---
 
