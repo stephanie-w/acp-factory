@@ -184,7 +184,7 @@ max_turns = 7
 | :--- | :--- | :--- |
 | **`session/fork`** | Unsupported over ACP | Use unbranched `[stages.review]` + `[checks.security]` (if branches are configured, `acp-factory` falls back to fresh sessions and wastes the prime turn). |
 | **`mode` (`session/set_mode`)** | Does not use `opencode`'s `plan`/`build` IDs | Omit `mode`; rely on `read_only = true` + `copilot-ro`. |
-| **`thought_level`** | Version-dependent (`--effort` / `reasoning_effort`) | If `thought_level` logs a warning, set `--effort <level>` on a dedicated alias in `~/.acpterm/config.json`. |
+| **`thought_level`** | Supported via ACP `category == "thought_level"` | Works with `[stages.*].thought_level` (older CLI builds may need `--effort <level>` in `~/.acpterm/config.json`). |
 | **`usage_update` cost** | Token counts reported on recent versions; USD cost is typically `0`/omitted | Rely on `max_tokens_per_run` and `max_turns` rather than `max_cost_usd` alone. |
 | **`additionalDirectories`** | Not guaranteed via ACP | If Copilot blocks reading external `resource_dirs` or bundled skills, add `--add-dir <path>` to your `~/.acpterm/config.json` command string. |
 | **`session/delete`** | Often absent | Degrades gracefully to a no-op on session shutdown. |

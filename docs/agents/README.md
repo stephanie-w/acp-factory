@@ -11,7 +11,7 @@ Each guide below covers both **`~/.acpterm/config.json`** (host-level command re
 | Agent | Guide | `acpterm` Command | Read-Only Alias Needed? | `session/fork` (Parallel Review) | `mode` (`plan`/`build`) | `thought_level` |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 | **OpenCode** | [`opencode.md`](opencode.md) | `opencode acp` | No | Yes | Yes (`plan` / `build`) | Model/provider-dependent |
-| **GitHub Copilot** | [`copilot.md`](copilot.md) | `copilot --acp` | **Yes** (`copilot-ro`) | No (use unbranched review) | No (omit `mode`) | Version-dependent (`--effort` fallback) |
+| **GitHub Copilot** | [`copilot.md`](copilot.md) | `copilot --acp` | **Yes** (`copilot-ro`) | No (use unbranched review) | No (omit `mode`) | Yes (via `category`) |
 | **Antigravity (`agy`)** | [`agy.md`](agy.md) | `agy acp` | No | Fallback to fresh session | Yes (`plan` / `build`) | Yes (`low` / `medium` / `high`) |
 | **Kiro CLI** | [`kiro.md`](kiro.md) | `kiro-cli acp` | No | Fallback to fresh session | Agent-defined (omit by default) | Agent-defined |
 
