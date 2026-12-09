@@ -188,3 +188,16 @@ max_turns = 7
 | **`usage_update` cost** | Token counts reported on recent versions; USD cost is typically `0`/omitted | Rely on `max_tokens_per_run` and `max_turns` rather than `max_cost_usd` alone. |
 | **`additionalDirectories`** | Not guaranteed via ACP | If Copilot blocks reading external `resource_dirs` or bundled skills, add `--add-dir <path>` to your `~/.acpterm/config.json` command string. |
 | **`session/delete`** | Often absent | Degrades gracefully to a no-op on session shutdown. |
+
+---
+
+## 6. Operational Tips (Proxy, Instructions, Quota & CI)
+
+- **Corporate proxy & TLS:** `acp-factory` preserves `HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY`, `SSL_CERT_FILE`, `REQUESTS_CA_BUNDLE`, and `NODE_EXTRA_CA_CERTS`, but strips `NODE_OPTIONS` by default ([docs/guardrails.md](../guardrails.md#3-subprocess-environment-isolation-envpy)). If Copilot CLI requires `NODE_OPTIONS` (for example `--use-openssl-ca`) behind a corporate proxy, allowlist it in `.factory/config.toml`:
+  ```toml
+  keep_env = ["NODE_OPTIONS"]
+  ```
+- **Custom instructions & `apm`:** Copilot CLI auto-loads `.github/copilot-instructions.md`, `.github/instructions/`, and `AGENTS.md`. If you use `apm` to deploy `.github/instructions/`, keep Copilot's default instruction loading enabled or rely on `acp-factory`'s `discover_apm_resources = true` (avoid combining `--no-custom-instructions` with `discover_apm_resources = false`, which would drop `apm`-deployed instructions). If `.github/copilot-instructions.md` contains interactive chat rules that conflict with factory personas, pass `--no-custom-instructions` in `~/.acpterm/config.json` while keeping `discover_apm_resources = true` (and add `instructions = ["AGENTS.md"]` in `.factory/config.toml` if needed).
+- **Premium-request quota & `[budget]`:** Copilot bills by premium requests rather than per-token USD, so `usage_update` typically reports `cost_usd = 0` (`max_cost_usd` will not trip). Enforce `[budget]` via `max_turns` and `max_tokens_per_run`, and keep deterministic `[stages.build] pre` checks (`ruff`, `ty`) so broken base branches abort with zero LLM turns.
+- **Cross-model review on one Copilot plan:** Assign different model families to `build` and `review` (e.g. a Claude model on `[stages.build]` and a GPT/OpenAI model on `[stages.review]`) to preserve independent critique ([docs/model-selection.md](../model-selection.md#3-the-golden-rule-cross-model-review)).
+- **CI / headless hosts:** On headless environments without a desktop keyring where auth comes from environment variables (`COPILOT_GITHUB_TOKEN` / `GH_TOKEN`), add the token name to `keep_env` in `.factory/config.toml` since `acp-factory` strips `TOKEN` variables by default. Also avoid relying on `gh auth token` fallback inside agent subprocesses, as `acp-factory`'s read-only `gh` shim blocks `gh auth`.

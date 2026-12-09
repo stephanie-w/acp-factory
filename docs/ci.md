@@ -21,6 +21,18 @@ Keeping `build` + `review` local (Hybrid), running both stages inside the same j
 
 > **Note on config filtering:** Omitting `[stages.build]` or `[stages.review]` from `.factory/config.toml` does **not** prevent `acp-factory next` from picking up `factory:build` / `factory:review` issues — actionable labels are derived from the active flows (`pr`, `refactor`). To restrict CI to stateless stages, trigger `acp-factory issue <n>` from label-filtered CI events (Recipe 1 below) rather than polling with `acp-factory next`.
 
+## Choosing an ACP Agent by Platform
+
+| Platform / Auth Model | Recommended Agent | Why | CI Notes |
+| :--- | :--- | :--- | :--- |
+| **AWS (Bedrock / CodeBuild / IAM OIDC)** | **`opencode` (Amazon Bedrock)** *(recommended)* | Single native ACP binary (`opencode acp`), IAM role / OIDC auth (no static API keys), stays within AWS billing & VPC/data residency, supports `session/fork` (parallel review) and multi-family Bedrock models (cross-model review). | Allowlist AWS vars in `keep_env` (`env.py` strips `^AWS_`). |
+| **AWS (Bedrock, Claude-only teams)** | **Claude Code (`@zed-industries/claude-code-acp`)** | Claude-tuned harness and prompt caching via `CLAUDE_CODE_USE_BEDROCK=1`; supports `session/fork` and effort levels. | Requires Node/npm ACP adapter in CI; Claude models only. |
+| **AWS (Kiro / IAM Identity Center)** | **`kiro` (`kiro-cli acp`)** | AWS-native CLI when org standardizes on Kiro. | Auth is geared toward interactive SSO; no `session/fork`. |
+| **GitHub Actions + Copilot Enterprise** | **`copilot`** | Reuses GitHub Copilot seats; auth via `COPILOT_GITHUB_TOKEN`. | Add `COPILOT_GITHUB_TOKEN` to `keep_env`; unbranched review + `copilot-ro` (or `read_only = false` + `--sandbox`). |
+| **GCP / Direct API Keys** | **`opencode`** or **`agy`** | Direct API key or Google auth; `opencode` for parallel review, `agy` for `thought_level` planning. | Allowlist provider keys in `keep_env`. |
+
+See [`docs/agents/README.md`](agents/README.md) for per-agent setup details.
+
 ## Runner Requirements
 
 1. **Binaries on `PATH`**:
@@ -37,7 +49,7 @@ Keeping `build` + `review` local (Hybrid), running both stages inside the same j
 | Secret / Variable | Purpose | Notes |
 | :--- | :--- | :--- |
 | `FACTORY_GH_TOKEN` | GitHub API / `gh` mutations (labels, issue body, PR creation) | Automatically exported as `GH_TOKEN` for internal `gh` calls while agents stay on the read-only `gh` shim (see [`docs/guardrails.md`](guardrails.md)). Needs `issues: write`, `contents: write`, `pull-requests: write`. |
-| LLM / Agent API keys | Model provider auth for the ACP agent (e.g. `DEEPSEEK_API_KEY`, `GEMINI_API_KEY`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`) | Consumed by the ACP agent process; sensitive env vars are stripped from workspace shell subprocesses by default. |
+| LLM / Agent API keys & AWS IAM vars | Model provider auth for the ACP agent (e.g. `DEEPSEEK_API_KEY`, `GEMINI_API_KEY`, `COPILOT_GITHUB_TOKEN`, `AWS_*`) | `build_workspace_env()` strips `*_API_KEY`, `*_TOKEN`, and `^AWS_` from **both** checks and the ACP agent subprocess by default (see [`docs/guardrails.md`](guardrails.md#3-subprocess-environment-isolation-envpy)). List the exact variables your agent needs in `keep_env` in `.factory/config.toml`. |
 | `FACTORY_RUNS_DIR` | Directory where `run.json`, transcripts, and `report.md` are written | Point at a workspace-local path (e.g. `./factory-runs`) so CI can upload run artifacts. |
 
 ### `FACTORY_GH_TOKEN` vs. GitHub Actions `GITHUB_TOKEN`
@@ -166,3 +178,74 @@ jobs:
 ```
 
 Drop `--dry-run` once you are happy with the generated `report.md` and want `acp-factory` to post findings directly.
+
+## Recipe 3 — AWS CodeBuild + Amazon Bedrock (`opencode`)
+
+Running `acp-factory` in AWS CodeBuild with `opencode` + Amazon Bedrock keeps model inference inside your AWS account using IAM role credentials (no static LLM API keys). You can trigger CodeBuild directly from GitHub webhooks or from a lightweight GitHub Actions workflow (`aws-actions/aws-codebuild-run-build`) that forwards `ISSUE_NUMBER`.
+
+### 1. Allowlist AWS IAM Variables in `.factory/config.toml`
+
+Because `acp-factory` strips `^AWS_` variables by default, allowlist the CodeBuild / OIDC credential variables in `.factory/config.toml`:
+
+```toml
+# CodeBuild IAM role (container metadata) + optional GitHub Actions OIDC
+keep_env = [
+    "AWS_REGION",
+    "AWS_DEFAULT_REGION",
+    "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
+    "AWS_CONTAINER_CREDENTIALS_FULL_URI",
+    "AWS_CONTAINER_AUTHORIZATION_TOKEN",
+    "AWS_ROLE_ARN",
+    "AWS_WEB_IDENTITY_TOKEN_FILE",
+    "AWS_ACCESS_KEY_ID",
+    "AWS_SECRET_ACCESS_KEY",
+    "AWS_SESSION_TOKEN",
+]
+
+[agent]
+name = "opencode"
+command = ["opencode", "acp"]
+timeout = 600
+```
+
+*(Only include the subset matching your runner: CodeBuild uses `AWS_REGION` + `AWS_CONTAINER_CREDENTIALS_RELATIVE_URI`; GitHub Actions OIDC with `aws-actions/configure-aws-credentials` exports `AWS_REGION`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, and `AWS_SESSION_TOKEN`.)*
+
+### 2. Minimal `buildspec.yml`
+
+```yaml
+version: 0.2
+
+env:
+  secrets-manager:
+    FACTORY_GH_TOKEN: "acp-factory/github-token:token"
+
+phases:
+  install:
+    commands:
+      - curl -LsSf https://astral.sh/uv/install.sh | sh
+      - export PATH="$HOME/.local/bin:$PATH"
+      - uv tool install git+https://github.com/stephanie-w/acp-factory.git
+      # Install opencode binary (or bake uv, acp-factory, and opencode into a custom ECR image)
+  build:
+    commands:
+      - export FACTORY_RUNS_DIR="$CODEBUILD_SRC_DIR/factory-runs"
+      - acp-factory issue "$ISSUE_NUMBER" --max-turns 10 --max-cost 2.00
+
+artifacts:
+  files:
+    - "factory-runs/**/*"
+  discard-paths: no
+```
+
+*(Ensure CodeBuild's source `gitCloneDepth` is set to `0` so full git history is available for `git diff` and worktrees. For corporate proxies, also add `"NODE_OPTIONS"` to `keep_env` if needed.)*
+
+### 3. Cost Allocation Tags on Amazon Bedrock
+
+Base Bedrock foundation model IDs cannot be tagged directly. To attribute Bedrock spend by repo, team, or stage in AWS Cost Explorer / CUR:
+
+1. **Create a Bedrock Application Inference Profile** wrapping your target foundation model (or cross-region system inference profile) and attach your AWS cost allocation tags (e.g. `Project`, `Team`, `CostCenter`, `Stage`).
+2. **Activate those tag keys** in **AWS Billing → Cost Allocation Tags** (propagation takes up to 24 hours).
+3. **Configure OpenCode to invoke the Application Inference Profile ARN** (instead of the raw foundation model ID) in `opencode.json` under `provider.amazon-bedrock.models`, and reference that model ID in `.factory/config.toml`.
+4. **Enforce via IAM (optional):** Restrict the CodeBuild IAM role's `bedrock:InvokeModel` / `bedrock:InvokeModelWithResponseStream` permissions to only your tagged Application Inference Profile ARNs so untagged model calls are denied.
+
+*(Tag the CodeBuild project separately for compute cost attribution, and upload `factory-runs/` for per-issue / per-run token inspection via `acp-factory stats`.)*
