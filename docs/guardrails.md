@@ -106,7 +106,7 @@ To unblock strict agents without duplicating CLI flags across repositories, defi
 {
   "agents": {
     "copilot": "copilot --acp",
-    "copilot-ro": "copilot --acp --allow-tool 'shell(git diff:*)' --allow-tool 'shell(git log:*)' --allow-tool 'shell(git status:*)' --allow-tool 'shell(git show:*)' --allow-tool 'shell(rg:*)'"
+    "copilot-ro": "copilot --acp --allow-tool 'shell(git diff:*)' --allow-tool 'shell(git log:*)' --allow-tool 'shell(git status:*)' --allow-tool 'shell(git show:*)' --allow-tool 'shell(rg:*)' --allow-tool 'shell(fd:*)' --allow-tool 'shell(jq:*)' --allow-tool 'shell(gh issue list:*)' --allow-tool 'shell(gh issue view:*)' --allow-tool 'shell(gh pr list:*)' --allow-tool 'shell(gh pr view:*)' --allow-tool 'shell(gh pr diff:*)'"
   }
 }
 ```
@@ -122,7 +122,7 @@ agent = "copilot-ro"
 read_only = true
 ```
 
-Keep `--allow-tool` patterns narrow (avoid broad patterns like `shell(git:*)`, which would permit mutating subcommands such as `git checkout` or `git reset`). Even with `--allow-tool`, `acpterm` still disables `fs/write_text_file` at the ACP handshake and `acp-factory`'s pre-publish integrity check aborts if any file or `HEAD` changes during `review`.
+Keep `--allow-tool` patterns narrow (avoid broad patterns like `shell(git:*)`, which would permit mutating subcommands such as `git checkout` or `git reset`, and never pass `--allow-tool 'shell'` or `--allow-tool 'write'` on `copilot` for `build`, since pre-approved commands bypass `session/request_permission` and `factory-guardrails`). Even with `--allow-tool`, `acpterm` still disables `fs/write_text_file` at the ACP handshake and `acp-factory`'s pre-publish integrity check aborts if any file or `HEAD` changes during `review`. See [`docs/agents/copilot.md`](agents/copilot.md) for the full Copilot setup and `--sandbox` guidance.
 
 ---
 

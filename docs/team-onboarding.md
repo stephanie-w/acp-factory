@@ -57,20 +57,14 @@ acp-factory --help
 ```
 
 ### Step 3: Configure Agent Registry (`~/.acpterm/config.json`)
-`acp-factory` connects to agents via `acpterm`. Ensure your desired agent CLI (e.g. `opencode` or `agy`) is installed and registered in your `~/.acpterm/config.json`:
+`acp-factory` connects to agents via `acpterm`. Ensure your desired agent CLI (e.g. `opencode`, `agy`, `copilot`, or `kiro`) is installed and registered as a command string in your `~/.acpterm/config.json` (see [`docs/agents/README.md`](agents/README.md) for per-agent guides):
 
 ```json
 {
   "default_agent": "opencode",
   "agents": {
-    "opencode": {
-      "command": "opencode",
-      "args": ["acp"]
-    },
-    "agy": {
-      "command": "agy",
-      "args": ["acp"]
-    }
+    "opencode": "opencode acp",
+    "agy": "agy acp"
   }
 }
 ```

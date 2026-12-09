@@ -49,7 +49,7 @@ max_review_rounds = 3
 
 ## 3. Agents & Stages (`[agent]`, `[stages.<name>]`)
 
-Define defaults under `[agent]` and override per stage under `[stages.<name>]` (`triage`, `spec`, `build`, `review`, `retro`, plus `refactor-plan`, `refactor-apply`, `refactor-review` for `flow:refactor`):
+Define defaults under `[agent]` and override per stage under `[stages.<name>]` (`triage`, `spec`, `build`, `review`, `retro`, plus `refactor-plan`, `refactor-apply`, `refactor-review` for `flow:refactor`). For agent-specific `~/.acpterm/config.json` and `.factory/config.toml` guides (`opencode`, `copilot`, `agy`, `kiro`), see [`docs/agents/README.md`](agents/README.md).
 
 ```toml
 [agent]
@@ -134,13 +134,13 @@ prompt = "prompts/security.md"
 
 ### C. Read-Only Agent Alias for Strict ACP Agents (`~/.acpterm/config.json`)
 
-Strict agents like `copilot` send `session/request_permission` for every shell command, which `acpterm` denies in `read_only = true`. Define a dedicated read-only alias once in `~/.acpterm/config.json` (see also [`docs/guardrails.md`](guardrails.md#strict-acp-agents-in-read-only-stages-eg-github-copilot)):
+Strict agents like `copilot` send `session/request_permission` for every shell command, which `acpterm` denies in `read_only = true`. Define a dedicated read-only alias once in `~/.acpterm/config.json` (see [`docs/agents/copilot.md`](agents/copilot.md) and [`docs/guardrails.md`](guardrails.md#strict-acp-agents-in-read-only-stages-eg-github-copilot)):
 
 ```json
 {
   "agents": {
     "copilot": "copilot --acp",
-    "copilot-ro": "copilot --acp --allow-tool 'shell(git diff:*)' --allow-tool 'shell(git log:*)' --allow-tool 'shell(git status:*)' --allow-tool 'shell(git show:*)' --allow-tool 'shell(rg:*)'"
+    "copilot-ro": "copilot --acp --allow-tool 'shell(git diff:*)' --allow-tool 'shell(git log:*)' --allow-tool 'shell(git status:*)' --allow-tool 'shell(git show:*)' --allow-tool 'shell(rg:*)' --allow-tool 'shell(fd:*)' --allow-tool 'shell(jq:*)' --allow-tool 'shell(gh issue list:*)' --allow-tool 'shell(gh issue view:*)' --allow-tool 'shell(gh pr list:*)' --allow-tool 'shell(gh pr view:*)' --allow-tool 'shell(gh pr diff:*)'"
   }
 }
 ```

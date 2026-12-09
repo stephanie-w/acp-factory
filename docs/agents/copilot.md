@@ -1,0 +1,186 @@
+# GitHub Copilot CLI (`copilot`)
+
+This guide covers running `acp-factory` with **GitHub Copilot CLI** (`copilot --acp`), including the required read-only alias (`copilot-ro`), unbranched review configuration, `--sandbox` + guardrails interaction, and known ACP capability differences.
+
+---
+
+## 1. Prerequisites & Authentication
+
+1. Install GitHub Copilot CLI and verify `copilot --acp` is available on `PATH`:
+   ```bash
+   copilot --version
+   ```
+2. Authenticate on the host machine (e.g. `copilot login` or `gh auth login` depending on your Copilot CLI setup).
+
+---
+
+## 2. `acpterm` Configuration (`~/.acpterm/config.json`)
+
+Copilot is a **strict ACP agent**: it sends `session/request_permission(kind="execute")` for every shell command. In read-only stages (`read_only = true`), `acpterm` hard-denies all non-`"read"` permission requests before hooks run, which blocks `git diff`, `rg`, `fd`, `jq`, and `gh` queries unless Copilot pre-approves them via `--allow-tool`.
+
+Define **two** entries in `~/.acpterm/config.json`:
+
+```json
+{
+  "default_agent": "copilot",
+  "agents": {
+    "copilot": "copilot --acp",
+    "copilot-ro": "copilot --acp --allow-tool 'shell(git diff:*)' --allow-tool 'shell(git log:*)' --allow-tool 'shell(git status:*)' --allow-tool 'shell(git show:*)' --allow-tool 'shell(rg:*)' --allow-tool 'shell(fd:*)' --allow-tool 'shell(jq:*)' --allow-tool 'shell(gh issue list:*)' --allow-tool 'shell(gh issue view:*)' --allow-tool 'shell(gh pr list:*)' --allow-tool 'shell(gh pr view:*)' --allow-tool 'shell(gh pr diff:*)'"
+  }
+}
+```
+
+### Why each `--allow-tool` pattern is included
+- **`git diff/log/status/show`**: Required by `review`, `security`, and `refactor-review` to inspect branch diffs.
+- **`rg` and `fd`**: Required by `triage`, `spec`, `refactor-plan`, and `review` (factory guardrails redirect recursive `grep` → `rg` and broad `find` → `fd`).
+- **`jq`**: Used by `retro` to inspect `transcript.summary.json` and by `spec` when querying JSON schemas (e.g. `docs/acp-schema.json`).
+- **`gh issue list/view`, `gh pr list/view/diff`**: Used by `triage` to check duplicate issues and PRs.
+
+> [!CAUTION]
+> **Do NOT add `--allow-tool 'shell'` or `--allow-tool 'write'` to the `copilot` (`build`) entry, and do NOT use broad patterns like `shell(git:*)` or `shell(gh:*)` on `copilot-ro`.**
+>
+> Any command matched by `--allow-tool` is auto-approved internally by Copilot **without** sending ACP `session/request_permission`, which bypasses `acp-factory`'s `factory-guardrails` permission hook (`git push`, `rm -rf`, `.env` reads, etc.). Keep `copilot` as plain `copilot --acp` so `factory-guardrails` evaluates every call during `build`.
+
+---
+
+## 3. Sandbox Mode & Guardrails
+
+- **Keep `[guardrails] enabled = true` in `.factory/config.toml`.** Even if you enable Copilot's OS-level `--sandbox`, `acp-factory`'s guardrails enforce workflow and token-economy policies that an OS sandbox does not know about (`git push` blocking, run-artifact isolation outside `retro`, lockfile/cache dump blocking, `.env` / env-dump filtering, and `rg`/`fd` redirection).
+- **Optional `--sandbox` (defense-in-depth):** Because `acp-factory`'s guardrails operate at the ACP permission layer rather than the OS kernel layer, Copilot's `--sandbox` can be layered on top if your host supports it (e.g. Linux with Bubblewrap/`slirp4netns`). Before enabling it permanently, verify on your host that:
+  1. Your Copilot CLI version honours `--sandbox` alongside `--acp`.
+  2. Git worktrees work inside the sandbox (`.worktrees/issue-<id>` requires write access to the main repository's `.git/worktrees/`).
+  3. External `resource_dirs`, bundled skills, `runs_dir` (for `retro`), and package manager caches (`uv`) remain readable.
+
+---
+
+## 4. `acp-factory` Configuration (`.factory/config.toml`)
+
+Key adaptations compared to the default `opencode` template:
+1. **Use `copilot` for mutating stages and `copilot-ro` for read-only stages.**
+2. **Use unbranched `[stages.review]`:** Copilot CLI does not support ACP `session/fork` (only interactive `/fork`). Omit `[[stages.review.branches]]` and `branch_concurrency` so no prime turn is wasted, and attach `security` as a prompt check (`checks = ["validate-review", "security"]`).
+3. **Omit `opencode`/`agy`-specific fields:** Do not set `mode = "plan"`/`"build"` or non-Copilot model IDs.
+
+```toml
+version = "1"
+# base_branch = "develop"   # Uncomment for GitFlow repos
+
+[agent]
+name = "copilot"
+timeout = 600
+
+[retry]
+max_attempts = 3
+keep_worktree_on_failure = true
+
+[stages.triage]
+agent = "copilot-ro"
+read_only = true
+persona = "agents/triage.agent.md"
+skills = ["issue-triage"]
+prompt = "prompts/triage.md"
+checks = ["validate-triage"]
+
+[stages.spec]
+agent = "copilot-ro"
+read_only = true
+persona = "agents/architect.agent.md"
+skills = ["spec-writer"]
+prompt = "prompts/spec.md"
+checks = ["validate-spec"]
+
+[stages.build]
+agent = "copilot"
+read_only = false
+pre = ["uv sync --frozen", "uv run --frozen ruff check", "uv run --frozen ty check"]
+persona = "agents/implementer.agent.md"
+skills = ["tdd-builder"]
+prompt = "prompts/build.md"
+checks = ["lint", "test"]
+
+[stages.review]
+agent = "copilot-ro"
+read_only = true
+persona = "agents/reviewer.agent.md"
+skills = ["code-reviewer"]
+prompt = "prompts/review.md"
+checks = ["validate-review", "security"]
+
+[stages.retro]
+agent = "copilot-ro"
+read_only = true
+persona = "agents/architect.agent.md"
+skills = ["retro"]
+prompt = "prompts/retro.md"
+checks = []
+
+[stages.refactor-plan]
+agent = "copilot-ro"
+read_only = true
+revision_brief = true
+persona = "agents/architect.agent.md"
+skills = ["refactor-planner"]
+prompt = "prompts/refactor-plan.md"
+checks = ["validate-refactor-plan"]
+
+[stages.refactor-apply]
+agent = "copilot"
+read_only = false
+worktree = true
+pre = ["uv sync --frozen", "uv run --frozen ruff check", "uv run --frozen ty check"]
+persona = "agents/implementer.agent.md"
+skills = ["refactor-builder"]
+prompt = "prompts/refactor-apply.md"
+checks = ["lint", "test"]
+
+[stages.refactor-review]
+agent = "copilot-ro"
+read_only = true
+worktree = true
+require_clean_worktree = true
+delta_review = true
+inject_prior_notes_from = "refactor-apply"
+persona = "agents/reviewer.agent.md"
+skills = ["refactor-reviewer"]
+prompt = "prompts/refactor-review.md"
+checks = ["validate-review"]
+
+[checks.validate-triage]
+command = "uv run --frozen python \"$FACTORY_SKILLS_DIR/issue-triage/scripts/validate_triage.py\" \"$FACTORY_RESPONSE_FILE\""
+
+[checks.validate-spec]
+command = "uv run --frozen python \"$FACTORY_SKILLS_DIR/spec-writer/scripts/validate_spec.py\" \"$FACTORY_RESPONSE_FILE\""
+
+[checks.validate-refactor-plan]
+command = "uv run --frozen python \"$FACTORY_SKILLS_DIR/refactor-planner/scripts/validate_refactor_plan.py\" \"$FACTORY_RESPONSE_FILE\""
+
+[checks.validate-review]
+command = "uv run --frozen python \"$FACTORY_SKILLS_DIR/code-reviewer/scripts/validate_review.py\" \"$FACTORY_RESPONSE_FILE\""
+
+[checks.lint]
+command = "git diff --name-only --diff-filter=ACMR \"${FACTORY_BASE_REF:-main}\" -- '*.py' | xargs -r uv run --frozen ruff check"
+
+[checks.test]
+command = "uv run --frozen pytest -m 'not slow'"
+
+[checks.security]
+persona = "agents/security.agent.md"
+skills = ["security-auditor"]
+prompt = "prompts/security.md"
+
+[budget]
+max_tokens_per_run = 200000
+max_turns = 7
+```
+
+---
+
+## 5. Known ACP Capabilities & Limitations
+
+| Capability | Copilot `--acp` Behavior | Workaround / Notes |
+| :--- | :--- | :--- |
+| **`session/fork`** | Unsupported over ACP | Use unbranched `[stages.review]` + `[checks.security]` (if branches are configured, `acp-factory` falls back to fresh sessions and wastes the prime turn). |
+| **`mode` (`session/set_mode`)** | Does not use `opencode`'s `plan`/`build` IDs | Omit `mode`; rely on `read_only = true` + `copilot-ro`. |
+| **`thought_level`** | Version-dependent (`--effort` / `reasoning_effort`) | If `thought_level` logs a warning, set `--effort <level>` on a dedicated alias in `~/.acpterm/config.json`. |
+| **`usage_update` cost** | Token counts reported on recent versions; USD cost is typically `0`/omitted | Rely on `max_tokens_per_run` and `max_turns` rather than `max_cost_usd` alone. |
+| **`additionalDirectories`** | Not guaranteed via ACP | If Copilot blocks reading external `resource_dirs` or bundled skills, add `--add-dir <path>` to your `~/.acpterm/config.json` command string. |
+| **`session/delete`** | Often absent | Degrades gracefully to a no-op on session shutdown. |
