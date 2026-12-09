@@ -1392,3 +1392,58 @@ async def test_review_check_client_uses_runs_dir(tmp_path: Path) -> None:
     kwargs = FakeReviewClient.captured[-1]
     assert kwargs["runs_dir"] == runs_dir.resolve()
     assert kwargs["deny_runs"] is True
+
+
+@pytest.mark.parametrize(
+    ("configured_read_only", "expected_read_only"),
+    [(None, True), (True, True), (False, False)],
+)
+async def test_review_check_respects_config_read_only(
+    tmp_path: Path,
+    configured_read_only: bool | None,
+    expected_read_only: bool,
+) -> None:
+    """Dedicated review prompt checks default to read_only=True and respect CheckConfig.read_only."""
+    from acp_factory.acp.client import FactoryACPClient, TurnResult
+    from acp_factory.acp.events import TurnSummary
+    from acp_factory.runner.checks import run_single_check
+
+    class FakeReviewClient(_RecordingClient):
+        async def send_prompt(self, prompt: str, **_kwargs: object) -> TurnResult:
+            return TurnResult(
+                stop_reason="end_turn",
+                summary=TurnSummary(
+                    prompt=prompt,
+                    response_text="Reviewed.\nVERDICT: PASS",
+                    thought_text="",
+                    stop_reason="end_turn",
+                    duration_seconds=0.01,
+                    tool_call_count=0,
+                ),
+            )
+
+    outer = FactoryACPClient(
+        workspace=tmp_path,
+        agent_config=AgentConfig(name="copilot"),
+        resource_dirs=[],
+        discover_apm_resources=False,
+        silent=True,
+    )
+    check_kwargs: dict[str, object] = {
+        "name": "Security Review",
+        "prompt": "Audit diff",
+    }
+    if configured_read_only is not None:
+        check_kwargs["read_only"] = configured_read_only
+    check = CheckConfig.model_validate(check_kwargs)
+    assert check.read_only is expected_read_only
+
+    with patch("acp_factory.acp.client.FactoryACPClient", FakeReviewClient):
+        result = await run_single_check(check, tmp_path, acp_client=outer)
+
+    assert result.passed is True
+    kwargs = FakeReviewClient.captured[-1]
+    assert kwargs["read_only"] is expected_read_only
+    agent_cfg = kwargs["agent_config"]
+    assert isinstance(agent_cfg, AgentConfig)
+    assert agent_cfg.read_only is expected_read_only

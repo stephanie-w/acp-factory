@@ -386,10 +386,20 @@ async def _run_session_loop(
                 session_task = task
             else:
                 session_task = task(forked)
+            stage_caps = (
+                config.stage_capabilities(config.active_stage)
+                if config.active_stage
+                else None
+            )
+            report_only = effective_read_only or (
+                stage_caps is not None
+                and (stage_caps.require_clean_worktree or not stage_caps.worktree)
+            )
             prompt = build_initial_prompt(
                 session_task,
                 checks,
                 read_only=effective_read_only,
+                report_only=report_only,
                 workspace=active_cwd,
             )
 

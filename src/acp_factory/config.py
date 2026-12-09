@@ -284,6 +284,10 @@ class CheckConfig(BaseModel):
         default=None,
         description="Override workspace/APM auto-discovery for this prompt check",
     )
+    read_only: bool = Field(
+        default=True,
+        description="Whether this review prompt check runs the ACP session in read-only mode",
+    )
     timeout: int = Field(
         default=300, ge=1, description="Timeout in seconds for this check"
     )

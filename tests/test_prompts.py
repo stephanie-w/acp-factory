@@ -39,3 +39,28 @@ def test_prompts_does_not_import_loop() -> None:
         if isinstance(node, ast.ImportFrom) and node.module
     }
     assert not any(name.endswith("runner.loop") for name in imported_modules)
+
+
+def test_build_initial_prompt_report_only_overrides_writable_read_only_flag() -> None:
+    """Non-mutating stages keep report-only framing even when ACP read_only=False."""
+    from acp_factory.config import CheckConfig
+
+    checks = [CheckConfig(name="validate-review", cmd="true")]
+
+    report_prompt = prompts.build_initial_prompt(
+        "Review diff",
+        checks,
+        read_only=False,
+        report_only=True,
+    )
+    assert "output your full structured report directly" in report_prompt
+    assert "$FACTORY_RESPONSE_FILE" in report_prompt
+    assert "file modifications" not in report_prompt
+
+    writable_prompt = prompts.build_initial_prompt(
+        "Implement feature",
+        checks,
+        read_only=False,
+    )
+    assert "file modifications" in writable_prompt
+    assert "$FACTORY_RESPONSE_FILE" not in writable_prompt

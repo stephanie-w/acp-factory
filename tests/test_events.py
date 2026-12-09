@@ -1600,6 +1600,64 @@ async def test_branch_review_ignores_legacy_repo_wide_notes(tmp_path: Path) -> N
     assert "## Builder Implementation Notes" not in captured[0].task
 
 
+@pytest.mark.parametrize(
+    ("stage_read_only", "expected_read_only"),
+    [(None, True), (True, True), (False, False)],
+)
+async def test_run_branch_review_respects_stage_read_only_config(
+    tmp_path: Path,
+    stage_read_only: bool | None,
+    expected_read_only: bool,
+) -> None:
+    """run_branch_review defaults to read_only=True when unset and respects [stages.review].read_only."""
+    from acp_factory.config import StageConfig
+
+    captured: list[FactoryConfig] = []
+
+    async def fake_run_factory(cfg: FactoryConfig, *_args, **_kwargs):
+        captured.append(cfg)
+        return FactoryRunOutcome(
+            succeeded=True,
+            exit_code=0,
+            attempts_used=1,
+            total_duration_seconds=0.1,
+        )
+
+    review_stage = StageConfig(
+        agent="copilot",
+        read_only=stage_read_only,
+        prompt="Review the diff.",
+    )
+    discovered = FactoryConfig(
+        task="base",
+        stages={"review": review_stage},
+    )
+
+    with (
+        patch(
+            "acp_factory.runner.loop.FactoryConfig.discover",
+            return_value=discovered,
+        ),
+        patch("acp_factory.runner.loop.run_factory", new=fake_run_factory),
+        patch(
+            "acp_factory.runner.integrity.get_head_sha",
+            new=AsyncMock(return_value="abc1234"),
+        ),
+        patch(
+            "acp_factory.runner.integrity.is_worktree_clean",
+            new=AsyncMock(return_value=True),
+        ),
+        patch(
+            "acp_factory.runner.worktree._run_git",
+            new=AsyncMock(return_value=(0, "subject", "")),
+        ),
+    ):
+        await run_branch_review(tmp_path, branch="feature", description="fix")
+
+    assert captured
+    assert captured[0].agent.read_only is expected_read_only
+
+
 def test_agent_turn_status_quiet_mode_only() -> None:
     """agent_turn_status uses Status only when display.quiet is True and enabled."""
     from contextlib import nullcontext

@@ -47,9 +47,11 @@ def build_initial_prompt(
     checks: list[CheckConfig],
     *,
     read_only: bool = False,
+    report_only: bool | None = None,
     workspace: Path | None = None,
 ) -> str:
     """Construct the initial task prompt sent to the ACP worker agent."""
+    is_report_only = read_only if report_only is None else report_only
     lines = [
         "# Coding Task",
         task.strip(),
@@ -65,7 +67,7 @@ def build_initial_prompt(
         lines.append(
             f"- Active workspace: `{resolved_ws}`. Use workspace-relative paths (e.g. `src/...`, `tests/...`) for all file reads, searches, and edits—do not reference paths in a parent repository checkout."
         )
-    if read_only:
+    if is_report_only:
         lines.append(
             "- Complete your analysis and output your full structured report directly. If any ambiguity requires human decisions, document it within your report (e.g. under `## Open Questions` with `STATUS: NEEDS_HUMAN`), but never end your turn waiting for interactive chat confirmation."
         )
@@ -75,7 +77,7 @@ def build_initial_prompt(
         )
     final_clause = (
         "output strictly the required stage sections and terminal `STATUS:` / `VERDICT:` line."
-        if read_only
+        if is_report_only
         else "output strictly the required stage sections."
     )
     lines.extend(
@@ -94,7 +96,7 @@ def build_initial_prompt(
 
     if checks:
         lines.append("## Verification Checks")
-        if read_only:
+        if is_report_only:
             lines.append(
                 "After your turn finishes, the orchestrator automatically writes your response text "
                 "to `$FACTORY_RESPONSE_FILE` (do not write this file yourself) and runs these checks:"
@@ -112,7 +114,7 @@ def build_initial_prompt(
         lines.append("")
         lines.append(
             "Ensure your output is complete, clean, and satisfies all checks."
-            if read_only
+            if is_report_only
             else "Ensure your implementation is complete, clean, and satisfies all checks."
         )
     return "\n".join(lines)

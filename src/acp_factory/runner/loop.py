@@ -529,11 +529,16 @@ async def run_branch_review(
         )
 
     if "review" in base_cfg.stages:
+        review_read_only = (
+            base_cfg.stages["review"].read_only
+            if base_cfg.stages["review"].read_only is not None
+            else True
+        )
         cfg = base_cfg.with_overrides(
             stage="review",
             workspace=resolved_workspace,
             task=review_context_md,
-            read_only=True,
+            read_only=review_read_only,
             dry_run=effective_dry_run,
         )
         # Branch skills must not leak onto the prime turn, while legacy

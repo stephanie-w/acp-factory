@@ -319,7 +319,7 @@ async def run_single_check(
             skills=list(check.skills),
             instructions=list(check.instructions),
             discover_apm_resources=effective_discover,
-            read_only=True,
+            read_only=check.read_only,
             timeout=check.timeout,
         )
         # Persona/instructions/skills are injected by _FactoryACPClient on first turn.
@@ -353,7 +353,7 @@ async def run_single_check(
             config_dir=config_dir,
             resource_dirs=effective_res_dirs,
             discover_apm_resources=effective_discover,
-            read_only=True,
+            read_only=check.read_only,
             silent=acp_client.silent if acp_client else False,
             deny_runs=True,
             runs_dir=(
