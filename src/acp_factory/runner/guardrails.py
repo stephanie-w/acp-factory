@@ -1202,7 +1202,7 @@ _READ_ONLY_FORBIDDEN_EXTRA_HEAD_RE = re.compile(
     r"python(?:\d+(?:\.\d+)*)?|pypy(?:\d+(?:\.\d+)*)?|"
     r"php(?:\d+(?:\.\d+)*)?|lua(?:\d+(?:\.\d+)*)?|julia|node|deno|bun|ruby|perl|"
     r"awk|gawk|mawk|sed|tee|env|eval|exec|command|xargs|busybox|"
-    r"nohup|timeout|nice|setsid|"
+    r"nohup|timeout|nice|setsid|docker|podman|"
     r"git|rm|rmdir|mv|cp|dd|chmod|chown|touch|mkdir|ln|install|curl|wget"
     r")$",
     re.IGNORECASE,
@@ -1475,6 +1475,14 @@ def _segment_matches_builtin_read_only(
                 False,
                 f"gh subcommand '{args[0]} {args[1]}' is not in the read-only allowlist",
             )
+        for arg in args[2:]:
+            if _flag_matches_mutating(
+                arg, frozenset({"--repo"})
+            ) or _short_flag_with_attached_arg(arg, "R"):
+                return (
+                    False,
+                    f"gh cross-repo option '{arg}' is blocked in read-only mode",
+                )
         return True, None
 
     if cmd in _READ_ONLY_PIPE_FILTERS:

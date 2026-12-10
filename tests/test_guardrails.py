@@ -1500,6 +1500,8 @@ def test_read_only_allowlist_permits_builtin_safe_commands(cmd: str) -> None:
         "yq --inplace '.a = 1' file.yml",
         "yq -ei '.a = 1' file.yml",
         "gh pr merge 89",
+        "gh pr view --repo other-org/private-repo 1",
+        "gh pr view -R other-org/private-repo 1",
         "gh api -X POST repos/a/b",
         "sort -o out.txt file.txt",
         "sort -o/tmp/x /etc/passwd",
@@ -1612,6 +1614,13 @@ def test_read_only_allowlist_extra_prefixes_and_mutating_flag_guard() -> None:
         is_read_only_command_allowed(
             "python3.14 -m pytest",
             extra_allowed=["python3.14 -m"],
+        )[0]
+        is False
+    )
+    assert (
+        is_read_only_command_allowed(
+            "docker run --rm alpine id",
+            extra_allowed=["docker run"],
         )[0]
         is False
     )
