@@ -107,8 +107,9 @@ ACP does not define a protocol-wide read-only shell mode. By default, when `read
 enabled = true
 # `true` for all agents, `false` (default), or a list of agent names/aliases
 read_only_delegate_execute = ["copilot"]
-# Optional extra narrow read-only prefixes layered on top of built-in defaults
-read_only_allow_commands = ["just typecheck", "just test-fast", "uv run --frozen pytest"]
+# Optional extra narrow static read-only prefixes layered on top of built-in defaults
+# (avoid test runners like `pytest` when reviewing untrusted PRs; central-only in fleet mode)
+read_only_allow_commands = ["uv run --frozen ty check"]
 
 [stages.review]
 read_only = true
@@ -117,7 +118,8 @@ read_only_allow_commands = ["uv run --frozen ruff check"]
 
 When active:
 - `acpterm` keeps `write`/`edit`/`delete` and `fs/write_text_file` hard-denied, and delegates only `kind="execute"` to `factory-guardrails --read-only` (failing closed on hook deny, error, or fallback).
-- `factory-guardrails --read-only` rejects redirections (`>`, `>>`, etc.), command substitution (`$(...)`, backticks), non-pipe control operators (`;`, `&&`, `||`), and mutating flags (`yq -i`, `git -c`, `ruff --fix`, etc.), permitting only the built-in read-only allowlist plus `read_only_allow_commands`.
+- `factory-guardrails --read-only` rejects redirections (`>`, `>>`, etc.), command substitution (`$(...)`, backticks), non-pipe control operators (`;`, `&&`, `||`), path-qualified executables (`./git`), and mutating flags (`yq -i`, `git -c`, `git --output`, `sort --compress-program`, `ruff --fix`, etc.), permitting only the built-in read-only allowlist plus `read_only_allow_commands`.
+- In **fleet mode**, `read_only_allow_commands` is governed exclusively by the central fleet config; target-repo `.factory/config.toml` entries are ignored so reviewed repositories cannot widen the read-only allowlist.
 - `build_initial_prompt()` automatically injects the exact active allowlist and fail-early `STATUS: NEEDS_HUMAN` denial guidance into the read-only prompt.
 
 *(Legacy fallback for older `acpterm` builds without `read_only_delegate_execute`: define a narrow `copilot-ro` alias with `--allow-tool` patterns in `~/.acpterm/config.json`, keeping in mind that `--allow-tool` bypasses `factory-guardrails`. See [`docs/agents/copilot.md`](agents/copilot.md) for the full Copilot setup and `--sandbox` guidance.)*
@@ -140,7 +142,7 @@ allowed_paths = []
 blocked_paths = []
 denied_commands = []
 read_only_delegate_execute = false   # or true, or ["copilot"]
-read_only_allow_commands = []        # e.g. ["just typecheck", "just test-fast", "uv run --frozen pytest"]
+read_only_allow_commands = []        # e.g. ["uv run --frozen ruff check", "uv run --frozen ty check"]
 
 [budget]
 max_tokens_per_run = 100000

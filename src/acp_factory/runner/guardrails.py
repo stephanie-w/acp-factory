@@ -1196,33 +1196,24 @@ _READ_ONLY_EXTRA_MUTATING_FLAGS = frozenset(
         "--write",
     }
 )
-_READ_ONLY_FORBIDDEN_EXTRA_HEADS = frozenset(
-    {
-        "ash",
-        "awk",
-        "bash",
-        "busybox",
-        "command",
-        "csh",
-        "dash",
-        "env",
-        "eval",
-        "exec",
-        "fish",
-        "ksh",
-        "node",
-        "perl",
-        "python",
-        "python3",
-        "ruby",
-        "sed",
-        "sh",
-        "tcsh",
-        "tee",
-        "xargs",
-        "zsh",
-    }
+_READ_ONLY_FORBIDDEN_EXTRA_HEAD_RE = re.compile(
+    r"^(?:"
+    r"(?:a|ba|c|da|fi|k|tc|z)?sh|"
+    r"python(?:\d+(?:\.\d+)*)?|pypy(?:\d+(?:\.\d+)*)?|"
+    r"php(?:\d+(?:\.\d+)*)?|lua(?:\d+(?:\.\d+)*)?|julia|node|deno|bun|ruby|perl|"
+    r"awk|gawk|mawk|sed|tee|env|eval|exec|command|xargs|busybox|"
+    r"nohup|timeout|nice|setsid|"
+    r"git|rm|rmdir|mv|cp|dd|chmod|chown|touch|mkdir|ln|install|curl|wget"
+    r")$",
+    re.IGNORECASE,
 )
+
+
+def _is_forbidden_extra_head(token: str) -> bool:
+    """Return True when ``token`` names an interpreter, wrapper, or mutating binary."""
+    return bool(_READ_ONLY_FORBIDDEN_EXTRA_HEAD_RE.match(_command_name(token)))
+
+
 DEFAULT_READ_ONLY_PROMPT_COMMANDS: tuple[str, ...] = (
     "git diff / log / status / show / rev-parse / merge-base / ls-files / blame",
     "rg",
@@ -1378,26 +1369,29 @@ def _short_flag_with_attached_arg(arg: str, flag_char: str) -> bool:
 def _is_valid_extra_read_only_prefix(prefix: Sequence[str]) -> bool:
     """Return True when ``prefix`` is a narrowed, non-interpreter read-only prefix.
 
-    Rejects path-qualified executables, shell/script interpreters, and
-    single-token prefixes (such as bare ``git``, ``uv``, or ``just``) so extra
-    allowlist entries cannot silently widen built-in restrictions or grant
-    arbitrary code execution.
+    Rejects path-qualified executables, shell/script interpreters, mutating
+    binaries (e.g. ``git``, ``rm``), bare ``uv run`` without a target tool, and
+    single-token prefixes so extra allowlist entries cannot silently widen
+    built-in restrictions or grant arbitrary code execution.
     """
     if len(prefix) < 2:
         return False
     raw_head = prefix[0]
     if "/" in raw_head or "\\" in raw_head:
         return False
-    head = raw_head.lower()
-    if head in _READ_ONLY_FORBIDDEN_EXTRA_HEADS:
+    if _is_forbidden_extra_head(raw_head):
         return False
     # Require at least one non-flag narrowing argument (e.g. subcommand or recipe).
     if not any(tok and not tok.startswith("-") for tok in prefix[1:]):
         return False
-    # Block interpreter launches hidden behind `uv run <interpreter>`.
+    head = raw_head.lower()
     if head == "uv":
+        # `uv run` must name a specific non-interpreter tool (not bare `uv run`).
+        non_flags = [tok for tok in prefix[1:] if tok and not tok.startswith("-")]
+        if non_flags and non_flags[0] == "run" and len(non_flags) < 2:
+            return False
         for tok in prefix[1:]:
-            if _command_name(tok) in _READ_ONLY_FORBIDDEN_EXTRA_HEADS:
+            if _is_forbidden_extra_head(tok):
                 return False
     return True
 
@@ -1533,6 +1527,11 @@ def _segment_matches_extra_read_only(
                 return (
                     False,
                     f"argument separator '--' is blocked in read-only mode for '{' '.join(prefix)}'",
+                )
+            if seg_head.lower() == "uv" and _is_forbidden_extra_head(arg):
+                return (
+                    False,
+                    f"forbidden command '{arg}' is blocked in read-only mode for '{' '.join(prefix)}'",
                 )
             if arg not in prefix and _flag_matches_mutating(
                 arg, _READ_ONLY_EXTRA_MUTATING_FLAGS

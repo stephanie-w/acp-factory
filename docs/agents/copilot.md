@@ -57,7 +57,7 @@ When `read_only_delegate_execute` is enabled for `copilot`:
 ## 4. `acp-factory` Configuration (`.factory/config.toml`)
 
 Key adaptations compared to the default `opencode` template:
-1. **Enable `[guardrails] read_only_delegate_execute = ["copilot"]`** and use `agent = "copilot"` across all stages (add repo-specific read-only verification commands such as `just test-fast` or `uv run --frozen pytest` via `read_only_allow_commands` globally or under `[stages.review]`).
+1. **Enable `[guardrails] read_only_delegate_execute = ["copilot"]`** and use `agent = "copilot"` across all stages (add narrow static read-only commands such as `uv run --frozen ruff check` or `uv run --frozen ty check` via `read_only_allow_commands` globally or under `[stages.review]`). Avoid adding commands that execute repository code (such as `pytest` or `just test-fast`) in read-only stages when reviewing untrusted PRs.
 2. **Use unbranched `[stages.review]`:** Copilot CLI does not support ACP `session/fork` (only interactive `/fork`). Omit `[[stages.review.branches]]` and `branch_concurrency` so no prime turn is wasted, and attach `security` as a prompt check (`checks = ["validate-review", "security"]`).
 3. **Omit `opencode`/`agy`-specific fields:** Do not set `mode = "plan"`/`"build"` or non-Copilot model IDs.
 
@@ -72,8 +72,8 @@ timeout = 600
 [guardrails]
 enabled = true
 read_only_delegate_execute = ["copilot"]
-# Optional: narrow repo-specific read-only commands on top of built-in defaults
-# read_only_allow_commands = ["just typecheck", "just test-fast", "uv run --frozen pytest"]
+# Optional: narrow static read-only commands on top of built-in defaults
+# read_only_allow_commands = ["uv run --frozen ruff check", "uv run --frozen ty check"]
 
 [retry]
 max_attempts = 3
@@ -111,8 +111,9 @@ persona = "agents/reviewer.agent.md"
 skills = ["code-reviewer"]
 prompt = "prompts/review.md"
 checks = ["validate-review", "security"]
-# Optional: allow reviewers to run targeted read-only verification checks
-read_only_allow_commands = ["just typecheck", "just test-fast", "uv run --frozen pytest"]
+# Optional: allow reviewers to run static read-only linters/typecheckers
+# (only add test runners like `pytest` on trusted repos, never on untrusted PRs)
+read_only_allow_commands = ["uv run --frozen ruff check", "uv run --frozen ty check"]
 
 [stages.retro]
 agent = "copilot"
@@ -152,7 +153,7 @@ persona = "agents/reviewer.agent.md"
 skills = ["refactor-reviewer"]
 prompt = "prompts/refactor-review.md"
 checks = ["validate-review"]
-read_only_allow_commands = ["just typecheck", "just test-fast", "uv run --frozen pytest"]
+read_only_allow_commands = ["uv run --frozen ruff check", "uv run --frozen ty check"]
 
 [checks.validate-triage]
 command = "uv run --frozen python \"$FACTORY_SKILLS_DIR/issue-triage/scripts/validate_triage.py\" \"$FACTORY_RESPONSE_FILE\""

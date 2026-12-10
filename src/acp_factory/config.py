@@ -1081,7 +1081,8 @@ class GuardrailsConfig(BaseModel):
         description=(
             "Additional narrow read-only shell command prefixes permitted on top "
             "of built-in defaults when read_only_delegate_execute is active "
-            "(e.g. 'just test-fast', 'uv run --frozen pytest')."
+            "(e.g. 'uv run --frozen ruff check', 'uv run --frozen ty check'). "
+            "Central-only in fleet mode; avoid commands that execute untrusted repo code."
         ),
     )
 

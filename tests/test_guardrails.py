@@ -1583,19 +1583,35 @@ def test_read_only_allowlist_extra_prefixes_and_mutating_flag_guard() -> None:
         )[0]
         is False
     )
-    # Single-token or interpreter prefixes in extra_allowed are ignored (fail-closed).
+    # Single-token, bare `uv run`, mutating-binary, or interpreter prefixes are ignored.
     assert (
         is_read_only_command_allowed("sh -c id", extra_allowed=["sh", "sh -c"])[0]
         is False
     )
     assert (
-        is_read_only_command_allowed("git checkout main", extra_allowed=["git"])[0]
+        is_read_only_command_allowed(
+            "git checkout main", extra_allowed=["git", "git checkout"]
+        )[0]
         is False
     )
     assert (
         is_read_only_command_allowed(
             "uv run python -c 'print(1)'",
-            extra_allowed=["uv", "uv run python"],
+            extra_allowed=["uv", "uv run", "uv run --frozen", "uv run python"],
+        )[0]
+        is False
+    )
+    assert (
+        is_read_only_command_allowed(
+            "uv run bash -c 'echo pwned'",
+            extra_allowed=["uv run", "uv run --frozen"],
+        )[0]
+        is False
+    )
+    assert (
+        is_read_only_command_allowed(
+            "python3.14 -m pytest",
+            extra_allowed=["python3.14 -m"],
         )[0]
         is False
     )
