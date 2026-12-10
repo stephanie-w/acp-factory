@@ -95,34 +95,32 @@ Because a fleet target repository's own `.factory/config.toml` can add `keep_env
 
 ### Strict ACP Agents in Read-Only Stages (e.g. GitHub Copilot)
 
-ACP does not define a protocol-wide read-only shell mode. When `read_only = true`, `acpterm` disables `fs/write_text_file` at handshake and hard-denies every `session/request_permission` call whose kind is not `"read"` (including `kind = "execute"`) before permission hooks run.
+ACP does not define a protocol-wide read-only shell mode. By default, when `read_only = true`, `acpterm` disables `fs/write_text_file` at handshake and hard-denies every `session/request_permission` call whose kind is not `"read"` (including `kind = "execute"`) before permission hooks run.
 
 - Agents like `opencode` run read-only shell commands (`git diff`, `git log`, `rg`) internally without sending `session/request_permission`, so they work out of the box.
 - Stricter agents like `copilot` send `session/request_permission(kind="execute")` for every shell command, so `git diff` is denied in `review`, `spec`, `triage`, or `retro`.
 
-To unblock strict agents without duplicating CLI flags across repositories, define a dedicated read-only alias in `~/.acpterm/config.json`:
-
-```json
-{
-  "agents": {
-    "copilot": "copilot --acp",
-    "copilot-ro": "copilot --acp --allow-tool 'shell(git diff:*)' --allow-tool 'shell(git log:*)' --allow-tool 'shell(git status:*)' --allow-tool 'shell(git show:*)' --allow-tool 'shell(rg:*)' --allow-tool 'shell(fd:*)' --allow-tool 'shell(jq:*)' --allow-tool 'shell(gh issue list:*)' --allow-tool 'shell(gh issue view:*)' --allow-tool 'shell(gh pr list:*)' --allow-tool 'shell(gh pr view:*)' --allow-tool 'shell(gh pr diff:*)'"
-  }
-}
-```
-
-Then point read-only stages at the alias in `.factory/config.toml`:
+**Recommended setup (see [ADR-0001](adr/0001-read-only-execute-hook-delegation.md)):** opt into delegating `kind="execute"` in `read_only` stages to `factory-guardrails` in `.factory/config.toml`:
 
 ```toml
-[stages.build]
-agent = "copilot"
+[guardrails]
+enabled = true
+# `true` for all agents, `false` (default), or a list of agent names/aliases
+read_only_delegate_execute = ["copilot"]
+# Optional extra narrow read-only prefixes layered on top of built-in defaults
+read_only_allow_commands = ["just typecheck", "just test-fast", "uv run --frozen pytest"]
 
 [stages.review]
-agent = "copilot-ro"
 read_only = true
+read_only_allow_commands = ["uv run --frozen ruff check"]
 ```
 
-Keep `--allow-tool` patterns narrow (avoid broad patterns like `shell(git:*)`, which would permit mutating subcommands such as `git checkout` or `git reset`, and never pass `--allow-tool 'shell'` or `--allow-tool 'write'` on `copilot` for `build`, since pre-approved commands bypass `session/request_permission` and `factory-guardrails`). Even with `--allow-tool`, `acpterm` still disables `fs/write_text_file` at the ACP handshake and `acp-factory`'s pre-publish integrity check aborts if any file or `HEAD` changes during `review`. See [`docs/agents/copilot.md`](agents/copilot.md) for the full Copilot setup and `--sandbox` guidance.
+When active:
+- `acpterm` keeps `write`/`edit`/`delete` and `fs/write_text_file` hard-denied, and delegates only `kind="execute"` to `factory-guardrails --read-only` (failing closed on hook deny, error, or fallback).
+- `factory-guardrails --read-only` rejects redirections (`>`, `>>`, etc.), command substitution (`$(...)`, backticks), non-pipe control operators (`;`, `&&`, `||`), and mutating flags (`yq -i`, `git -c`, `ruff --fix`, etc.), permitting only the built-in read-only allowlist plus `read_only_allow_commands`.
+- `build_initial_prompt()` automatically injects the exact active allowlist and fail-early `STATUS: NEEDS_HUMAN` denial guidance into the read-only prompt.
+
+*(Legacy fallback for older `acpterm` builds without `read_only_delegate_execute`: define a narrow `copilot-ro` alias with `--allow-tool` patterns in `~/.acpterm/config.json`, keeping in mind that `--allow-tool` bypasses `factory-guardrails`. See [`docs/agents/copilot.md`](agents/copilot.md) for the full Copilot setup and `--sandbox` guidance.)*
 
 ---
 
@@ -141,6 +139,8 @@ enabled = true
 allowed_paths = []
 blocked_paths = []
 denied_commands = []
+read_only_delegate_execute = false   # or true, or ["copilot"]
+read_only_allow_commands = []        # e.g. ["just typecheck", "just test-fast", "uv run --frozen pytest"]
 
 [budget]
 max_tokens_per_run = 100000

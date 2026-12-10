@@ -570,6 +570,13 @@ class StageConfig(BaseModel):
             "values > 1 require read_only=True for every branch agent."
         ),
     )
+    read_only_allow_commands: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Additional narrow read-only shell command prefixes permitted during "
+            "this stage when read_only_delegate_execute is active"
+        ),
+    )
 
     @model_validator(mode="before")
     @classmethod
@@ -1060,6 +1067,33 @@ class GuardrailsConfig(BaseModel):
             "Workspace-relative or absolute paths to block from direct access and file-dump commands"
         ),
     )
+    read_only_delegate_execute: bool | list[str] = Field(
+        default=False,
+        description=(
+            "Delegate kind='execute' permission requests in read_only stages to "
+            "factory-guardrails' fail-closed read-only allowlist. Set True for all "
+            "agents, False to disable (default), or a list of agent names/aliases "
+            "(e.g. ['copilot'])."
+        ),
+    )
+    read_only_allow_commands: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Additional narrow read-only shell command prefixes permitted on top "
+            "of built-in defaults when read_only_delegate_execute is active "
+            "(e.g. 'just test-fast', 'uv run --frozen pytest')."
+        ),
+    )
+
+    def should_delegate_read_only_execute(self, agent_name: str) -> bool:
+        """Return True when read-only execute delegation is enabled for ``agent_name``."""
+        setting = self.read_only_delegate_execute
+        if isinstance(setting, bool):
+            return setting
+        normalized = agent_name.strip().lower()
+        if not normalized:
+            return False
+        return any(item.strip().lower() == normalized for item in setting)
 
 
 BlockedByMode = Literal["auto", "required", "off"]
@@ -1749,6 +1783,17 @@ class FactoryConfig(BaseModel):
             )
         if stage.keep_env:
             resolved.keep_env = list(dict.fromkeys(resolved.keep_env + stage.keep_env))
+        if stage.read_only_allow_commands:
+            resolved.guardrails = resolved.guardrails.model_copy(
+                update={
+                    "read_only_allow_commands": list(
+                        dict.fromkeys(
+                            resolved.guardrails.read_only_allow_commands
+                            + stage.read_only_allow_commands
+                        )
+                    )
+                }
+            )
 
         _validate_branch_concurrency(resolved)
         return resolved
@@ -1795,6 +1840,17 @@ class FactoryConfig(BaseModel):
         # so repos that only set `base_branch` still route worktrees/PRs correctly.
         if repo_cfg.base_branch is not None:
             resolved.base_branch = repo_cfg.base_branch
+        if repo_cfg.guardrails.read_only_allow_commands:
+            resolved.guardrails = resolved.guardrails.model_copy(
+                update={
+                    "read_only_allow_commands": list(
+                        dict.fromkeys(
+                            resolved.guardrails.read_only_allow_commands
+                            + repo_cfg.guardrails.read_only_allow_commands
+                        )
+                    )
+                }
+            )
         repo_stage = repo_cfg.stages.get(stage_name)
         if repo_stage is None:
             if repo_cfg.instructions:
@@ -1855,6 +1911,17 @@ class FactoryConfig(BaseModel):
         if repo_stage.keep_env:
             resolved.keep_env = list(
                 dict.fromkeys(resolved.keep_env + repo_stage.keep_env)
+            )
+        if repo_stage.read_only_allow_commands:
+            resolved.guardrails = resolved.guardrails.model_copy(
+                update={
+                    "read_only_allow_commands": list(
+                        dict.fromkeys(
+                            resolved.guardrails.read_only_allow_commands
+                            + repo_stage.read_only_allow_commands
+                        )
+                    )
+                }
             )
 
         repo_instructions = [*repo_cfg.instructions, *repo_stage.instructions]

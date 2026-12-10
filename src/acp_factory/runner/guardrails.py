@@ -1164,6 +1164,350 @@ def is_command_safe(
     return True, None
 
 
+_READ_ONLY_GIT_SUBCOMMANDS = frozenset(
+    {
+        "blame",
+        "diff",
+        "log",
+        "ls-files",
+        "merge-base",
+        "rev-parse",
+        "shortlog",
+        "show",
+        "status",
+    }
+)
+_READ_ONLY_GIT_GLOBAL_FLAGS = frozenset({"--no-pager", "-P"})
+_READ_ONLY_GH_SUBCOMMANDS: dict[str, frozenset[str]] = {
+    "issue": frozenset({"list", "view"}),
+    "pr": frozenset({"checks", "diff", "list", "status", "view"}),
+}
+_READ_ONLY_PIPE_FILTERS = frozenset({"cut", "head", "sort", "tail", "tr", "uniq", "wc"})
+_READ_ONLY_EXTRA_MUTATING_FLAGS = frozenset(
+    {
+        "--exec",
+        "--exec-batch",
+        "--fix",
+        "--fix-only",
+        "--in-place",
+        "--inplace",
+        "--output",
+        "--unsafe-fixes",
+        "--write",
+        "-i",
+        "-o",
+        "-w",
+        "-x",
+        "-X",
+    }
+)
+DEFAULT_READ_ONLY_PROMPT_COMMANDS: tuple[str, ...] = (
+    "git diff / log / status / show / rev-parse / merge-base / ls-files / blame",
+    "rg",
+    "fd",
+    "jq",
+    "yq (without -i/--inplace)",
+    "gh issue list|view",
+    "gh pr list|view|diff|checks|status",
+    "pipe filters: head, tail, wc, sort, uniq, cut, tr",
+)
+
+
+def format_read_only_allowlist_for_prompt(
+    extra_allowed: Sequence[str] | None = None,
+) -> list[str]:
+    """Return the human-readable list of allowed read-only commands for prompt injection."""
+    items = list(DEFAULT_READ_ONLY_PROMPT_COMMANDS)
+    if extra_allowed:
+        for entry in extra_allowed:
+            cleaned = entry.strip()
+            if cleaned and cleaned not in items:
+                items.append(cleaned)
+    return items
+
+
+def _contains_unsafe_read_only_syntax(cmd_str: str) -> str | None:
+    """Reject unquoted command substitution, newlines, and non-pipe control operators."""
+    in_single = False
+    in_double = False
+    escaped = False
+    length = len(cmd_str)
+    index = 0
+
+    while index < length:
+        ch = cmd_str[index]
+        if escaped:
+            escaped = False
+            index += 1
+            continue
+        if ch == "\\" and not in_single:
+            escaped = True
+            index += 1
+            continue
+        if ch == "'" and not in_double:
+            in_single = not in_single
+            index += 1
+            continue
+        if ch == '"' and not in_single:
+            in_double = not in_double
+            index += 1
+            continue
+
+        if not in_single:
+            if ch in ("\n", "\r"):
+                return "multiline shell commands are blocked in read-only mode"
+            if ch == "`":
+                return "backtick command substitution is blocked in read-only mode"
+            if ch == "$" and index + 1 < length and cmd_str[index + 1] == "(":
+                return "command substitution '$(' is blocked in read-only mode"
+            if (
+                not in_double
+                and ch in ("<", ">")
+                and index + 1 < length
+                and cmd_str[index + 1] == "("
+            ):
+                return "process substitution is blocked in read-only mode"
+
+        index += 1
+
+    if in_single or in_double or escaped:
+        return "unterminated quote or escape in shell command"
+    return None
+
+
+def _split_read_only_pipeline(
+    cmd_str: str,
+) -> tuple[list[list[str]] | None, str | None]:
+    """Tokenize a read-only command into pipeline segments, rejecting unsafe operators."""
+    syntax_err = _contains_unsafe_read_only_syntax(cmd_str)
+    if syntax_err is not None:
+        return None, syntax_err
+
+    try:
+        lexer = shlex.shlex(cmd_str, posix=True, punctuation_chars=True)
+        lexer.whitespace_split = True
+        lexer.commenters = ""
+        tokens = list(lexer)
+    except ValueError:
+        return None, "unparseable shell quoting in read-only mode"
+
+    if not tokens:
+        return None, "empty command"
+
+    segments: list[list[str]] = []
+    current: list[str] = []
+    index = 0
+    while index < len(tokens):
+        tok = tokens[index]
+        # Allow harmless stderr discard / merge: `2>/dev/null` and `2>&1`.
+        if (
+            tok == "2"
+            and index + 2 < len(tokens)
+            and (
+                (tokens[index + 1] == ">" and tokens[index + 2] == "/dev/null")
+                or (tokens[index + 1] == ">&" and tokens[index + 2] == "1")
+            )
+        ):
+            index += 3
+            continue
+
+        if tok == "|":
+            if not current:
+                return None, "empty pipeline segment"
+            segments.append(current)
+            current = []
+            index += 1
+            continue
+
+        if _is_redirection(tok) or tok in ("<", ">"):
+            return None, f"shell redirection '{tok}' is blocked in read-only mode"
+
+        if _is_shell_separator(tok):
+            return (
+                None,
+                f"shell operator '{tok}' is blocked in read-only mode (only '|' pipes are allowed)",
+            )
+
+        current.append(tok)
+        index += 1
+
+    if not current:
+        return None, "trailing pipe operator"
+    segments.append(current)
+    return segments, None
+
+
+def _flag_matches_mutating(arg: str, blocked_flags: frozenset[str]) -> bool:
+    """Return True when ``arg`` matches any flag in ``blocked_flags`` (including ``--flag=val``)."""
+    if arg in blocked_flags:
+        return True
+    if arg.startswith("--") and "=" in arg:
+        return arg.split("=", 1)[0] in blocked_flags
+    return False
+
+
+def _segment_matches_builtin_read_only(
+    segment: Sequence[str],
+) -> tuple[bool, str | None]:
+    """Return (allowed, reason) for a single pipeline segment against built-in read-only rules."""
+    if not segment:
+        return False, "empty command segment"
+    if _is_assignment(segment[0]):
+        return False, "environment variable assignments are blocked in read-only mode"
+
+    cmd = _command_name(segment[0])
+    args = list(segment[1:])
+
+    if cmd == "git":
+        idx = 0
+        while idx < len(args) and args[idx].startswith("-"):
+            if args[idx] in _READ_ONLY_GIT_GLOBAL_FLAGS:
+                idx += 1
+                continue
+            return (
+                False,
+                f"git global option '{args[idx]}' is blocked in read-only mode",
+            )
+        if idx >= len(args):
+            return False, "git requires an explicit read-only subcommand"
+        subcmd = args[idx]
+        if subcmd not in _READ_ONLY_GIT_SUBCOMMANDS:
+            return False, f"git subcommand '{subcmd}' is not in the read-only allowlist"
+        sub_args = args[idx + 1 :]
+        if subcmd == "diff":
+            for arg in sub_args:
+                if _flag_matches_mutating(arg, frozenset({"--output", "--ext-diff"})):
+                    return (
+                        False,
+                        f"git diff option '{arg}' is blocked in read-only mode",
+                    )
+        return True, None
+
+    if cmd == "rg":
+        for arg in args:
+            if _flag_matches_mutating(arg, frozenset({"--pre", "--pre-glob"})):
+                return False, f"rg option '{arg}' is blocked in read-only mode"
+        return True, None
+
+    if cmd in ("fd", "fdfind"):
+        for arg in args:
+            if _flag_matches_mutating(
+                arg, frozenset({"-x", "--exec", "-X", "--exec-batch"})
+            ):
+                return False, f"{cmd} option '{arg}' is blocked in read-only mode"
+        return True, None
+
+    if cmd == "jq":
+        return True, None
+
+    if cmd == "yq":
+        for arg in args:
+            if _flag_matches_mutating(
+                arg, frozenset({"-i", "--inplace", "--in-place"})
+            ) or _is_bundled_short_flag(arg, "i"):
+                return False, f"yq in-place flag '{arg}' is blocked in read-only mode"
+        return True, None
+
+    if cmd == "gh":
+        if len(args) < 2:
+            return False, "gh requires a read-only subcommand (e.g. 'gh issue view')"
+        allowed_actions = _READ_ONLY_GH_SUBCOMMANDS.get(args[0])
+        if allowed_actions is None or args[1] not in allowed_actions:
+            return (
+                False,
+                f"gh subcommand '{args[0]} {args[1]}' is not in the read-only allowlist",
+            )
+        return True, None
+
+    if cmd in _READ_ONLY_PIPE_FILTERS:
+        if cmd == "sort":
+            for arg in args:
+                if _flag_matches_mutating(arg, frozenset({"-o", "--output"})):
+                    return (
+                        False,
+                        f"sort output flag '{arg}' is blocked in read-only mode",
+                    )
+        return True, None
+
+    return False, f"command '{cmd}' is not in the read-only allowlist"
+
+
+def _segment_matches_extra_read_only(
+    segment: Sequence[str], extra_prefixes: Sequence[list[str]]
+) -> tuple[bool, str | None]:
+    """Match ``segment`` against configured ``read_only_allow_commands`` prefixes."""
+    if not segment or _is_assignment(segment[0]):
+        return False, None
+    seg_head = _command_name(segment[0])
+
+    for prefix in extra_prefixes:
+        if not prefix or len(segment) < len(prefix):
+            continue
+        if seg_head != _command_name(prefix[0]):
+            continue
+        if list(segment[1 : len(prefix)]) != prefix[1:]:
+            continue
+        trailing = segment[len(prefix) :]
+        for arg in trailing:
+            if arg not in prefix and _flag_matches_mutating(
+                arg, _READ_ONLY_EXTRA_MUTATING_FLAGS
+            ):
+                return (
+                    False,
+                    f"mutating flag '{arg}' is blocked in read-only mode for '{' '.join(prefix)}'",
+                )
+        return True, None
+    return False, None
+
+
+def is_read_only_command_allowed(
+    cmd_str: str,
+    *,
+    extra_allowed: Sequence[str] | None = None,
+) -> tuple[bool, str | None]:
+    """Return ``(True, None)`` only when every pipeline segment is read-only allowed.
+
+    Fails closed on any unknown command, redirection, command substitution,
+    non-pipe shell control operator, or mutating flag.
+    """
+    if not cmd_str or not cmd_str.strip():
+        return False, "Empty command is blocked in read-only mode"
+
+    segments, split_err = _split_read_only_pipeline(cmd_str)
+    if split_err is not None or segments is None:
+        return (
+            False,
+            f"Read-only guardrail denied command ({split_err}): '{cmd_str}'",
+        )
+
+    extra_prefixes: list[list[str]] = []
+    if extra_allowed:
+        for entry in extra_allowed:
+            cleaned = entry.strip()
+            if not cleaned:
+                continue
+            try:
+                parsed = shlex.split(cleaned)
+            except ValueError:
+                continue
+            if parsed:
+                extra_prefixes.append(parsed)
+
+    for segment in segments:
+        allowed, builtin_reason = _segment_matches_builtin_read_only(segment)
+        if allowed:
+            continue
+        extra_ok, extra_reason = _segment_matches_extra_read_only(
+            segment, extra_prefixes
+        )
+        if extra_ok:
+            continue
+        reason = extra_reason or builtin_reason or "command not in read-only allowlist"
+        return False, f"Read-only guardrail denied command ({reason}): '{cmd_str}'"
+
+    return True, None
+
+
 def _parse_env_json_list(env_var: str) -> list[str]:
     """Parse a JSON list from *env_var*, warning to stderr if invalid."""
     raw = os.environ.get(env_var, "")
@@ -1226,6 +1570,18 @@ def main(argv: list[str] | None = None) -> None:
         default=False,
         help="Allow read-only access to --runs-dir (used by retro stage)",
     )
+    parser.add_argument(
+        "--read-only",
+        action="store_true",
+        default=False,
+        help="Enforce fail-closed read-only shell command allowlist on execute requests",
+    )
+    parser.add_argument(
+        "--allow-read-only-cmd",
+        action="append",
+        default=[],
+        help="Additional narrow read-only command prefix allowed in --read-only mode (repeatable)",
+    )
     args = parser.parse_args(argv)
 
     kind = os.environ.get("ACPTERM_PERMISSION_KIND", "").strip().lower()
@@ -1249,6 +1605,10 @@ def main(argv: list[str] | None = None) -> None:
     custom_denied = [
         *args.deny_cmd,
         *_parse_env_json_list("FACTORY_GUARDRAILS_DENIED_COMMANDS"),
+    ]
+    read_only_allowed = [
+        *args.allow_read_only_cmd,
+        *_parse_env_json_list("FACTORY_GUARDRAILS_READ_ONLY_ALLOW_COMMANDS"),
     ]
 
     is_read = kind in ("read", "view")
@@ -1286,6 +1646,14 @@ def main(argv: list[str] | None = None) -> None:
         if not safe_cmd:
             print(f"[guardrails] DENIED: {cmd_reason}", file=sys.stderr)
             sys.exit(1)
+        if args.read_only:
+            ro_ok, ro_reason = is_read_only_command_allowed(
+                cmd_candidate,
+                extra_allowed=read_only_allowed,
+            )
+            if not ro_ok:
+                print(f"[guardrails] DENIED: {ro_reason}", file=sys.stderr)
+                sys.exit(1)
 
     sys.exit(0)
 

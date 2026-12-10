@@ -42,7 +42,7 @@ dev = [
 [[package]]
 name = "acpterm"
 version = "0.2.0"
-source = { git = "https://github.com/stephanie-w/acpterm.git?branch=main#66bbfec2bbb3ec33591cee210f9f7320c5095988" }
+source = { git = "https://github.com/stephanie-w/acpterm.git?branch=main#fd5c8c8350dc9a7d3385c12f3b5a06fb11f64ca8" }
 dependencies = [
     { name = "agent-client-protocol" },
     { name = "pydantic" },

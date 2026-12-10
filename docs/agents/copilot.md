@@ -1,6 +1,6 @@
 # GitHub Copilot CLI (`copilot`)
 
-This guide covers running `acp-factory` with **GitHub Copilot CLI** (`copilot --acp`), including the required read-only alias (`copilot-ro`), unbranched review configuration, `--sandbox` + guardrails interaction, and known ACP capability differences.
+This guide covers running `acp-factory` with **GitHub Copilot CLI** (`copilot --acp`), including read-only `execute` delegation via `factory-guardrails`, unbranched review configuration, `--sandbox` + guardrails interaction, and known ACP capability differences.
 
 ---
 
@@ -16,30 +16,27 @@ This guide covers running `acp-factory` with **GitHub Copilot CLI** (`copilot --
 
 ## 2. `acpterm` Configuration (`~/.acpterm/config.json`)
 
-Copilot is a **strict ACP agent**: it sends `session/request_permission(kind="execute")` for every shell command. In read-only stages (`read_only = true`), `acpterm` hard-denies all non-`"read"` permission requests before hooks run, which blocks `git diff`, `rg`, `fd`, `jq`, and `gh` queries unless Copilot pre-approves them via `--allow-tool`.
-
-Define **two** entries in `~/.acpterm/config.json`:
+Copilot is a **strict ACP agent**: it sends `session/request_permission(kind="execute")` for every shell command. With `acpterm` read-only execute delegation enabled in `.factory/config.toml` (`[guardrails] read_only_delegate_execute = ["copilot"]`), you only need a **single** entry in `~/.acpterm/config.json`:
 
 ```json
 {
   "default_agent": "copilot",
   "agents": {
-    "copilot": "copilot --acp",
-    "copilot-ro": "copilot --acp --allow-tool 'shell(git diff:*)' --allow-tool 'shell(git log:*)' --allow-tool 'shell(git status:*)' --allow-tool 'shell(git show:*)' --allow-tool 'shell(rg:*)' --allow-tool 'shell(fd:*)' --allow-tool 'shell(jq:*)' --allow-tool 'shell(gh issue list:*)' --allow-tool 'shell(gh issue view:*)' --allow-tool 'shell(gh pr list:*)' --allow-tool 'shell(gh pr view:*)' --allow-tool 'shell(gh pr diff:*)'"
+    "copilot": "copilot --acp"
   }
 }
 ```
 
-### Why each `--allow-tool` pattern is included
-- **`git diff/log/status/show`**: Required by `review`, `security`, and `refactor-review` to inspect branch diffs.
-- **`rg` and `fd`**: Required by `triage`, `spec`, `refactor-plan`, and `review` (factory guardrails redirect recursive `grep` → `rg` and broad `find` → `fd`).
-- **`jq`**: Used by `retro` to inspect `transcript.summary.json` and by `spec` when querying JSON schemas (e.g. `docs/acp-schema.json`).
-- **`gh issue list/view`, `gh pr list/view/diff`**: Used by `triage` to check duplicate issues and PRs.
+When `read_only_delegate_execute` is enabled for `copilot`:
+- `acpterm` keeps `write`/`edit`/`delete` and `fs/write_text_file` **hard-denied** in `read_only = true` stages.
+- `kind="execute"` requests are delegated to `factory-guardrails` (`--read-only`), which enforces a fail-closed read-only command allowlist (`git diff/log/status/show/rev-parse/merge-base/ls-files/blame`, `rg`, `fd`, `jq`, `yq` without `-i`/`--inplace`, read-only `gh issue/pr` queries, and basic pipe filters) plus any narrow repo/stage commands in `read_only_allow_commands`.
+- `acp-factory` injects the exact active allowlist into the read-only prompt along with fail-early `STATUS: NEEDS_HUMAN` guidance.
+- Every shell command stays visible to `factory-guardrails` (no `--allow-tool` bypass), and it works on locked-down hosts where OS `--sandbox` dependencies cannot be installed.
 
 > [!CAUTION]
-> **Do NOT add `--allow-tool 'shell'` or `--allow-tool 'write'` to the `copilot` (`build`) entry, and do NOT use broad patterns like `shell(git:*)` or `shell(gh:*)` on `copilot-ro`.**
+> **Do NOT add `--allow-tool 'shell'` or `--allow-tool 'write'` to the `copilot` entry.**
 >
-> Any command matched by `--allow-tool` is auto-approved internally by Copilot **without** sending ACP `session/request_permission`, which bypasses `acp-factory`'s `factory-guardrails` permission hook (`git push`, `rm -rf`, `.env` reads, etc.). Keep `copilot` as plain `copilot --acp` so `factory-guardrails` evaluates every call during `build`.
+> Any command matched by `--allow-tool` is auto-approved internally by Copilot **without** sending ACP `session/request_permission`, which bypasses `acp-factory`'s `factory-guardrails` permission hook (`git push`, `rm -rf`, `.env` reads, etc.). Keep `copilot` as plain `copilot --acp` so `factory-guardrails` evaluates every call.
 
 ---
 
@@ -60,7 +57,7 @@ Define **two** entries in `~/.acpterm/config.json`:
 ## 4. `acp-factory` Configuration (`.factory/config.toml`)
 
 Key adaptations compared to the default `opencode` template:
-1. **Use `copilot` for mutating stages and `copilot-ro` for read-only stages.**
+1. **Enable `[guardrails] read_only_delegate_execute = ["copilot"]`** and use `agent = "copilot"` across all stages (add repo-specific read-only verification commands such as `just test-fast` or `uv run --frozen pytest` via `read_only_allow_commands` globally or under `[stages.review]`).
 2. **Use unbranched `[stages.review]`:** Copilot CLI does not support ACP `session/fork` (only interactive `/fork`). Omit `[[stages.review.branches]]` and `branch_concurrency` so no prime turn is wasted, and attach `security` as a prompt check (`checks = ["validate-review", "security"]`).
 3. **Omit `opencode`/`agy`-specific fields:** Do not set `mode = "plan"`/`"build"` or non-Copilot model IDs.
 
@@ -72,12 +69,18 @@ version = "1"
 name = "copilot"
 timeout = 600
 
+[guardrails]
+enabled = true
+read_only_delegate_execute = ["copilot"]
+# Optional: narrow repo-specific read-only commands on top of built-in defaults
+# read_only_allow_commands = ["just typecheck", "just test-fast", "uv run --frozen pytest"]
+
 [retry]
 max_attempts = 3
 keep_worktree_on_failure = true
 
 [stages.triage]
-agent = "copilot-ro"
+agent = "copilot"
 read_only = true
 persona = "agents/triage.agent.md"
 skills = ["issue-triage"]
@@ -85,7 +88,7 @@ prompt = "prompts/triage.md"
 checks = ["validate-triage"]
 
 [stages.spec]
-agent = "copilot-ro"
+agent = "copilot"
 read_only = true
 persona = "agents/architect.agent.md"
 skills = ["spec-writer"]
@@ -102,15 +105,17 @@ prompt = "prompts/build.md"
 checks = ["lint", "test"]
 
 [stages.review]
-agent = "copilot-ro"
+agent = "copilot"
 read_only = true
 persona = "agents/reviewer.agent.md"
 skills = ["code-reviewer"]
 prompt = "prompts/review.md"
 checks = ["validate-review", "security"]
+# Optional: allow reviewers to run targeted read-only verification checks
+read_only_allow_commands = ["just typecheck", "just test-fast", "uv run --frozen pytest"]
 
 [stages.retro]
-agent = "copilot-ro"
+agent = "copilot"
 read_only = true
 persona = "agents/architect.agent.md"
 skills = ["retro"]
@@ -118,7 +123,7 @@ prompt = "prompts/retro.md"
 checks = []
 
 [stages.refactor-plan]
-agent = "copilot-ro"
+agent = "copilot"
 read_only = true
 revision_brief = true
 persona = "agents/architect.agent.md"
@@ -137,7 +142,7 @@ prompt = "prompts/refactor-apply.md"
 checks = ["lint", "test"]
 
 [stages.refactor-review]
-agent = "copilot-ro"
+agent = "copilot"
 read_only = true
 worktree = true
 require_clean_worktree = true
@@ -147,6 +152,7 @@ persona = "agents/reviewer.agent.md"
 skills = ["refactor-reviewer"]
 prompt = "prompts/refactor-review.md"
 checks = ["validate-review"]
+read_only_allow_commands = ["just typecheck", "just test-fast", "uv run --frozen pytest"]
 
 [checks.validate-triage]
 command = "uv run --frozen python \"$FACTORY_SKILLS_DIR/issue-triage/scripts/validate_triage.py\" \"$FACTORY_RESPONSE_FILE\""

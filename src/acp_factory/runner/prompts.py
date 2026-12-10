@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Sequence
 from pathlib import Path
 
 from ..config import BudgetConfig, CheckConfig
@@ -49,6 +50,7 @@ def build_initial_prompt(
     read_only: bool = False,
     report_only: bool | None = None,
     workspace: Path | None = None,
+    read_only_allowed_commands: Sequence[str] | None = None,
 ) -> str:
     """Construct the initial task prompt sent to the ACP worker agent."""
     is_report_only = read_only if report_only is None else report_only
@@ -75,6 +77,15 @@ def build_initial_prompt(
         lines.append(
             "- Complete all necessary research, file modifications, and verification autonomously within your turn."
         )
+    if read_only:
+        lines.append(
+            "- Read-only environment: file modifications are blocked; prefer built-in file read/search tools over shell commands. If a tool call or command is denied, do NOT retry it or try workarounds—fall back to built-in read tools or an allowed command, or if a required command is blocked and prevents accurate completion, stop early and emit `STATUS: NEEDS_HUMAN` naming the exact blocked command."
+        )
+        if read_only_allowed_commands:
+            allowed_list = ", ".join(f"`{cmd}`" for cmd in read_only_allowed_commands)
+            lines.append(
+                f"- Permitted read-only shell commands (pipes `|` only; redirections, chaining, and unlisted commands are denied): {allowed_list}."
+            )
     final_clause = (
         "output strictly the required stage sections and terminal `STATUS:` / `VERDICT:` line."
         if is_report_only

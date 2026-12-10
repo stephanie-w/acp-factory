@@ -38,6 +38,7 @@ from .artifacts import (
     detect_used_skills,
 )
 from .checks import CheckResult, run_checks_sequential, run_shell_command
+from .guardrails import format_read_only_allowlist_for_prompt
 from .prompts import (
     EMPTY_OUTPUT_FAILURE_REASON,
     build_initial_prompt,
@@ -395,12 +396,24 @@ async def _run_session_loop(
                 stage_caps is not None
                 and (stage_caps.require_clean_worktree or not stage_caps.worktree)
             )
+            read_only_allowed_commands = (
+                format_read_only_allowlist_for_prompt(
+                    config.guardrails.read_only_allow_commands
+                )
+                if effective_read_only
+                and config.guardrails.enabled
+                and config.guardrails.should_delegate_read_only_execute(
+                    agent_config.name
+                )
+                else None
+            )
             prompt = build_initial_prompt(
                 session_task,
                 checks,
                 read_only=effective_read_only,
                 report_only=report_only,
                 workspace=active_cwd,
+                read_only_allowed_commands=read_only_allowed_commands,
             )
 
             try:

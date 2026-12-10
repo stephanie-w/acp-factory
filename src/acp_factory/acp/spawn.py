@@ -78,6 +78,7 @@ class ProcessSpawner(Protocol):
         transcript_recorder: Any,
         permission_hooks: list[Any],
         additional_directories: Sequence[Path] | None = None,
+        read_only_delegate_execute: bool = False,
     ) -> ACPAgent:
         """Construct the agent object that will own the spawned process."""
         ...
@@ -165,6 +166,7 @@ class AcptermProcessSpawner:
         transcript_recorder: Any,
         permission_hooks: list[Any],
         additional_directories: Sequence[Path] | None = None,
+        read_only_delegate_execute: bool = False,
     ) -> ACPAgent:
         """Construct an ``ACPAgent`` configured from factory settings."""
         return ACPAgent(
@@ -174,6 +176,7 @@ class AcptermProcessSpawner:
             auto_approve=auto_approve,
             verbose=verbose,
             read_only=read_only,
+            read_only_delegate_execute=read_only_delegate_execute,
             silent=silent,
             transcript_recorder=transcript_recorder,
             permission_hooks=permission_hooks,
