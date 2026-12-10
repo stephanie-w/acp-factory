@@ -1194,11 +1194,33 @@ _READ_ONLY_EXTRA_MUTATING_FLAGS = frozenset(
         "--output",
         "--unsafe-fixes",
         "--write",
-        "-i",
-        "-o",
-        "-w",
-        "-x",
-        "-X",
+    }
+)
+_READ_ONLY_FORBIDDEN_EXTRA_HEADS = frozenset(
+    {
+        "ash",
+        "awk",
+        "bash",
+        "busybox",
+        "command",
+        "csh",
+        "dash",
+        "env",
+        "eval",
+        "exec",
+        "fish",
+        "ksh",
+        "node",
+        "perl",
+        "python",
+        "python3",
+        "ruby",
+        "sed",
+        "sh",
+        "tcsh",
+        "tee",
+        "xargs",
+        "zsh",
     }
 )
 DEFAULT_READ_ONLY_PROMPT_COMMANDS: tuple[str, ...] = (
@@ -1346,6 +1368,36 @@ def _flag_matches_mutating(arg: str, blocked_flags: frozenset[str]) -> bool:
     return False
 
 
+def _short_flag_with_attached_arg(arg: str, flag_char: str) -> bool:
+    """Return True for ``-f``, attached ``-fVALUE``, or bundled ``-abcf`` / ``-abcfVALUE``."""
+    if not arg.startswith("-") or arg.startswith("--") or len(arg) < 2:
+        return False
+    return flag_char in arg[1:]
+
+
+def _is_valid_extra_read_only_prefix(prefix: Sequence[str]) -> bool:
+    """Return True when ``prefix`` is a narrowed, non-interpreter read-only prefix.
+
+    Rejects shell/script interpreters and single-token prefixes (such as bare
+    ``git``, ``uv``, or ``just``) so extra allowlist entries cannot silently
+    widen built-in restrictions or grant arbitrary code execution.
+    """
+    if len(prefix) < 2:
+        return False
+    head = _command_name(prefix[0])
+    if head in _READ_ONLY_FORBIDDEN_EXTRA_HEADS:
+        return False
+    # Require at least one non-flag narrowing argument (e.g. subcommand or recipe).
+    if not any(tok and not tok.startswith("-") for tok in prefix[1:]):
+        return False
+    # Block interpreter launches hidden behind `uv run <interpreter>`.
+    if head == "uv":
+        for tok in prefix[1:]:
+            if _command_name(tok) in _READ_ONLY_FORBIDDEN_EXTRA_HEADS:
+                return False
+    return True
+
+
 def _segment_matches_builtin_read_only(
     segment: Sequence[str],
 ) -> tuple[bool, str | None]:
@@ -1391,8 +1443,10 @@ def _segment_matches_builtin_read_only(
 
     if cmd in ("fd", "fdfind"):
         for arg in args:
-            if _flag_matches_mutating(
-                arg, frozenset({"-x", "--exec", "-X", "--exec-batch"})
+            if (
+                _flag_matches_mutating(arg, frozenset({"--exec", "--exec-batch"}))
+                or _short_flag_with_attached_arg(arg, "x")
+                or _short_flag_with_attached_arg(arg, "X")
             ):
                 return False, f"{cmd} option '{arg}' is blocked in read-only mode"
         return True, None
@@ -1403,8 +1457,8 @@ def _segment_matches_builtin_read_only(
     if cmd == "yq":
         for arg in args:
             if _flag_matches_mutating(
-                arg, frozenset({"-i", "--inplace", "--in-place"})
-            ) or _is_bundled_short_flag(arg, "i"):
+                arg, frozenset({"--inplace", "--in-place"})
+            ) or _short_flag_with_attached_arg(arg, "i"):
                 return False, f"yq in-place flag '{arg}' is blocked in read-only mode"
         return True, None
 
@@ -1422,7 +1476,9 @@ def _segment_matches_builtin_read_only(
     if cmd in _READ_ONLY_PIPE_FILTERS:
         if cmd == "sort":
             for arg in args:
-                if _flag_matches_mutating(arg, frozenset({"-o", "--output"})):
+                if _flag_matches_mutating(
+                    arg, frozenset({"--output"})
+                ) or _short_flag_with_attached_arg(arg, "o"):
                     return (
                         False,
                         f"sort output flag '{arg}' is blocked in read-only mode",
@@ -1441,7 +1497,7 @@ def _segment_matches_extra_read_only(
     seg_head = _command_name(segment[0])
 
     for prefix in extra_prefixes:
-        if not prefix or len(segment) < len(prefix):
+        if not _is_valid_extra_read_only_prefix(prefix) or len(segment) < len(prefix):
             continue
         if seg_head != _command_name(prefix[0]):
             continue
@@ -1449,6 +1505,11 @@ def _segment_matches_extra_read_only(
             continue
         trailing = segment[len(prefix) :]
         for arg in trailing:
+            if arg == "--":
+                return (
+                    False,
+                    f"argument separator '--' is blocked in read-only mode for '{' '.join(prefix)}'",
+                )
             if arg not in prefix and _flag_matches_mutating(
                 arg, _READ_ONLY_EXTRA_MUTATING_FLAGS
             ):

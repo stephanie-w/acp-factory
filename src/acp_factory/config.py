@@ -1095,6 +1095,20 @@ class GuardrailsConfig(BaseModel):
             return False
         return any(item.strip().lower() == normalized for item in setting)
 
+    def with_extra_read_only_commands(
+        self, extra_commands: list[str]
+    ) -> GuardrailsConfig:
+        """Return a copy with ``extra_commands`` appended (deduplicated, order-preserving)."""
+        if not extra_commands:
+            return self
+        return self.model_copy(
+            update={
+                "read_only_allow_commands": list(
+                    dict.fromkeys([*self.read_only_allow_commands, *extra_commands])
+                )
+            }
+        )
+
 
 BlockedByMode = Literal["auto", "required", "off"]
 
@@ -1784,15 +1798,8 @@ class FactoryConfig(BaseModel):
         if stage.keep_env:
             resolved.keep_env = list(dict.fromkeys(resolved.keep_env + stage.keep_env))
         if stage.read_only_allow_commands:
-            resolved.guardrails = resolved.guardrails.model_copy(
-                update={
-                    "read_only_allow_commands": list(
-                        dict.fromkeys(
-                            resolved.guardrails.read_only_allow_commands
-                            + stage.read_only_allow_commands
-                        )
-                    )
-                }
+            resolved.guardrails = resolved.guardrails.with_extra_read_only_commands(
+                stage.read_only_allow_commands
             )
 
         _validate_branch_concurrency(resolved)
@@ -1841,15 +1848,8 @@ class FactoryConfig(BaseModel):
         if repo_cfg.base_branch is not None:
             resolved.base_branch = repo_cfg.base_branch
         if repo_cfg.guardrails.read_only_allow_commands:
-            resolved.guardrails = resolved.guardrails.model_copy(
-                update={
-                    "read_only_allow_commands": list(
-                        dict.fromkeys(
-                            resolved.guardrails.read_only_allow_commands
-                            + repo_cfg.guardrails.read_only_allow_commands
-                        )
-                    )
-                }
+            resolved.guardrails = resolved.guardrails.with_extra_read_only_commands(
+                repo_cfg.guardrails.read_only_allow_commands
             )
         repo_stage = repo_cfg.stages.get(stage_name)
         if repo_stage is None:
@@ -1913,15 +1913,8 @@ class FactoryConfig(BaseModel):
                 dict.fromkeys(resolved.keep_env + repo_stage.keep_env)
             )
         if repo_stage.read_only_allow_commands:
-            resolved.guardrails = resolved.guardrails.model_copy(
-                update={
-                    "read_only_allow_commands": list(
-                        dict.fromkeys(
-                            resolved.guardrails.read_only_allow_commands
-                            + repo_stage.read_only_allow_commands
-                        )
-                    )
-                }
+            resolved.guardrails = resolved.guardrails.with_extra_read_only_commands(
+                repo_stage.read_only_allow_commands
             )
 
         repo_instructions = [*repo_cfg.instructions, *repo_stage.instructions]

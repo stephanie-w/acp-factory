@@ -1495,6 +1495,10 @@ def test_read_only_allowlist_permits_builtin_safe_commands(cmd: str) -> None:
         "gh pr merge 89",
         "gh api -X POST repos/a/b",
         "sort -o out.txt file.txt",
+        "sort -o/tmp/x /etc/passwd",
+        "sort -oout.txt file.txt",
+        "sort -roout.txt file.txt",
+        "fd -xrm src/",
         "git diff > out.txt",
         "git diff >> out.txt",
         "git diff | tee out.txt",
@@ -1535,7 +1539,8 @@ def test_read_only_allowlist_extra_prefixes_and_mutating_flag_guard() -> None:
     )
     assert (
         is_read_only_command_allowed(
-            "uv run --frozen pytest tests/test_worktree.py -q", extra_allowed=extra
+            "uv run --frozen pytest tests/test_worktree.py -q -x -o addopts=-q",
+            extra_allowed=extra,
         )[0]
         is True
     )
@@ -1545,7 +1550,7 @@ def test_read_only_allowlist_extra_prefixes_and_mutating_flag_guard() -> None:
         )[0]
         is True
     )
-    # Unlisted recipes/subcommands and mutating flags stay blocked.
+    # Unlisted recipes/subcommands, `--`, and mutating long flags stay blocked.
     assert is_read_only_command_allowed("just fix", extra_allowed=extra)[0] is False
     assert (
         is_read_only_command_allowed("uv add requests", extra_allowed=extra)[0] is False
@@ -1558,7 +1563,29 @@ def test_read_only_allowlist_extra_prefixes_and_mutating_flag_guard() -> None:
     )
     assert (
         is_read_only_command_allowed(
+            "uv run --frozen pytest -- bash -c id", extra_allowed=extra
+        )[0]
+        is False
+    )
+    assert (
+        is_read_only_command_allowed(
             "uv run --frozen pytest > out.log", extra_allowed=extra
+        )[0]
+        is False
+    )
+    # Single-token or interpreter prefixes in extra_allowed are ignored (fail-closed).
+    assert (
+        is_read_only_command_allowed("sh -c id", extra_allowed=["sh", "sh -c"])[0]
+        is False
+    )
+    assert (
+        is_read_only_command_allowed("git checkout main", extra_allowed=["git"])[0]
+        is False
+    )
+    assert (
+        is_read_only_command_allowed(
+            "uv run python -c 'print(1)'",
+            extra_allowed=["uv", "uv run python"],
         )[0]
         is False
     )
@@ -1624,6 +1651,27 @@ def test_guardrails_config_per_agent_delegation_and_stage_merge(
     assert resolved.guardrails.read_only_allow_commands == [
         "just typecheck",
         "just test-fast",
+    ]
+
+    # Fleet repo-level and repo-stage-level overlays merge and deduplicate in order.
+    repo_dir = tmp_path / "target-repo"
+    (repo_dir / ".factory").mkdir(parents=True)
+    (repo_dir / ".factory" / "config.toml").write_text(
+        "[guardrails]\n"
+        'read_only_allow_commands = ["uv run --frozen ty check", "just typecheck"]\n'
+        "\n"
+        "[stages.review]\n"
+        'read_only_allow_commands = ["uv run --frozen pytest", "just test-fast"]\n',
+        encoding="utf-8",
+    )
+    resolved_repo = factory_cfg.resolve_repo_stage(
+        "review", repo_dir, workspace=repo_dir
+    )
+    assert resolved_repo.guardrails.read_only_allow_commands == [
+        "just typecheck",
+        "just test-fast",
+        "uv run --frozen ty check",
+        "uv run --frozen pytest",
     ]
 
 
