@@ -1222,6 +1222,7 @@ DEFAULT_READ_ONLY_PROMPT_COMMANDS: tuple[str, ...] = (
     "yq (without -i/--inplace)",
     "gh issue list|view",
     "gh pr list|view|diff|checks|status",
+    "just --list / --summary / --show",
     "pipe filters: head, tail, wc, sort, uniq, cut, tr",
 )
 
@@ -1484,6 +1485,20 @@ def _segment_matches_builtin_read_only(
                     f"gh cross-repo option '{arg}' is blocked in read-only mode",
                 )
         return True, None
+
+    if cmd == "just":
+        if args in (["--list"], ["-l"], ["--summary"]) or (
+            len(args) == 2
+            and args[0] in ("--list", "-l", "--summary")
+            and args[1] == "--unsorted"
+        ):
+            return True, None
+        if len(args) == 2 and args[0] == "--show" and not args[1].startswith("-"):
+            return True, None
+        return (
+            False,
+            "just only permits read-only introspection (--list, -l, --summary, --show <recipe>) by default",
+        )
 
     if cmd in _READ_ONLY_PIPE_FILTERS:
         if cmd == "sort":
