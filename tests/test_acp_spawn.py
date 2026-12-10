@@ -111,6 +111,8 @@ async def test_start_installs_seam_and_restores_acpterm_globals(
     option = SimpleNamespace(
         id="thought_level",
         name="Thought level",
+        category="thought_level",
+        description=None,
         type="select",
         current_value="high",
         options=[],
