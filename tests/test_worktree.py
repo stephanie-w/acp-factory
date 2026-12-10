@@ -157,6 +157,41 @@ async def test_create_from_different_worktree_anchors_to_main(tmp_path: Path) ->
     assert manager.branch_name == "factory/issue-6"
 
 
+@pytest.mark.parametrize("issue_number", [42, None], ids=["issue", "ephemeral"])
+async def test_create_from_remote_base_ref_does_not_set_upstream(
+    tmp_path: Path, issue_number: int | None
+) -> None:
+    """New worktree branches created from origin/<base> must not track origin/<base>."""
+    _bare, local = _setup_remote_and_local(tmp_path)
+    default_branch = _git("rev-parse", "--abbrev-ref", "HEAD", cwd=local).stdout.strip()
+    _git("config", "branch.autoSetupMerge", "true", cwd=local)
+    _git("config", "push.default", "simple", cwd=local)
+    _git("config", "push.autoSetupRemote", "true", cwd=local)
+
+    manager = WorktreeManager(local, enabled=True, issue_number=issue_number)
+    wt_path = await manager.create(base_ref=f"origin/{default_branch}")
+    try:
+        upstream = subprocess.run(
+            ["git", "rev-parse", "--abbrev-ref", "@{u}"],
+            cwd=wt_path,
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        assert upstream.returncode != 0
+        # Pushing with push.default=simple + push.autoSetupRemote=true succeeds
+        # instead of failing with a mismatched upstream branch error.
+        _git("push", "-q", cwd=wt_path)
+        new_upstream = _git(
+            "rev-parse", "--abbrev-ref", "@{u}", cwd=wt_path
+        ).stdout.strip()
+        assert new_upstream == f"origin/{manager.branch_name}"
+    finally:
+        await manager.cleanup(succeeded=True)
+        if issue_number is not None:
+            await WorktreeManager.remove_issue_worktree(local, issue_number)
+
+
 async def test_worktree_git_identity_isolation(tmp_path: Path) -> None:
     main_root = _init_repo(tmp_path / "main")
 
