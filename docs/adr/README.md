@@ -1,0 +1,16 @@
+# Architecture Decision Records
+
+This directory records significant architectural, protocol, and security-boundary decisions for `acp-factory`.
+
+## Index
+
+| ADR | Title | Status | Date |
+| :--- | :--- | :--- | :--- |
+| [0001](0001-read-only-execute-hook-delegation.md) | Opt-in Read-Only `execute` Hook Delegation Over OS-Sandbox Reliance | Accepted | 2026-12-10 |
+
+## Adding an ADR
+
+1. Create `docs/adr/NNNN-short-kebab-title.md` using the next 4-digit number.
+2. Include `Status`, `Date`, `Context`, `Options Considered`, `Decision`, `Consequences`, and `Related`.
+3. Update the index table above in the same commit/PR.
+4. Never rewrite an `Accepted` decision in place — supersede it with a new ADR and update the old ADR's `Status` line.
