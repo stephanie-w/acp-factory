@@ -1378,13 +1378,17 @@ def _short_flag_with_attached_arg(arg: str, flag_char: str) -> bool:
 def _is_valid_extra_read_only_prefix(prefix: Sequence[str]) -> bool:
     """Return True when ``prefix`` is a narrowed, non-interpreter read-only prefix.
 
-    Rejects shell/script interpreters and single-token prefixes (such as bare
-    ``git``, ``uv``, or ``just``) so extra allowlist entries cannot silently
-    widen built-in restrictions or grant arbitrary code execution.
+    Rejects path-qualified executables, shell/script interpreters, and
+    single-token prefixes (such as bare ``git``, ``uv``, or ``just``) so extra
+    allowlist entries cannot silently widen built-in restrictions or grant
+    arbitrary code execution.
     """
     if len(prefix) < 2:
         return False
-    head = _command_name(prefix[0])
+    raw_head = prefix[0]
+    if "/" in raw_head or "\\" in raw_head:
+        return False
+    head = raw_head.lower()
     if head in _READ_ONLY_FORBIDDEN_EXTRA_HEADS:
         return False
     # Require at least one non-flag narrowing argument (e.g. subcommand or recipe).
@@ -1406,8 +1410,13 @@ def _segment_matches_builtin_read_only(
         return False, "empty command segment"
     if _is_assignment(segment[0]):
         return False, "environment variable assignments are blocked in read-only mode"
+    if "/" in segment[0] or "\\" in segment[0]:
+        return (
+            False,
+            f"path-qualified executable '{segment[0]}' is blocked in read-only mode",
+        )
 
-    cmd = _command_name(segment[0])
+    cmd = segment[0]
     args = list(segment[1:])
 
     if cmd == "git":
@@ -1426,13 +1435,14 @@ def _segment_matches_builtin_read_only(
         if subcmd not in _READ_ONLY_GIT_SUBCOMMANDS:
             return False, f"git subcommand '{subcmd}' is not in the read-only allowlist"
         sub_args = args[idx + 1 :]
-        if subcmd == "diff":
-            for arg in sub_args:
-                if _flag_matches_mutating(arg, frozenset({"--output", "--ext-diff"})):
-                    return (
-                        False,
-                        f"git diff option '{arg}' is blocked in read-only mode",
-                    )
+        for arg in sub_args:
+            if _flag_matches_mutating(
+                arg, frozenset({"--output", "--ext-diff", "--textconv"})
+            ):
+                return (
+                    False,
+                    f"git {subcmd} option '{arg}' is blocked in read-only mode",
+                )
         return True, None
 
     if cmd == "rg":
@@ -1476,12 +1486,24 @@ def _segment_matches_builtin_read_only(
     if cmd in _READ_ONLY_PIPE_FILTERS:
         if cmd == "sort":
             for arg in args:
-                if _flag_matches_mutating(
-                    arg, frozenset({"--output"})
-                ) or _short_flag_with_attached_arg(arg, "o"):
+                if (
+                    _flag_matches_mutating(
+                        arg,
+                        frozenset(
+                            {
+                                "--compress-program",
+                                "--files0-from",
+                                "--output",
+                                "--temporary-directory",
+                            }
+                        ),
+                    )
+                    or _short_flag_with_attached_arg(arg, "o")
+                    or _short_flag_with_attached_arg(arg, "T")
+                ):
                     return (
                         False,
-                        f"sort output flag '{arg}' is blocked in read-only mode",
+                        f"sort option '{arg}' is blocked in read-only mode",
                     )
         return True, None
 
@@ -1494,12 +1516,14 @@ def _segment_matches_extra_read_only(
     """Match ``segment`` against configured ``read_only_allow_commands`` prefixes."""
     if not segment or _is_assignment(segment[0]):
         return False, None
-    seg_head = _command_name(segment[0])
+    if "/" in segment[0] or "\\" in segment[0]:
+        return False, None
+    seg_head = segment[0]
 
     for prefix in extra_prefixes:
         if not _is_valid_extra_read_only_prefix(prefix) or len(segment) < len(prefix):
             continue
-        if seg_head != _command_name(prefix[0]):
+        if seg_head != prefix[0]:
             continue
         if list(segment[1 : len(prefix)]) != prefix[1:]:
             continue

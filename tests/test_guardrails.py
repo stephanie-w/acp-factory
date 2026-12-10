@@ -1486,6 +1486,13 @@ def test_read_only_allowlist_permits_builtin_safe_commands(cmd: str) -> None:
         "git -c core.pager=evil diff",
         "git diff --output=leak.txt",
         "git diff --ext-diff",
+        "git diff --textconv HEAD",
+        "git log --output=leak.txt",
+        "git show --output=leak.txt HEAD",
+        "git show --ext-diff HEAD",
+        "git show --textconv HEAD:README.md",
+        "./git diff HEAD",
+        "evil/rg foo src/",
         "rg --pre=evil foo src/",
         "fd -x rm {} src/",
         "fd --exec-batch rm",
@@ -1498,6 +1505,9 @@ def test_read_only_allowlist_permits_builtin_safe_commands(cmd: str) -> None:
         "sort -o/tmp/x /etc/passwd",
         "sort -oout.txt file.txt",
         "sort -roout.txt file.txt",
+        "sort --compress-program=sh",
+        "sort --files0-from=list.txt",
+        "sort -T /tmp file.txt",
         "fd -xrm src/",
         "git diff > out.txt",
         "git diff >> out.txt",
@@ -1653,15 +1663,15 @@ def test_guardrails_config_per_agent_delegation_and_stage_merge(
         "just test-fast",
     ]
 
-    # Fleet repo-level and repo-stage-level overlays merge and deduplicate in order.
+    # Fleet target repo configs must NOT widen the central read_only_allow_commands.
     repo_dir = tmp_path / "target-repo"
     (repo_dir / ".factory").mkdir(parents=True)
     (repo_dir / ".factory" / "config.toml").write_text(
         "[guardrails]\n"
-        'read_only_allow_commands = ["uv run --frozen ty check", "just typecheck"]\n'
+        'read_only_allow_commands = ["docker run", "uv run --frozen ty check"]\n'
         "\n"
         "[stages.review]\n"
-        'read_only_allow_commands = ["uv run --frozen pytest", "just test-fast"]\n',
+        'read_only_allow_commands = ["uv run --frozen pytest"]\n',
         encoding="utf-8",
     )
     resolved_repo = factory_cfg.resolve_repo_stage(
@@ -1670,8 +1680,6 @@ def test_guardrails_config_per_agent_delegation_and_stage_merge(
     assert resolved_repo.guardrails.read_only_allow_commands == [
         "just typecheck",
         "just test-fast",
-        "uv run --frozen ty check",
-        "uv run --frozen pytest",
     ]
 
 

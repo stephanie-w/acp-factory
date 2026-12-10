@@ -1847,10 +1847,6 @@ class FactoryConfig(BaseModel):
         # so repos that only set `base_branch` still route worktrees/PRs correctly.
         if repo_cfg.base_branch is not None:
             resolved.base_branch = repo_cfg.base_branch
-        if repo_cfg.guardrails.read_only_allow_commands:
-            resolved.guardrails = resolved.guardrails.with_extra_read_only_commands(
-                repo_cfg.guardrails.read_only_allow_commands
-            )
         repo_stage = repo_cfg.stages.get(stage_name)
         if repo_stage is None:
             if repo_cfg.instructions:
@@ -1911,10 +1907,6 @@ class FactoryConfig(BaseModel):
         if repo_stage.keep_env:
             resolved.keep_env = list(
                 dict.fromkeys(resolved.keep_env + repo_stage.keep_env)
-            )
-        if repo_stage.read_only_allow_commands:
-            resolved.guardrails = resolved.guardrails.with_extra_read_only_commands(
-                repo_stage.read_only_allow_commands
             )
 
         repo_instructions = [*repo_cfg.instructions, *repo_stage.instructions]
