@@ -13,7 +13,7 @@ Each guide below covers both **`~/.acpterm/config.json`** (host-level command re
 | **OpenCode** | [`opencode.md`](opencode.md) | `opencode acp` | No | Yes | Yes (`plan` / `build`) | Model/provider-dependent |
 | **GitHub Copilot** | [`copilot.md`](copilot.md) | `copilot --acp` | No (`read_only = true` works on `1.0.125+`; use `read_only = false` + guardrails for review probes) | No (use unbranched review) | No (omit `mode`) | Yes (via `category`) |
 | **Antigravity (`agy`)** | [`agy.md`](agy.md) | `agy acp` | No | Fallback to fresh session | Yes (`plan` / `build`) | Yes (`low` / `medium` / `high`) |
-| **Kiro CLI** | [`kiro.md`](kiro.md) | `kiro-cli acp` | No | Fallback to fresh session | Agent-defined (omit by default) | Agent-defined |
+| **Kiro CLI** | [`kiro.md`](kiro.md) | `kiro-cli acp` | No (use `read_only = false` + guardrails for shell stages) | Yes (`3.10.2+`, `branch_concurrency = 1`) | No (`vibe` / `spec`; omit `mode`) | No (`v3`; `--effort` is `v2`-only) |
 
 ---
 
