@@ -10,8 +10,10 @@ from typing import Any, cast
 
 import acpterm.acp_agent as acpterm_agent_mod
 import pytest
+from _fakes import FakeACPSpawner
 from acpterm import agent_cache as acpterm_agent_cache
 
+from acp_factory.acp.client import FactoryACPClient
 from acp_factory.acp.spawn import (
     AcptermProcessSpawner,
     ForkUnsupportedError,
@@ -339,6 +341,52 @@ def test_create_agent_forwards_additional_directories(tmp_path: Path) -> None:
     )
 
     assert agent._additional_directories == (dir_a.resolve(), dir_b.resolve())
+
+
+@pytest.mark.parametrize(
+    ("enable_elicitation", "expected"),
+    [(None, False), (False, False), (True, True)],
+    ids=["default", "explicit-disabled", "explicit-enabled"],
+)
+def test_create_agent_forwards_enable_elicitation(
+    tmp_path: Path,
+    enable_elicitation: bool | None,
+    expected: bool,
+) -> None:
+    """AcptermProcessSpawner disables elicitation by default and forwards explicit overrides."""
+    overrides: dict[str, Any] = {}
+    if enable_elicitation is not None:
+        overrides["enable_elicitation"] = enable_elicitation
+
+    agent = AcptermProcessSpawner().create_agent(
+        workspace=tmp_path,
+        agent_binary="opencode",
+        session_name="test-session",
+        auto_approve=True,
+        verbose=False,
+        read_only=True,
+        silent=True,
+        transcript_recorder=None,
+        permission_hooks=[],
+        **overrides,
+    )
+
+    assert agent._enable_elicitation is expected
+
+
+async def test_client_start_disables_elicitation(tmp_path: Path) -> None:
+    """Factory runs are non-interactive, so the client always disables elicitation."""
+    spawner = FakeACPSpawner()
+
+    client = FactoryACPClient(
+        tmp_path,
+        AgentConfig(name="opencode"),
+        silent=True,
+        spawner=spawner,
+    )
+    await client.start()
+
+    assert spawner.create_agent_kwargs[0]["enable_elicitation"] is False
 
 
 @pytest.mark.parametrize(

@@ -78,6 +78,7 @@ class ProcessSpawner(Protocol):
         transcript_recorder: Any,
         permission_hooks: list[Any],
         additional_directories: Sequence[Path] | None = None,
+        enable_elicitation: bool = False,
     ) -> ACPAgent:
         """Construct the agent object that will own the spawned process."""
         ...
@@ -165,6 +166,7 @@ class AcptermProcessSpawner:
         transcript_recorder: Any,
         permission_hooks: list[Any],
         additional_directories: Sequence[Path] | None = None,
+        enable_elicitation: bool = False,
     ) -> ACPAgent:
         """Construct an ``ACPAgent`` configured from factory settings."""
         return ACPAgent(
@@ -178,6 +180,7 @@ class AcptermProcessSpawner:
             transcript_recorder=transcript_recorder,
             permission_hooks=permission_hooks,
             additional_directories=additional_directories,
+            enable_elicitation=enable_elicitation,
         )
 
     def build_env(self, spec: SpawnSpec) -> dict[str, str]:
