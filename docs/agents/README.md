@@ -69,6 +69,7 @@ branch_concurrency = 2
 ```
 
 See also:
+- [New Agent Onboarding & Audit Checklist (`docs/agents/onboarding-audit.md`)](onboarding-audit.md) — quota-conscious protocol, permission, and guardrail verification playbook for onboarding new ACP agents.
 - [Configuration Guide (`docs/configuration.md`)](../configuration.md) — full `.factory/config.toml` reference and check recipes.
 - [Model Selection Guide (`docs/model-selection.md`)](../model-selection.md) — cognitive postures and cross-model review strategy.
 - [Security & Execution Guardrails (`docs/guardrails.md`)](../guardrails.md) — permission hooks, env isolation, and integrity checks.
