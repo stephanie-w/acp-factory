@@ -570,13 +570,6 @@ class StageConfig(BaseModel):
             "values > 1 require read_only=True for every branch agent."
         ),
     )
-    read_only_allow_commands: list[str] = Field(
-        default_factory=list,
-        description=(
-            "Additional narrow read-only shell command prefixes permitted during "
-            "this stage when read_only_delegate_execute is active"
-        ),
-    )
 
     @model_validator(mode="before")
     @classmethod
@@ -1067,48 +1060,6 @@ class GuardrailsConfig(BaseModel):
             "Workspace-relative or absolute paths to block from direct access and file-dump commands"
         ),
     )
-    read_only_delegate_execute: bool | list[str] = Field(
-        default=False,
-        description=(
-            "Delegate kind='execute' permission requests in read_only stages to "
-            "factory-guardrails' fail-closed read-only allowlist. Set True for all "
-            "agents, False to disable (default), or a list of agent names/aliases "
-            "(e.g. ['copilot'])."
-        ),
-    )
-    read_only_allow_commands: list[str] = Field(
-        default_factory=list,
-        description=(
-            "Additional narrow read-only shell command prefixes permitted on top "
-            "of built-in defaults when read_only_delegate_execute is active "
-            "(e.g. 'uv run --frozen ruff check', 'uv run --frozen ty check'). "
-            "Central-only in fleet mode; avoid commands that execute untrusted repo code."
-        ),
-    )
-
-    def should_delegate_read_only_execute(self, agent_name: str) -> bool:
-        """Return True when read-only execute delegation is enabled for ``agent_name``."""
-        setting = self.read_only_delegate_execute
-        if isinstance(setting, bool):
-            return setting
-        normalized = agent_name.strip().lower()
-        if not normalized:
-            return False
-        return any(item.strip().lower() == normalized for item in setting)
-
-    def with_extra_read_only_commands(
-        self, extra_commands: list[str]
-    ) -> GuardrailsConfig:
-        """Return a copy with ``extra_commands`` appended (deduplicated, order-preserving)."""
-        if not extra_commands:
-            return self
-        return self.model_copy(
-            update={
-                "read_only_allow_commands": list(
-                    dict.fromkeys([*self.read_only_allow_commands, *extra_commands])
-                )
-            }
-        )
 
 
 BlockedByMode = Literal["auto", "required", "off"]
@@ -1798,10 +1749,6 @@ class FactoryConfig(BaseModel):
             )
         if stage.keep_env:
             resolved.keep_env = list(dict.fromkeys(resolved.keep_env + stage.keep_env))
-        if stage.read_only_allow_commands:
-            resolved.guardrails = resolved.guardrails.with_extra_read_only_commands(
-                stage.read_only_allow_commands
-            )
 
         _validate_branch_concurrency(resolved)
         return resolved

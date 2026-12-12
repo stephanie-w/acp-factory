@@ -7,7 +7,6 @@ import contextlib
 import difflib
 import inspect
 import logging
-import shlex
 import sys
 import uuid
 from collections.abc import Callable, Mapping, Sequence
@@ -231,15 +230,6 @@ class FactoryACPClient:
         effective_fork_from = fork_from if fork_from is not None else self.fork_from
         self.forked = False
 
-        delegate_read_only_execute = bool(
-            self.read_only
-            and self.guardrails
-            and self.guardrails.enabled
-            and self.guardrails.should_delegate_read_only_execute(
-                self.agent_config.name
-            )
-        )
-
         hooks: list[Any] = []
         if self.guardrails and self.guardrails.enabled:
             from acpterm.hooks import HookDefinition
@@ -260,12 +250,6 @@ class FactoryACPClient:
             elif self.allow_runs and self.runs_dir is not None:
                 # Read-only run artifact access (retro); writes stay denied.
                 hook_cmd += f' --allow-runs --runs-dir "{self.runs_dir}"'
-            if delegate_read_only_execute:
-                hook_cmd += " --read-only"
-                for allowed_cmd in self.guardrails.read_only_allow_commands:
-                    cleaned = allowed_cmd.strip()
-                    if cleaned:
-                        hook_cmd += f" --allow-read-only-cmd {shlex.quote(cleaned)}"
 
             hooks.append(
                 HookDefinition(
@@ -282,7 +266,6 @@ class FactoryACPClient:
             auto_approve=True,
             verbose=self.verbose,
             read_only=self.read_only,
-            read_only_delegate_execute=delegate_read_only_execute,
             silent=self.silent,
             transcript_recorder=self.tracker.recorder,
             permission_hooks=hooks,

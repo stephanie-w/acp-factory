@@ -78,7 +78,6 @@ class ProcessSpawner(Protocol):
         transcript_recorder: Any,
         permission_hooks: list[Any],
         additional_directories: Sequence[Path] | None = None,
-        read_only_delegate_execute: bool = False,
     ) -> ACPAgent:
         """Construct the agent object that will own the spawned process."""
         ...
@@ -166,24 +165,20 @@ class AcptermProcessSpawner:
         transcript_recorder: Any,
         permission_hooks: list[Any],
         additional_directories: Sequence[Path] | None = None,
-        read_only_delegate_execute: bool = False,
     ) -> ACPAgent:
         """Construct an ``ACPAgent`` configured from factory settings."""
-        kwargs: dict[str, Any] = {
-            "project_root": workspace,
-            "agent_binary": agent_binary,
-            "session_name": session_name,
-            "auto_approve": auto_approve,
-            "verbose": verbose,
-            "read_only": read_only,
-            "silent": silent,
-            "transcript_recorder": transcript_recorder,
-            "permission_hooks": permission_hooks,
-            "additional_directories": additional_directories,
-        }
-        if read_only_delegate_execute:
-            kwargs["read_only_delegate_execute"] = True
-        return ACPAgent(**kwargs)
+        return ACPAgent(
+            project_root=workspace,
+            agent_binary=agent_binary,
+            session_name=session_name,
+            auto_approve=auto_approve,
+            verbose=verbose,
+            read_only=read_only,
+            silent=silent,
+            transcript_recorder=transcript_recorder,
+            permission_hooks=permission_hooks,
+            additional_directories=additional_directories,
+        )
 
     def build_env(self, spec: SpawnSpec) -> dict[str, str]:
         """Build the workspace environment, including the read-only ``gh`` shim."""
