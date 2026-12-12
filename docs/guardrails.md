@@ -100,29 +100,18 @@ ACP does not define a protocol-wide read-only shell mode. When `read_only = true
 - Agents like `opencode` run read-only shell commands (`git diff`, `git log`, `rg`) internally without sending `session/request_permission`, so they work out of the box.
 - Stricter agents like `copilot` send `session/request_permission(kind="execute")` for every shell command, so `git diff` is denied in `review`, `spec`, `triage`, or `retro`.
 
-To unblock strict agents without duplicating CLI flags across repositories, define a dedicated read-only alias in `~/.acpterm/config.json`:
-
-```json
-{
-  "agents": {
-    "copilot": "copilot --acp",
-    "copilot-ro": "copilot --acp --allow-tool 'shell(git diff:*)' --allow-tool 'shell(git log:*)' --allow-tool 'shell(git status:*)' --allow-tool 'shell(git show:*)' --allow-tool 'shell(rg:*)' --allow-tool 'shell(fd:*)' --allow-tool 'shell(jq:*)' --allow-tool 'shell(gh issue list:*)' --allow-tool 'shell(gh issue view:*)' --allow-tool 'shell(gh pr list:*)' --allow-tool 'shell(gh pr view:*)' --allow-tool 'shell(gh pr diff:*)'"
-  }
-}
-```
-
-Then point read-only stages at the alias in `.factory/config.toml`:
+**Recommended setup for Copilot (see [ADR-0002](adr/0002-no-userspace-read-only-shell-allowlist.md) and [`docs/agents/copilot.md`](agents/copilot.md)):** keep a single plain `"copilot": "copilot --acp"` alias in `~/.acpterm/config.json` (no `--allow-tool` flags) and set `read_only = false` with `[guardrails] enabled = true` on Copilot stages (including `[checks.security]`):
 
 ```toml
-[stages.build]
-agent = "copilot"
+[guardrails]
+enabled = true
 
 [stages.review]
-agent = "copilot-ro"
-read_only = true
+agent = "copilot"
+read_only = false
 ```
 
-Keep `--allow-tool` patterns narrow (avoid broad patterns like `shell(git:*)`, which would permit mutating subcommands such as `git checkout` or `git reset`, and never pass `--allow-tool 'shell'` or `--allow-tool 'write'` on `copilot` for `build`, since pre-approved commands bypass `session/request_permission` and `factory-guardrails`). Even with `--allow-tool`, `acpterm` still disables `fs/write_text_file` at the ACP handshake and `acp-factory`'s pre-publish integrity check aborts if any file or `HEAD` changes during `review`. See [`docs/agents/copilot.md`](agents/copilot.md) for the full Copilot setup and `--sandbox` guidance.
+In this mode, every path and shell command passes through `factory-guardrails` (blocking `git push`, `rm -rf`, `.env`, env dumps, and out-of-workspace writes), `review` still enforces its pre-publish clean-worktree and `HEAD` SHA integrity check, and reviewers can run `pytest`/`python` verification probes. Layer Copilot's OS-level `--sandbox` on top when supported by the host. *(If you specifically require `read_only = true` with Copilot without `--sandbox`, a narrow `copilot-ro` `--allow-tool` alias remains a legacy fallback, keeping in mind that `--allow-tool` bypasses `factory-guardrails`.)*
 
 ---
 

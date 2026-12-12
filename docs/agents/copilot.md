@@ -45,10 +45,11 @@ The **recommended** setup (see [ADR-0002](../adr/0002-no-userspace-read-only-she
   1. Your Copilot CLI version honours `--sandbox` alongside `--acp`.
   2. Git worktrees work inside the sandbox (`.worktrees/issue-<id>` requires write access to the main repository's `.git/worktrees/`).
   3. External `resource_dirs`, bundled skills, `runs_dir` (for `retro`), and package manager caches (`uv`) remain readable.
-- **Alternative without `copilot-ro` (`--sandbox` + `read_only = false`):** If you prefer a single `copilot --acp --sandbox` alias without maintaining `--allow-tool` patterns, you can set `read_only = false` on read-only stages **and** on `[checks.security]`. In this mode:
+- **Why `read_only = false` + `factory-guardrails` is the recommended Copilot mode (see [ADR-0002](../adr/0002-no-userspace-read-only-shell-allowlist.md)):**
   - Every shell command still passes through `factory-guardrails` (nothing is bypassed by `--allow-tool`).
   - `acp-factory` keeps report-only prompt framing for non-mutating stages (`triage`, `spec`, `review`, `retro`, `refactor-plan`, `refactor-review`), and `review` still enforces the clean-worktree / `HEAD` SHA integrity check before publication.
-  - **Trade-off:** `fs/write_text_file` remains enabled inside the workspace (including your main checkout during `triage`/`spec`/`retro`), and `branch_concurrency > 1` is disallowed when `read_only = false`.
+  - Reviewers can run `pytest` / `python` verification probes just like `opencode`.
+  - **Trade-off:** `fs/write_text_file` remains enabled inside the workspace (bounded by `factory-guardrails` containment and `review`'s integrity check), and `branch_concurrency > 1` is disallowed when `read_only = false`.
 
 ---
 
@@ -182,7 +183,7 @@ max_turns = 7
 | Capability | Copilot `--acp` Behavior | Workaround / Notes |
 | :--- | :--- | :--- |
 | **`session/fork`** | Unsupported over ACP | Use unbranched `[stages.review]` + `[checks.security]` (if branches are configured, `acp-factory` falls back to fresh sessions and wastes the prime turn). |
-| **`mode` (`session/set_mode`)** | Does not use `opencode`'s `plan`/`build` IDs | Omit `mode`; rely on `read_only = true` + `copilot-ro`. |
+| **`mode` (`session/set_mode`)** | Does not use `opencode`'s `plan`/`build` IDs | Omit `mode`; rely on `read_only = false` + `[guardrails] enabled = true` (plus optional `--sandbox`). |
 | **`thought_level`** | Supported via ACP `category == "thought_level"` | Works with `[stages.*].thought_level` (older CLI builds may need `--effort <level>` in `~/.acpterm/config.json`). |
 | **`usage_update` cost** | Token counts reported on recent versions; USD cost is typically `0`/omitted | Rely on `max_tokens_per_run` and `max_turns` rather than `max_cost_usd` alone. |
 | **`additionalDirectories`** | Not guaranteed via ACP | If Copilot blocks reading external `resource_dirs` or bundled skills, add `--add-dir <path>` to your `~/.acpterm/config.json` command string. |
