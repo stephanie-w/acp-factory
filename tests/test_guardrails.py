@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import json
+import shlex
+import sys
 import tempfile
 from pathlib import Path
 from typing import Any, cast
@@ -1447,3 +1450,260 @@ async def test_review_check_respects_config_read_only(
     agent_cfg = kwargs["agent_config"]
     assert isinstance(agent_cfg, AgentConfig)
     assert agent_cfg.read_only is expected_read_only
+
+
+_FILE_OPERATION_KINDS = ("read", "view", "edit", "write", "delete", "move")
+_RAW_INPUT_PATH_FIELDS = (
+    "path",
+    "file_path",
+    "filePath",
+    "target_path",
+    "destination_path",
+    "paths",
+    "files",
+    "locations",
+)
+
+
+def _raw_input_path_payload(field: str, path: Path) -> dict[str, object]:
+    if field in ("paths", "files"):
+        return {field: [str(path)]}
+    if field == "locations":
+        return {field: [{"path": str(path)}]}
+    return {field: str(path)}
+
+
+@pytest.mark.parametrize("kind", _FILE_OPERATION_KINDS)
+@pytest.mark.parametrize("field", _RAW_INPUT_PATH_FIELDS)
+def test_guardrails_raw_input_path_containment(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], kind: str, field: str
+) -> None:
+    """AC-1: raw_input path fields are checked when ACPTERM_PERMISSION_PATH is empty."""
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    inside = ws / "inside.txt"
+    inside.write_text("ok")
+    outside = tmp_path / "outside.txt"
+    outside.write_text("no")
+
+    def run(target: Path) -> int:
+        env = {
+            "ACPTERM_PERMISSION_KIND": kind,
+            "ACPTERM_CWD": str(ws),
+            "ACPTERM_PERMISSION_RAW_INPUT": json.dumps(
+                _raw_input_path_payload(field, target)
+            ),
+        }
+        with (
+            patch.dict("os.environ", env, clear=True),
+            pytest.raises(SystemExit) as exc,
+        ):
+            guardrails_main([])
+        assert isinstance(exc.value.code, int)
+        return exc.value.code
+
+    assert run(outside) == 1
+    assert capsys.readouterr().err.startswith("[guardrails] DENIED:")
+    assert run(inside) == 0
+
+
+@pytest.mark.parametrize("kind", _FILE_OPERATION_KINDS)
+def test_guardrails_raw_input_path_multiple_targets_deny(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], kind: str
+) -> None:
+    """AC-1: every extracted path is checked, so a hidden outside path cannot ride along."""
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    inside = ws / "inside.txt"
+    inside.write_text("ok")
+    outside = tmp_path / "outside.txt"
+    outside.write_text("no")
+    env = {
+        "ACPTERM_PERMISSION_KIND": kind,
+        "ACPTERM_CWD": str(ws),
+        "ACPTERM_PERMISSION_PATH": str(inside),
+        "ACPTERM_PERMISSION_RAW_INPUT": json.dumps(
+            {"paths": [str(inside), str(outside)]}
+        ),
+    }
+
+    with patch.dict("os.environ", env, clear=True), pytest.raises(SystemExit) as exc:
+        guardrails_main([])
+
+    assert exc.value.code == 1
+    assert capsys.readouterr().err.startswith("[guardrails] DENIED:")
+
+
+@pytest.mark.parametrize("kind", _FILE_OPERATION_KINDS)
+@pytest.mark.parametrize(
+    "raw_input",
+    [
+        None,
+        "",
+        "{}",
+        "[]",
+        "not-json",
+        '{"unrelated": "value"}',
+        '{"path": 123}',
+        '{"path": "   "}',
+    ],
+    ids=[
+        "unset",
+        "empty",
+        "empty_object",
+        "list",
+        "invalid_json",
+        "no_path_keys",
+        "non_string_path",
+        "blank_path",
+    ],
+)
+def test_guardrails_file_operation_missing_path_fails_closed(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    kind: str,
+    raw_input: str | None,
+) -> None:
+    """AC-2: file operations without a resolvable target path are denied."""
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    env = {
+        "ACPTERM_PERMISSION_KIND": kind,
+        "ACPTERM_CWD": str(ws),
+    }
+    if raw_input is not None:
+        env["ACPTERM_PERMISSION_RAW_INPUT"] = raw_input
+
+    with patch.dict("os.environ", env, clear=True), pytest.raises(SystemExit) as exc:
+        guardrails_main([])
+
+    assert exc.value.code == 1
+    assert (
+        f"File operation '{kind}' has no resolvable target path"
+        in capsys.readouterr().err
+    )
+
+
+@pytest.mark.parametrize("kind", ["execute", "command", "bash", "", "unknown"])
+@pytest.mark.parametrize(
+    ("env_extra", "expected_code"),
+    [
+        ({"ACPTERM_PERMISSION_COMMAND": "git push origin main"}, 1),
+        (
+            {
+                "ACPTERM_PERMISSION_RAW_INPUT": json.dumps(
+                    {"command": "git push origin main"}
+                )
+            },
+            1,
+        ),
+        (
+            {
+                "ACPTERM_PERMISSION_RAW_INPUT": json.dumps(
+                    {"cmd": "git push origin main"}
+                )
+            },
+            1,
+        ),
+        (
+            {
+                "ACPTERM_PERMISSION_RAW_INPUT": json.dumps(
+                    {"command": ["git", "push", "origin", "main"]}
+                )
+            },
+            1,
+        ),
+        ({"ACPTERM_PERMISSION_COMMAND": "git status"}, 0),
+        (
+            {"ACPTERM_PERMISSION_RAW_INPUT": json.dumps({"command": "git status"})},
+            0,
+        ),
+    ],
+    ids=[
+        "command_env",
+        "raw_input_command",
+        "raw_input_cmd",
+        "raw_input_command_list",
+        "safe_command_env",
+        "safe_raw_input_command",
+    ],
+)
+def test_guardrails_permission_command_and_raw_input(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    kind: str,
+    env_extra: dict[str, str],
+    expected_code: int,
+) -> None:
+    """AC-3: a benign title cannot mask dangerous command or raw_input commands."""
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    env = {
+        "ACPTERM_PERMISSION_KIND": kind,
+        "ACPTERM_PERMISSION_TITLE": "Run shell command",
+        "ACPTERM_CWD": str(ws),
+        **env_extra,
+    }
+
+    with patch.dict("os.environ", env, clear=True), pytest.raises(SystemExit) as exc:
+        guardrails_main([])
+
+    assert exc.value.code == expected_code
+    if expected_code == 1:
+        assert capsys.readouterr().err.startswith("[guardrails] DENIED:")
+
+
+async def test_tool_call_update_permission_guardrails(tmp_path: Path) -> None:
+    """AC-4: real ToolCallUpdate permission payloads are denied or approved correctly."""
+    from acp.schema import PermissionOption, ToolCallLocation, ToolCallUpdate
+    from acpterm.acp_agent import AgentClient
+    from acpterm.hooks import HookDefinition
+
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    inside = ws / "notes.txt"
+    inside.write_text("ok")
+    hook = HookDefinition(
+        name="factory-guardrails",
+        on="permission",
+        run=f"{shlex.quote(sys.executable)} -m acp_factory.runner.guardrails",
+    )
+    client = AgentClient(
+        silent=True,
+        permission_hooks=[hook],
+        project_root=ws,
+    )
+    options = [
+        PermissionOption(optionId="allow-once", name="Allow once", kind="allow_once")
+    ]
+
+    copilot_read = ToolCallUpdate(
+        toolCallId="call-copilot-read",
+        title="Access paths outside trusted directories",
+        kind="read",
+        locations=[ToolCallLocation(path="/etc/hosts")],
+        rawInput={"path": "/etc/hosts"},
+    )
+    denied = await client.request_permission("session", copilot_read, options)
+    assert denied.outcome.outcome == "cancelled"
+
+    workspace_read = ToolCallUpdate(
+        toolCallId="call-workspace-read",
+        title="Read workspace notes",
+        kind="read",
+        locations=[ToolCallLocation(path=str(inside))],
+        rawInput={"path": str(inside)},
+    )
+    approved = await client.request_permission("session", workspace_read, options)
+    assert approved.outcome.outcome == "selected"
+
+    dangerous_execute = ToolCallUpdate(
+        toolCallId="call-dangerous-execute",
+        title="Run shell command",
+        kind="execute",
+        rawInput={"command": "git push origin main"},
+    )
+    denied_execute = await client.request_permission(
+        "session", dangerous_execute, options
+    )
+    assert denied_execute.outcome.outcome == "cancelled"

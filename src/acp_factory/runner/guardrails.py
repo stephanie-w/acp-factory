@@ -153,6 +153,27 @@ _GREP_LONG_OPTIONS_WITH_VALUE: frozenset[str] = frozenset(
 )
 
 
+_FILE_OPERATION_KINDS = frozenset({"read", "view", "edit", "write", "delete", "move"})
+_COMMAND_OPERATION_KINDS = frozenset({"execute", "command", "bash"})
+_UNTYPED_PERMISSION_KINDS = frozenset({"", "unknown"})
+_RAW_INPUT_PATH_KEYS = (
+    "path",
+    "file_path",
+    "filePath",
+    "target_path",
+    "targetPath",
+    "source_path",
+    "sourcePath",
+    "destination_path",
+    "destinationPath",
+    "old_path",
+    "new_path",
+    "oldPath",
+    "newPath",
+)
+_RAW_INPUT_PATH_LIST_KEYS = ("paths", "files", "locations")
+_RAW_INPUT_COMMAND_KEYS = ("command", "cmd")
+
 _ENV_FILE_CMD_RE = re.compile(
     r"(?:^|[\s/'\"=])\.env(?:\.(?!example\b|sample\b|template\b)[a-zA-Z0-9_.-]+)?(?=$|[\s'\";|&>])"
 )
@@ -1186,6 +1207,104 @@ def _parse_env_json_list(env_var: str) -> list[str]:
     return [str(item) for item in parsed]
 
 
+def _parse_raw_input_json(raw_input: str) -> dict[str, object] | None:
+    """Parse the permission hook's raw input JSON, ignoring unusable payloads."""
+    text = raw_input.strip()
+    if not text:
+        return None
+    try:
+        parsed = json.loads(text)
+    except (TypeError, ValueError):
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def _non_empty_text(value: object) -> str | None:
+    """Return *value* as stripped text when it is a non-empty string."""
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    return text or None
+
+
+def _raw_input_list_paths(value: object) -> list[str]:
+    """Extract paths from list-valued raw input fields such as ``locations``."""
+    if not isinstance(value, list):
+        return []
+    paths: list[str] = []
+    for item in value:
+        text = _non_empty_text(item)
+        if text is None and isinstance(item, dict):
+            text = _non_empty_text(item.get("path"))
+        if text is not None:
+            paths.append(text)
+    return paths
+
+
+def _extract_permission_paths(
+    path: str, raw_input: dict[str, object] | None
+) -> list[str]:
+    """Collect every target path carried by a permission request."""
+    candidates: list[str] = []
+    path_text = _non_empty_text(path)
+    if path_text is not None:
+        candidates.append(path_text)
+    if raw_input is not None:
+        for key in _RAW_INPUT_PATH_KEYS:
+            text = _non_empty_text(raw_input.get(key))
+            if text is not None:
+                candidates.append(text)
+        for key in _RAW_INPUT_PATH_LIST_KEYS:
+            candidates.extend(_raw_input_list_paths(raw_input.get(key)))
+    return list(dict.fromkeys(candidates))
+
+
+def _coerce_command(value: object) -> str | None:
+    """Return a command string from a string or argv-style string list."""
+    text = _non_empty_text(value)
+    if text is not None:
+        return text
+    if (
+        isinstance(value, list)
+        and value
+        and all(isinstance(item, str) for item in value)
+    ):
+        joined = shlex.join(value).strip()
+        return joined or None
+    return None
+
+
+def _extract_permission_commands(
+    command: str,
+    raw_input: dict[str, object] | None,
+    path: str,
+    title: str,
+    *,
+    kind: str,
+) -> list[str]:
+    """Collect every command candidate a permission request may execute."""
+    if kind not in _COMMAND_OPERATION_KINDS and kind not in _UNTYPED_PERMISSION_KINDS:
+        return []
+
+    candidates: list[str] = []
+    command_text = _non_empty_text(command)
+    if command_text is not None:
+        candidates.append(command_text)
+    if raw_input is not None:
+        for key in _RAW_INPUT_COMMAND_KEYS:
+            raw_command = _coerce_command(raw_input.get(key))
+            if raw_command is not None:
+                candidates.append(raw_command)
+    if kind in _COMMAND_OPERATION_KINDS:
+        path_text = _non_empty_text(path)
+        if path_text is not None:
+            candidates.append(path_text)
+    title_text = _non_empty_text(title)
+    if title_text is not None:
+        candidates.append(title_text)
+    return list(dict.fromkeys(candidates))
+
+
 def main(argv: list[str] | None = None) -> None:
     """CLI entrypoint invoked by acpterm permission hook."""
     parser = argparse.ArgumentParser(
@@ -1231,6 +1350,10 @@ def main(argv: list[str] | None = None) -> None:
     kind = os.environ.get("ACPTERM_PERMISSION_KIND", "").strip().lower()
     title = os.environ.get("ACPTERM_PERMISSION_TITLE", "").strip()
     path = os.environ.get("ACPTERM_PERMISSION_PATH", "").strip()
+    command = os.environ.get("ACPTERM_PERMISSION_COMMAND", "").strip()
+    raw_input = _parse_raw_input_json(
+        os.environ.get("ACPTERM_PERMISSION_RAW_INPUT", "")
+    )
     cwd = os.environ.get("ACPTERM_CWD", "").strip() or str(Path.cwd())
     res_dirs: list[str] = list(args.resources_dir)
     if not res_dirs:
@@ -1253,10 +1376,17 @@ def main(argv: list[str] | None = None) -> None:
 
     is_read = kind in ("read", "view")
 
-    # 1. Path containment check
-    if path:
+    # 1. Path containment check for every target path the request carries.
+    target_paths = _extract_permission_paths(path, raw_input)
+    if kind in _FILE_OPERATION_KINDS and not target_paths:
+        print(
+            f"[guardrails] DENIED: File operation '{kind}' has no resolvable target path",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    for candidate_path in target_paths:
         safe_path, path_reason = is_path_contained(
-            path,
+            candidate_path,
             cwd,
             allowed_paths=allowed_paths,
             blocked_paths=blocked_paths,
@@ -1270,11 +1400,9 @@ def main(argv: list[str] | None = None) -> None:
             print(f"[guardrails] DENIED: {path_reason}", file=sys.stderr)
             sys.exit(1)
 
-    # 2. Command safety check
-    if kind in ("execute", "command", "bash") or (not kind and title):
-        cmd_candidate = (
-            path if kind in ("execute", "command", "bash") and path else title
-        )
+    # 2. Command safety check for every command candidate the request carries.
+    commands = _extract_permission_commands(command, raw_input, path, title, kind=kind)
+    for cmd_candidate in commands:
         safe_cmd, cmd_reason = is_command_safe(
             cmd_candidate,
             custom_denied=custom_denied,

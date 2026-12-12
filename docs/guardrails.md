@@ -10,6 +10,8 @@ When `guardrails.enabled` is `true` (default), [`FactoryACPClient.start()`](../s
 
 ### Workspace Path Containment (`is_path_contained`)
 - **Workspace boundary:** Relative and symlinked paths are resolved against `ACPTERM_CWD`. Any path outside the active workspace (or worktree) is denied.
+- **Permission payload sources:** The hook reads `ACPTERM_PERMISSION_KIND`, `ACPTERM_PERMISSION_TITLE`, `ACPTERM_PERMISSION_PATH`, `ACPTERM_PERMISSION_COMMAND`, and `ACPTERM_PERMISSION_RAW_INPUT`. For file operations (`read`, `view`, `edit`, `write`, `delete`, `move`), target paths are collected from `ACPTERM_PERMISSION_PATH` plus raw-input fields (`path`, `file_path`, `filePath`, `target_path`, `targetPath`, `source_path`, `sourcePath`, `destination_path`, `destinationPath`, `old_path`, `new_path`, `oldPath`, `newPath`) and from `paths`, `files`, and `locations` list entries. Every extracted path is containment-checked.
+- **Fail closed on missing file targets:** A file operation with no resolvable target path—empty or missing path fields, invalid raw-input JSON, or a non-object payload—is denied with exit code `1` instead of being approved.
 - **Generated lockfiles:** Reads of `uv.lock`, `poetry.lock`, `package-lock.json`, `pnpm-lock.yaml`, `yarn.lock`, and `Cargo.lock` are denied with a pointer to the corresponding manifest (`pyproject.toml`, `package.json`, or `Cargo.toml`). Package managers may still create or update lockfiles.
 - **Noisy cache/vendor directories:** Reads inside `node_modules`, `__pycache__`, `.pytest_cache`, `.ruff_cache`, `.mypy_cache`, `.ty_cache`, `.tox`, `.nox`, and `.git/objects` are denied. Detection uses workspace-relative path components, so a workspace whose parent directory happens to be named `node_modules` is not affected.
 - **`.venv` stays readable by default:** Agents may inspect `.venv/pyvenv.cfg` and installed sources under `.venv/lib/.../site-packages`. Add `.venv` to `blocked_paths` to opt into blocking it.
@@ -20,7 +22,7 @@ When `guardrails.enabled` is `true` (default), [`FactoryACPClient.start()`](../s
 - **Read-only run artifact access for `retro` (`--allow-runs --runs-dir`):** The `retro` stage may read transcripts and artifacts inside the resolved `runs_dir`, while writes to an external `runs_dir` stay denied (a workspace-internal custom `runs_dir` is governed by normal workspace containment and `retro`'s `read_only` stage mode). The `runs_dir` is not added to `allowed_paths`, so it never grants external write access.
 
 ### Command & Sensitive Path Filtering (`is_command_safe`)
-For `execute` / `command` / `bash` requests, commands are checked against:
+For `execute` / `command` / `bash` and untyped (`""` / `unknown`) requests, every non-empty candidate from `ACPTERM_PERMISSION_COMMAND`, raw-input `command` / `cmd` (a string or an argv string list joined with `shlex.join`), `ACPTERM_PERMISSION_PATH` (command kinds only), and `ACPTERM_PERMISSION_TITLE` is checked, so a benign title or path cannot mask a dangerous command. Commands are checked against:
 
 - **Built-in dangerous command patterns (`DANGEROUS_COMMAND_PATTERNS`):**
   - Privilege escalation: `sudo`, `su`, `doas`
