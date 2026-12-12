@@ -1,6 +1,6 @@
 # ADR-0001: Opt-in Read-Only `execute` Hook Delegation Over OS-Sandbox Reliance
 
-- **Status:** Accepted
+- **Status:** Superseded by [ADR-0002](0002-no-userspace-read-only-shell-allowlist.md)
 - **Date:** 2026-12-10
 
 ## Context

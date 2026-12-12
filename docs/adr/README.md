@@ -6,7 +6,8 @@ This directory records significant architectural, protocol, and security-boundar
 
 | ADR | Title | Status | Date |
 | :--- | :--- | :--- | :--- |
-| [0001](0001-read-only-execute-hook-delegation.md) | Opt-in Read-Only `execute` Hook Delegation Over OS-Sandbox Reliance | Accepted | 2026-12-10 |
+| [0001](0001-read-only-execute-hook-delegation.md) | Opt-in Read-Only `execute` Hook Delegation Over OS-Sandbox Reliance | Superseded | 2026-12-10 |
+| [0002](0002-no-userspace-read-only-shell-allowlist.md) | Drop Userspace Read-Only Shell Allowlist in `factory-guardrails` | Accepted | 2026-12-12 |
 
 ## Adding an ADR
 
