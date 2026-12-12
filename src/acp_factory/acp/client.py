@@ -270,6 +270,7 @@ class FactoryACPClient:
             transcript_recorder=self.tracker.recorder,
             permission_hooks=hooks,
             additional_directories=self.additional_directories or None,
+            enable_elicitation=False,
         )
 
         spec = SpawnSpec(
