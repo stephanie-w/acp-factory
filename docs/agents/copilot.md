@@ -16,9 +16,9 @@ This guide covers running `acp-factory` with **GitHub Copilot CLI** (`copilot --
 
 ## 2. `acpterm` Configuration (`~/.acpterm/config.json`)
 
-Copilot is a **strict ACP agent**: it sends `session/request_permission(kind="execute")` for every shell command. In `read_only = true` stages, `acpterm` hard-denies all non-`"read"` permission requests before hooks run, blocking `git diff`, `rg`, `fd`, `jq`, `pytest`, and `python` probes.
+Copilot CLI (`1.0.125+`) automatically permits safe read-only workspace commands (`git status`, `git diff`, `rg`) without sending `session/request_permission`, while still requesting permission for `uv`/`python`/`pytest`, mutating commands (`git push`), and out-of-workspace file reads. In `read_only = true` stages, `acpterm` hard-denies all non-`"read"` permission requests before hooks run—so `triage`, `spec`, `refactor-plan`, and `retro` work with `read_only = true`, whereas `review` stages that run `pytest`/`python` verification probes need `read_only = false`.
 
-The **recommended** setup (see [ADR-0002](../adr/0002-no-userspace-read-only-shell-allowlist.md)) is a **single plain alias** in `~/.acpterm/config.json` paired with `read_only = false` and `[guardrails] enabled = true` on Copilot stages:
+The **recommended** setup (see [ADR-0002](../adr/0002-no-userspace-read-only-shell-allowlist.md)) is a **single plain alias** in `~/.acpterm/config.json` paired with `[guardrails] enabled = true`:
 
 ```json
 {
@@ -32,31 +32,29 @@ The **recommended** setup (see [ADR-0002](../adr/0002-no-userspace-read-only-she
 > [!CAUTION]
 > **Do NOT add `--allow-tool 'shell'` or `--allow-tool 'write'` to the `copilot` entry.**
 >
-> Any command matched by `--allow-tool` is auto-approved internally by Copilot **without** sending ACP `session/request_permission`, which bypasses `acp-factory`'s `factory-guardrails` permission hook (`git push`, `rm -rf`, `.env` reads, etc.). Keep `copilot` as plain `copilot --acp` so `factory-guardrails` evaluates every call.
+> Any command matched by `--allow-tool` is auto-approved internally by Copilot **without** sending ACP `session/request_permission`, which bypasses `acp-factory`'s `factory-guardrails` permission hook (`git push`, `rm -rf`, `.env` reads, etc.). Keep `copilot` as plain `copilot --acp` so `factory-guardrails` evaluates every permissioned call.
 
-*(Optional legacy alternative: if you specifically need `read_only = true` with Copilot without `--sandbox`, you can define a second narrow `copilot-ro` alias with per-command `--allow-tool 'shell(git diff:*)'` patterns, keeping in mind that `--allow-tool` bypasses `factory-guardrails` and blocks `python`/`pytest` verification probes.)*
+*(Older Copilot CLI builds that prompted for `git diff`/`rg` required either `read_only = false` + `factory-guardrails` on all stages or a legacy `copilot-ro` `--allow-tool` alias; on `1.0.125+`, no `copilot-ro` alias is needed.)*
 
 ---
 
 ## 3. Sandbox Mode & Guardrails
 
 - **Keep `[guardrails] enabled = true` in `.factory/config.toml`.** Even if you enable Copilot's OS-level `--sandbox`, `acp-factory`'s guardrails enforce workflow and token-economy policies that an OS sandbox does not know about (`git push` blocking, run-artifact isolation outside `retro`, lockfile/cache dump blocking, `.env` / env-dump filtering, and `rg`/`fd` redirection).
-- **Optional `--sandbox` (defense-in-depth):** Because `acp-factory`'s guardrails operate at the ACP permission layer rather than the OS kernel layer, Copilot's `--sandbox` can be layered on top if your host supports it (e.g. Linux with Bubblewrap/`slirp4netns`). Before enabling it permanently, verify on your host that:
-  1. Your Copilot CLI version honours `--sandbox` alongside `--acp`.
-  2. Git worktrees work inside the sandbox (`.worktrees/issue-<id>` requires write access to the main repository's `.git/worktrees/`).
-  3. External `resource_dirs`, bundled skills, `runs_dir` (for `retro`), and package manager caches (`uv`) remain readable.
-- **Why `read_only = false` + `factory-guardrails` is the recommended Copilot mode (see [ADR-0002](../adr/0002-no-userspace-read-only-shell-allowlist.md)):**
-  - Every shell command still passes through `factory-guardrails` (nothing is bypassed by `--allow-tool`).
-  - `acp-factory` keeps report-only prompt framing for non-mutating stages (`triage`, `spec`, `review`, `retro`, `refactor-plan`, `refactor-review`), and `review` still enforces the clean-worktree / `HEAD` SHA integrity check before publication.
-  - Reviewers can run `pytest` / `python` verification probes just like `opencode`.
-  - **Trade-off:** `fs/write_text_file` remains enabled inside the workspace (bounded by `factory-guardrails` containment and `review`'s integrity check), and `branch_concurrency > 1` is disallowed when `read_only = false`.
+- **Optional `--sandbox` (defense-in-depth):** Because `acp-factory`'s guardrails operate at the ACP permission layer rather than the OS kernel layer, Copilot's `--sandbox` can be layered on top if your host supports it. Verified on Copilot CLI `1.0.125`: `--sandbox` **is honored alongside `--acp`**, and on Linux Bubblewrap (`bwrap`) requires **`slirp4netns`** (plus `iproute2`, `iptables`, `nf_conntrack`, `/dev/net/tun`, and unprivileged user/network namespaces) for sandbox networking—if `slirp4netns` is missing, sandboxed shell commands fail fast with exit code `1`. Before enabling `--sandbox` permanently, also verify on your host that:
+  1. Git worktrees work inside the sandbox (`.worktrees/issue-<id>` requires write access to the main repository's `.git/worktrees/`).
+  2. External `resource_dirs`, bundled skills, `runs_dir` (for `retro`), and package manager caches (`uv`) remain readable.
+- **Stage `read_only` split on Copilot `1.0.125+` (see [ADR-0002](../adr/0002-no-userspace-read-only-shell-allowlist.md)):**
+  - **`read_only = true`** works for `triage`, `spec`, `refactor-plan`, and `retro` because Copilot `1.0.125+` runs workspace reads and safe read-only shell commands (`git status`, `git diff`, `rg`) without prompting while `acpterm` disables `writeTextFile` and hard-denies `uv`/`python`/mutating shell calls.
+  - **`read_only = false` + `[guardrails] enabled = true`** is recommended for `build`, `refactor-apply`, and `review` / `refactor-review` (plus `[checks.security]`) so reviewers can run `pytest` / `python` / `uv` verification probes while `factory-guardrails` evaluates permissioned calls and `review` enforces the clean-worktree / `HEAD` SHA integrity check before publication.
+  - **Trade-off on `review` (`read_only = false`):** `fs/write_text_file` remains enabled inside the workspace (bounded by `factory-guardrails` containment and `review`'s integrity check), and `branch_concurrency > 1` is disallowed when `read_only = false`.
 
 ---
 
 ## 4. `acp-factory` Configuration (`.factory/config.toml`)
 
 Key adaptations compared to the default `opencode` template:
-1. **Use `agent = "copilot"` with `read_only = false` and `[guardrails] enabled = true`** on Copilot stages (including `[checks.security]`), so every shell command passes through `factory-guardrails` without `--allow-tool` bypasses and reviewers can run `pytest`/`python` verification probes.
+1. **Use `agent = "copilot"` with `[guardrails] enabled = true`**: keep `read_only = true` on non-probe planning/inspection stages (`triage`, `spec`, `refactor-plan`, `retro`) on Copilot `1.0.125+`, and set `read_only = false` on `build`, `refactor-apply`, and `review` / `refactor-review` (plus `[checks.security]`) so reviewers can run `pytest`/`python`/`uv` verification probes without `--allow-tool` bypasses.
 2. **Use unbranched `[stages.review]`:** Copilot CLI does not support ACP `session/fork` (only interactive `/fork`). Omit `[[stages.review.branches]]` and `branch_concurrency` so no prime turn is wasted, and attach `security` as a prompt check (`checks = ["validate-review", "security"]`).
 3. **Omit `opencode`/`agy`-specific fields:** Do not set `mode = "plan"`/`"build"` or non-Copilot model IDs.
 
@@ -77,7 +75,7 @@ keep_worktree_on_failure = true
 
 [stages.triage]
 agent = "copilot"
-read_only = false
+read_only = true
 persona = "agents/triage.agent.md"
 skills = ["issue-triage"]
 prompt = "prompts/triage.md"
@@ -85,7 +83,7 @@ checks = ["validate-triage"]
 
 [stages.spec]
 agent = "copilot"
-read_only = false
+read_only = true
 persona = "agents/architect.agent.md"
 skills = ["spec-writer"]
 prompt = "prompts/spec.md"
@@ -110,7 +108,7 @@ checks = ["validate-review", "security"]
 
 [stages.retro]
 agent = "copilot"
-read_only = false
+read_only = true
 persona = "agents/architect.agent.md"
 skills = ["retro"]
 prompt = "prompts/retro.md"
@@ -118,7 +116,7 @@ checks = []
 
 [stages.refactor-plan]
 agent = "copilot"
-read_only = false
+read_only = true
 revision_brief = true
 persona = "agents/architect.agent.md"
 skills = ["refactor-planner"]
@@ -183,11 +181,11 @@ max_turns = 7
 | Capability | Copilot `--acp` Behavior | Workaround / Notes |
 | :--- | :--- | :--- |
 | **`session/fork`** | Unsupported over ACP | Use unbranched `[stages.review]` + `[checks.security]` (if branches are configured, `acp-factory` falls back to fresh sessions and wastes the prime turn). |
-| **`mode` (`session/set_mode`)** | Does not use `opencode`'s `plan`/`build` IDs | Omit `mode`; rely on `read_only = false` + `[guardrails] enabled = true` (plus optional `--sandbox`). |
-| **`thought_level`** | Supported via ACP `category == "thought_level"` | Works with `[stages.*].thought_level` (older CLI builds may need `--effort <level>` in `~/.acpterm/config.json`). |
-| **`usage_update` cost** | Token counts reported on recent versions; USD cost is typically `0`/omitted | Rely on `max_tokens_per_run` and `max_turns` rather than `max_cost_usd` alone. |
-| **`additionalDirectories`** | Not guaranteed via ACP | If Copilot blocks reading external `resource_dirs` or bundled skills, add `--add-dir <path>` to your `~/.acpterm/config.json` command string. |
-| **`session/delete`** | Often absent | Degrades gracefully to a no-op on session shutdown. |
+| **`mode` (`session/set_mode`)** | Uses ACP mode URI (`https://agentclientprotocol.com/protocol/session-modes#agent`), not `opencode`'s `plan`/`build` IDs | Omit `mode`; rely on `read_only` + `[guardrails] enabled = true` (plus optional `--sandbox`). |
+| **`thought_level`** | Supported via ACP `category == "thought_level"` | Works with `[stages.*].thought_level` (older CLI builds may need `--reasoning-effort <level>` in `~/.acpterm/config.json`). |
+| **`usage_update` cost** | Reports full token & context-window counts (`inputTokens`, `outputTokens`, `thoughtTokens`, `cachedReadTokens`, `size`) on `1.0.125+`; USD cost is `0`/omitted | Rely on `max_tokens_per_run` and `max_turns` rather than `max_cost_usd` alone. |
+| **`additionalDirectories`** | Unsupported (`acpterm` logs a warning and ignores `--add-dir` paths) | If Copilot blocks reading external `resource_dirs` or bundled skills, add `--add-dir <path>` to your `~/.acpterm/config.json` command string. |
+| **`session/close` & `session/list`** | Supported on `1.0.125+` (`session/delete` absent) | Session listing and clean shutdown work via `session/close`. |
 
 ---
 

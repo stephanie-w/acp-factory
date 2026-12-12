@@ -11,7 +11,7 @@ Each guide below covers both **`~/.acpterm/config.json`** (host-level command re
 | Agent | Guide | `acpterm` Command | Read-Only Alias Needed? | `session/fork` (Parallel Review) | `mode` (`plan`/`build`) | `thought_level` |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 | **OpenCode** | [`opencode.md`](opencode.md) | `opencode acp` | No | Yes | Yes (`plan` / `build`) | Model/provider-dependent |
-| **GitHub Copilot** | [`copilot.md`](copilot.md) | `copilot --acp` | **Yes** (`copilot-ro`) | No (use unbranched review) | No (omit `mode`) | Yes (via `category`) |
+| **GitHub Copilot** | [`copilot.md`](copilot.md) | `copilot --acp` | No (`read_only = true` works on `1.0.125+`; use `read_only = false` + guardrails for review probes) | No (use unbranched review) | No (omit `mode`) | Yes (via `category`) |
 | **Antigravity (`agy`)** | [`agy.md`](agy.md) | `agy acp` | No | Fallback to fresh session | Yes (`plan` / `build`) | Yes (`low` / `medium` / `high`) |
 | **Kiro CLI** | [`kiro.md`](kiro.md) | `kiro-cli acp` | No | Fallback to fresh session | Agent-defined (omit by default) | Agent-defined |
 
@@ -28,8 +28,7 @@ Each guide below covers both **`~/.acpterm/config.json`** (host-level command re
     "opencode": "opencode acp",
     "agy": "agy acp",
     "kiro": "kiro-cli acp",
-    "copilot": "copilot --acp",
-    "copilot-ro": "copilot --acp --allow-tool 'shell(git diff:*)' --allow-tool 'shell(git log:*)' --allow-tool 'shell(git status:*)' --allow-tool 'shell(git show:*)' --allow-tool 'shell(rg:*)' --allow-tool 'shell(fd:*)' --allow-tool 'shell(jq:*)' --allow-tool 'shell(gh issue list:*)' --allow-tool 'shell(gh issue view:*)' --allow-tool 'shell(gh pr list:*)' --allow-tool 'shell(gh pr view:*)' --allow-tool 'shell(gh pr diff:*)'"
+    "copilot": "copilot --acp"
   }
 }
 ```
