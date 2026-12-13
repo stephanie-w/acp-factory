@@ -342,9 +342,7 @@ class FactoryACPClient:
             read_only=self.read_only,
             guardrails_enabled=self.guardrails.enabled,
             guardrail_evaluator=(
-                self._evaluate_guardrail_denial
-                if self.guardrails.enabled
-                else None
+                self._evaluate_guardrail_denial if self.guardrails.enabled else None
             ),
             strict_denials=self.strict_denials,
         )
@@ -359,16 +357,17 @@ class FactoryACPClient:
 
         return composed
 
-    def _evaluate_guardrail_denial(
-        self, event: PermissionEvent
-    ) -> GuardrailDecision:
+    def _evaluate_guardrail_denial(self, event: PermissionEvent) -> GuardrailDecision:
         """Re-evaluate a denied tool call against this client's guardrail policy."""
         from ..runner.guardrails import evaluate_permission_request
 
+        # ``acpterm`` resolves the hook's ``ACPTERM_PERMISSION_PATH`` from the
+        # first ACP location (then rawInput keys). Mirror that precedence here
+        # so in-process attribution cannot diverge from the hook's decision.
         return evaluate_permission_request(
             kind=event.kind,
             title=event.title,
-            locations=event.locations,
+            path=event.locations[0] if event.locations else "",
             raw_input=dict(event.raw_input),
             cwd=self.workspace,
             resource_dirs=self.resource_dirs,

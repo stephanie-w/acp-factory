@@ -1305,9 +1305,7 @@ def _evaluate_command_safety(
     if env_dump_reason:
         return GuardrailDecision(
             allowed=False,
-            reason=(
-                f"Command blocked by guardrail: {env_dump_reason} ('{cmd_str}')"
-            ),
+            reason=(f"Command blocked by guardrail: {env_dump_reason} ('{cmd_str}')"),
             category="env_secret",
         )
 

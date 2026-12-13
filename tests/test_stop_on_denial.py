@@ -12,6 +12,7 @@ from io import StringIO
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
+from unittest.mock import patch
 
 import pytest
 from rich.console import Console
@@ -33,7 +34,12 @@ from acp_factory.config import (
     GuardrailsConfig,
     RetryConfig,
 )
-from acp_factory.runner.guardrails import evaluate_permission_request
+from acp_factory.runner.guardrails import (
+    evaluate_permission_request,
+)
+from acp_factory.runner.guardrails import (
+    main as guardrails_main,
+)
 from acp_factory.runner.orchestrator import FactoryRunOutcome, run_factory
 from acp_factory.ui.display import FactoryDisplay
 
@@ -77,15 +83,19 @@ def _permission_response(request_id: int, result: dict[str, Any] | None) -> Any:
     return _frame("outgoing", message)
 
 
-def _tool_call_update(tool_call: dict[str, Any]) -> Any:
+def _session_update(session_update: str, update: dict[str, Any]) -> Any:
     return _frame(
         "incoming",
         {
             "jsonrpc": "2.0",
             "method": "session/update",
-            "params": {"update": {"sessionUpdate": "tool_call", **tool_call}},
+            "params": {"update": {"sessionUpdate": session_update, **update}},
         },
     )
+
+
+def _tool_call_update(tool_call: dict[str, Any]) -> Any:
+    return _session_update("tool_call", tool_call)
 
 
 _DENIAL_RESPONSES = [
@@ -438,7 +448,7 @@ async def test_client_does_not_cancel_on_allowed_permission(tmp_path: Path) -> N
 async def test_default_mode_installs_no_observer_and_does_not_cancel(
     tmp_path: Path,
 ) -> None:
-    """AC-4: stop_on_denial=False leaves streams unobserved and turns running."""
+    """Regression: stop_on_denial=False leaves streams unobserved and turns running."""
     agent = _BlockingAgent(_denial_frames(), block=False)
     spawner = _ObservingSpawner(agent)
     client = FactoryACPClient(
@@ -524,7 +534,7 @@ async def test_run_factory_halts_after_first_denial(tmp_path: Path) -> None:
 
 
 async def test_run_factory_default_keeps_retry_behavior(tmp_path: Path) -> None:
-    """AC-4: without the flag, denial frames do not stop the run or install hooks."""
+    """Regression: without the flag, denial frames do not stop the run or install hooks."""
     agent = _BlockingAgent(_denial_frames(), block=False)
     spawner = _ObservingSpawner(agent)
 
@@ -542,7 +552,7 @@ async def test_run_factory_default_keeps_retry_behavior(tmp_path: Path) -> None:
 
 
 def test_final_summary_renders_bracketed_failure_reason_literally() -> None:
-    """AC-3: bracketed rawInput JSON in the diagnostic cannot corrupt Rich markup."""
+    """Regression: bracketed rawInput JSON cannot corrupt Rich markup."""
     buffer = StringIO()
     display = FactoryDisplay(Console(file=buffer, width=200, highlight=False))
 
@@ -588,7 +598,7 @@ def test_cli_stop_on_denial_threads_flag_and_exits_nonzero(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """AC-4: both commands forward stop_on_denial and print the escaped diagnostic."""
+    """AC-5: both commands forward stop_on_denial and print the escaped diagnostic."""
     calls: list[dict[str, Any]] = []
 
     async def fake_stage(*_args: Any, **kwargs: Any) -> FactoryRunOutcome:
@@ -609,7 +619,7 @@ def test_cli_stop_on_denial_threads_flag_and_exits_nonzero(
 
 @pytest.mark.parametrize("command", ["run", "issue"])
 def test_cli_help_documents_stop_on_denial(command: str) -> None:
-    """AC-6: both commands advertise the new flag in --help."""
+    """AC-5: both commands advertise the flag in --help."""
     result = CliRunner().invoke(app, [command, "--help"])
 
     assert result.exit_code == 0
@@ -619,7 +629,7 @@ def test_cli_help_documents_stop_on_denial(command: str) -> None:
 def test_issue_cli_strips_terminal_control_sequences_from_diagnostic(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """AC-3: the issue failure line cannot inject ANSI/OSC control sequences."""
+    """AC-1: the issue failure line cannot inject ANSI/OSC control sequences."""
     outcome = _failure_outcome()
     outcome.failure_reason = (
         "Permission denied: \x1b]52;c;cHduZWQ=\x07 tool [red]edit[/red]"
@@ -649,7 +659,7 @@ def _guardrail_evaluator(tmp_path: Path, **overrides: Any) -> Any:
         params: dict[str, Any] = {
             "kind": event.kind,
             "title": event.title,
-            "locations": event.locations,
+            "path": event.locations[0] if event.locations else "",
             "raw_input": dict(event.raw_input),
             "cwd": tmp_path,
             "rg_available": True,
@@ -712,7 +722,7 @@ def test_read_only_source_attribution_and_fix_hint() -> None:
     assert "[guardrails] enabled = true" in text
 
 
-def test_read_only_read_denial_attributes_to_guardrails(tmp_path: Path) -> None:
+def test_guardrails_source_read_only_read_denial(tmp_path: Path) -> None:
     """AC-2: read calls under read_only route through guardrails, not acpterm."""
     blocked = tmp_path / "secret.txt"
     blocked.write_text("classified")
@@ -745,7 +755,36 @@ def test_read_only_read_denial_attributes_to_guardrails(tmp_path: Path) -> None:
     assert "blocked_paths" in text
 
 
-def test_guardrails_command_reason_is_redacted_in_diagnostic(
+def test_guardrails_source_writable_path_denial(tmp_path: Path) -> None:
+    """AC-2: a writable-stage path block is attributed to factory-guardrails."""
+    outside = tmp_path.parent / "outside.txt"
+    outside.write_text("secret")
+    observer, observed = _guarded_observer(tmp_path)
+
+    _deny(
+        observer,
+        1,
+        {
+            "toolCallId": "tc-outside",
+            "kind": "read",
+            "title": "Read outside.txt",
+            "rawInput": {"path": str(outside)},
+        },
+    )
+
+    assert len(observed) == 1
+    event = observed[0]
+    assert event.denial_source == "factory-guardrails"
+    assert event.denial_category == "outside_workspace"
+    assert event.is_nudge is False
+    text = format_permission_denial_diagnostic(
+        event, agent="opencode", read_only=False, guardrails_enabled=True
+    )
+    assert "source: factory-guardrails" in text
+    assert "allowed_paths" in text
+
+
+def test_guardrails_source_command_reason_is_redacted_in_diagnostic(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """AC-2: inline credentials in a guardrail reason never reach the diagnostic."""
@@ -773,6 +812,11 @@ def test_guardrails_command_reason_is_redacted_in_diagnostic(
     assert secret not in text
     assert "[REDACTED]" in text
     assert "denied_commands" in text
+    serialized = event.to_dict()
+    serialized_reason = serialized["denial_reason"]
+    assert isinstance(serialized_reason, str)
+    assert secret not in serialized_reason
+    assert "[REDACTED]" in serialized_reason
 
 
 @pytest.mark.parametrize(
@@ -831,3 +875,300 @@ def test_fix_hint_for_sources(source: str | None, fragment: str) -> None:
     hint = format_denial_fix_hint(event, read_only=True, guardrails_enabled=False)
 
     assert fragment in hint
+
+
+_GH_TOOL_CALL: dict[str, Any] = {
+    "toolCallId": "gh-1",
+    "kind": "execute",
+    "title": "gh pr create",
+    "rawInput": {"command": "gh pr create --title probe --body body"},
+}
+_GH_POLICY_LINE = "[acp-factory policy] Mutating 'gh' commands are disabled for agents."
+
+
+@pytest.mark.parametrize(
+    ("field", "payload"),
+    [
+        pytest.param(
+            "content",
+            [
+                {
+                    "type": "content",
+                    "content": {"type": "text", "text": f"error:\n{_GH_POLICY_LINE}\n"},
+                }
+            ],
+            id="content",
+        ),
+        pytest.param(
+            "rawOutput",
+            {"stderr": f"\x1b[31m{_GH_POLICY_LINE}\x1b[0m"},
+            id="raw-output",
+        ),
+    ],
+)
+@pytest.mark.parametrize("session_update", ["tool_call", "tool_call_update"])
+def test_gh_shim_policy_output_aborts_turn(
+    field: str, payload: Any, session_update: str
+) -> None:
+    """AC-3: gh shim policy output is attributed and aborts the active turn."""
+    observer = PermissionDenialObserver()
+    observed: list[PermissionEvent] = []
+    observer.set_denial_callback(observed.append)
+
+    observer(_session_update(session_update, {**_GH_TOOL_CALL, field: payload}))
+
+    assert len(observed) == 1
+    event = observed[0]
+    assert event.denial_source == "gh read-only shim"
+    assert event.denial_reason == _GH_POLICY_LINE
+    assert event.outcome == "denied"
+    assert event.is_nudge is False
+
+    text = format_permission_denial_diagnostic(
+        event, agent="opencode", read_only=False, guardrails_enabled=False
+    )
+    assert "source: gh read-only shim" in text
+    assert f"reason: {_GH_POLICY_LINE}" in text
+    assert "read-only gh shim" in text
+    assert "\x1b" not in text
+
+
+@pytest.mark.parametrize(
+    "tool_call",
+    [
+        pytest.param(
+            {
+                **_GH_TOOL_CALL,
+                "rawInput": {
+                    "command": 'gh pr list --search "[acp-factory policy] probe"'
+                },
+            },
+            id="marker-only-in-raw-input",
+        ),
+        pytest.param(
+            {
+                "toolCallId": "read-1",
+                "kind": "read",
+                "title": "Read notes.txt",
+                "rawInput": {"path": "notes.txt"},
+                "content": [
+                    {
+                        "type": "content",
+                        "content": {"type": "text", "text": _GH_POLICY_LINE},
+                    }
+                ],
+            },
+            id="non-gh-tool-output",
+        ),
+    ],
+)
+def test_policy_marker_requires_gh_tool_output(tool_call: dict[str, Any]) -> None:
+    """AC-3: agent-supplied commands and unrelated file content cannot self-trigger."""
+    observer = PermissionDenialObserver()
+    observed: list[PermissionEvent] = []
+    observer.set_denial_callback(observed.append)
+
+    observer(_tool_call_update(tool_call))
+
+    assert observed == []
+
+
+_NUDGE_TOOL_CALLS = [
+    pytest.param(
+        {
+            "toolCallId": "nudge-lock",
+            "kind": "read",
+            "title": "Read uv.lock",
+            "rawInput": {"path": "uv.lock"},
+        },
+        id="lockfile_redirect",
+    ),
+    pytest.param(
+        {
+            "toolCallId": "nudge-grep",
+            "kind": "execute",
+            "title": "Search recursively",
+            "rawInput": {"command": "grep -r foo ."},
+        },
+        id="grep_redirect",
+    ),
+    pytest.param(
+        {
+            "toolCallId": "nudge-find",
+            "kind": "execute",
+            "title": "Find Python files",
+            "rawInput": {"command": "find . -name '*.py'"},
+        },
+        id="find_redirect",
+    ),
+]
+
+
+@pytest.mark.parametrize("tool_call", _NUDGE_TOOL_CALLS)
+def test_nudge_exempt_by_default(tmp_path: Path, tool_call: dict[str, Any]) -> None:
+    """AC-4: intentional redirect nudges do not abort under default strictness."""
+    observer, observed = _guarded_observer(tmp_path)
+
+    _deny(observer, 1, tool_call)
+
+    assert observed == []
+
+
+def test_nudge_exempt_then_hard_denial_still_aborts(tmp_path: Path) -> None:
+    """AC-4: a hard denial after an exempted nudge still aborts immediately."""
+    blocked = tmp_path / "secret.txt"
+    blocked.write_text("classified")
+    observer, observed = _guarded_observer(tmp_path, blocked_paths=[str(blocked)])
+
+    _deny(
+        observer,
+        1,
+        {
+            "toolCallId": "nudge-lock",
+            "kind": "read",
+            "title": "Read uv.lock",
+            "rawInput": {"path": "uv.lock"},
+        },
+    )
+    assert observed == []
+
+    _deny(
+        observer,
+        2,
+        {
+            "toolCallId": "tc-hard",
+            "kind": "read",
+            "title": "Read secret.txt",
+            "rawInput": {"path": str(blocked)},
+        },
+    )
+    assert len(observed) == 1
+    assert observed[0].denial_category == "blocked_path"
+    assert observed[0].is_nudge is False
+
+
+@pytest.mark.parametrize("tool_call", _NUDGE_TOOL_CALLS)
+def test_strict_denials_aborts_on_nudges(
+    tmp_path: Path, tool_call: dict[str, Any]
+) -> None:
+    """AC-5: strict mode aborts on intentional redirect nudges."""
+    observer, observed = _guarded_observer(tmp_path, strict_denials=True)
+
+    _deny(observer, 1, tool_call)
+
+    assert len(observed) == 1
+    assert observed[0].is_nudge is True
+
+
+@pytest.mark.parametrize(
+    ("args", "patch_target"),
+    [
+        (["run", "do work", "--offline"], "acp_factory.cli.run_factory"),
+        (["issue", "42", "--offline"], "acp_factory.cli.run_issue_stage"),
+    ],
+)
+def test_cli_strict_denials_implies_stop_on_denial(
+    args: list[str],
+    patch_target: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """AC-5: --strict-denials forwards strict mode and implies fail-fast."""
+    calls: list[dict[str, Any]] = []
+
+    async def fake_stage(*_args: Any, **kwargs: Any) -> FactoryRunOutcome:
+        calls.append(kwargs)
+        return _failure_outcome()
+
+    monkeypatch.setattr(patch_target, fake_stage)
+
+    result = CliRunner().invoke(
+        app, [*args, "--workspace", str(tmp_path), "--strict-denials"]
+    )
+
+    assert result.exit_code == 1
+    assert calls[0]["strict_denials"] is True
+    assert calls[0]["stop_on_denial"] is True
+
+
+@pytest.mark.parametrize("command", ["run", "issue"])
+def test_cli_help_documents_strict_denials(command: str) -> None:
+    """AC-5: both commands advertise --strict-denials in --help."""
+    result = CliRunner().invoke(app, [command, "--help"])
+
+    assert result.exit_code == 0
+    assert "--strict-denials" in result.output
+
+
+def test_guardrail_hook_and_client_agree_on_locations_only_target(
+    tmp_path: Path,
+) -> None:
+    """AC-2: hook and in-process attribution agree on a locations-only target."""
+    inside = tmp_path / "allowed.txt"
+    inside.write_text("ok")
+    outside = tmp_path.parent / "outside.txt"
+    outside.write_text("secret")
+
+    client = FactoryACPClient(
+        workspace=tmp_path,
+        agent_config=AgentConfig(name="opencode"),
+        resource_dirs=[],
+        discover_apm_resources=False,
+        silent=True,
+        guardrails=GuardrailsConfig(enabled=True),
+    )
+    event = PermissionEvent(
+        request_id=1,
+        tool_call_id="tc-1",
+        kind="read",
+        title="Read allowed.txt",
+        locations=[str(inside), str(outside)],
+    )
+
+    decision = client._evaluate_guardrail_denial(event)
+    assert decision.allowed is True
+
+    env = {
+        "ACPTERM_PERMISSION_KIND": "read",
+        "ACPTERM_PERMISSION_PATH": str(inside),
+        "ACPTERM_CWD": str(tmp_path),
+    }
+    with patch.dict("os.environ", env, clear=True), pytest.raises(SystemExit) as exc:
+        guardrails_main([])
+    assert exc.value.code == 0
+
+
+async def test_client_cancels_turn_on_gh_shim_policy_output(tmp_path: Path) -> None:
+    """AC-3: a gh shim policy block cancels the in-flight turn like a denial."""
+    gh_frames = [
+        _session_update(
+            "tool_call",
+            {
+                **_GH_TOOL_CALL,
+                "content": [
+                    {
+                        "type": "content",
+                        "content": {"type": "text", "text": _GH_POLICY_LINE},
+                    }
+                ],
+            },
+        )
+    ]
+    agent = _BlockingAgent(gh_frames, block=True)
+    client = FactoryACPClient(
+        workspace=tmp_path,
+        agent_config=AgentConfig(name="opencode"),
+        resource_dirs=[],
+        discover_apm_resources=False,
+        silent=True,
+        spawner=cast(ProcessSpawner, _ObservingSpawner(agent)),
+        stop_on_denial=True,
+    )
+    await client.start()
+
+    result = await client.send_prompt("do work", timeout=5, cancel_grace_seconds=1)
+
+    assert result.permission_denial is not None
+    assert result.permission_denial.denial_source == "gh read-only shim"
+    assert result.stop_reason == "cancelled"
+    assert agent.cancel_calls == 1

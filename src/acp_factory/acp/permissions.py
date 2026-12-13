@@ -22,6 +22,11 @@ logger = logging.getLogger(__name__)
 
 RAW_INPUT_DIAGNOSTIC_MAX_CHARS = 300
 _GH_POLICY_MARKER = "[acp-factory policy]"
+_GH_COMMAND_RE = re.compile(r"(?:^|[\s;&|(`])gh(?:\s|$)")
+_TERMINAL_ESCAPE_RE = re.compile(
+    r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)"
+)
+_CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]+")
 _DENY_OPTION_TOKENS: tuple[str, ...] = ("reject", "deny", "block")
 _DENIED_OUTCOMES: frozenset[str] = frozenset({"denied", "cancelled"})
 _REDACTED = "[REDACTED]"
@@ -88,7 +93,9 @@ class PermissionEvent:
         if self.denial_source is not None:
             data["denial_source"] = self.denial_source
             data["denial_reason"] = (
-                redact_secrets(self.denial_reason) if self.denial_reason else None
+                _redact_inline_secrets(redact_secrets(self.denial_reason))
+                if self.denial_reason
+                else None
             )
             data["is_nudge"] = self.is_nudge
         return data
@@ -355,6 +362,10 @@ class PermissionDenialObserver:
 
         # ``rawInput`` is intentionally excluded: command text mentioning the
         # policy marker is agent-supplied and must not self-trigger a denial.
+        # Restrict detection to ``gh`` tool calls so ordinary file content that
+        # happens to contain the marker cannot abort the turn.
+        if not _is_gh_tool_call(cached):
+            return
         policy_line = _find_policy_line(update.get("content")) or _find_policy_line(
             update.get("rawOutput")
         )
@@ -385,6 +396,15 @@ class PermissionDenialObserver:
             logger.debug("Permission denial callback failed: %s", exc)
 
 
+def _is_gh_tool_call(metadata: _ToolCallMetadata) -> bool:
+    """Return whether cached tool-call metadata describes a ``gh`` invocation."""
+    command = metadata.raw_input.get("command")
+    if isinstance(command, str) and _GH_COMMAND_RE.search(command):
+        return True
+    title = metadata.title.strip().lower()
+    return title == "gh" or title.startswith("gh ") or " gh " in f" {title} "
+
+
 def _iter_text_values(value: Any) -> Iterator[str]:
     """Yield every string nested in a JSON-like tool-call payload."""
     if isinstance(value, str):
@@ -399,13 +419,18 @@ def _iter_text_values(value: Any) -> Iterator[str]:
             yield from _iter_text_values(inner)
 
 
+def _strip_terminal_escapes(text: str) -> str:
+    """Remove ANSI escape sequences and C0/C1 control characters."""
+    return _CONTROL_CHARS_RE.sub("", _TERMINAL_ESCAPE_RE.sub("", text))
+
+
 def _find_policy_line(value: Any) -> str | None:
     """Return the ``[acp-factory policy]`` line embedded in *value*, if any."""
     for text in _iter_text_values(value):
         for line in text.splitlines():
             marker_index = line.find(_GH_POLICY_MARKER)
             if marker_index != -1:
-                return line[marker_index:].strip()
+                return _strip_terminal_escapes(line[marker_index:]).strip()
     return None
 
 
