@@ -91,6 +91,7 @@ class FactoryACPClient:
         thought_max_chars: int | None = None,
         fork_from: str | None = None,
         spawner: ProcessSpawner | None = None,
+        stream_observer: Callable[[Any], None] | None = None,
     ) -> None:
         self.workspace = workspace.resolve()
         self.config_dir = config_dir.resolve() if config_dir else self.workspace
@@ -123,6 +124,7 @@ class FactoryACPClient:
         self.fork_from: str | None = fork_from
         self.forked: bool = False
         self.spawner = spawner or AcptermProcessSpawner()
+        self.stream_observer = stream_observer
         self.applied_thought_level: str | None = None
 
         effective_discover = (
@@ -285,6 +287,7 @@ class FactoryACPClient:
             model_override=self.agent_config.model,
             mode_override=self.agent_config.mode,
             timeout=self.agent_config.timeout,
+            stream_observer=self.stream_observer,
         )
 
         try:

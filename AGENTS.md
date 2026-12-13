@@ -115,10 +115,11 @@ Before signaling completion, verify:
 
 ## 9. Project Architecture & Navigation Pointers
 
-`acp-factory` is a pure multi-stage software engineering orchestrator built on `acpterm` (Agent Client Protocol). Stage personas (`agents/*.agent.md`), prompts (`prompts/*.md`), and skills (`skills/*/SKILL.md`) live externally in the `coding-ai-resources` catalog (configured via `resources_dir` or `FACTORY_RESOURCES_DIR`).
+`acp-factory` is a pure multi-stage software engineering orchestrator built on `acpterm` (Agent Client Protocol). Default stage personas (`agents/*.agent.md`), prompts (`prompts/*.md`), and skills (`skills/*/SKILL.md`) are bundled under `src/acp_factory/resources/` (and can be overridden or extended via `resource_dirs` / `resources_dir` or `FACTORY_RESOURCES_DIR`).
 
 ### Codebase Map (`src/acp_factory/`)
-- `cli.py`: Typer CLI entrypoints (`run`, `issue`, `next`, `review`, `status`, `init`).
+- `cli.py`: Typer CLI entrypoints (`run`, `issue`, `next`, `review`, `status`, `init`, `audit`, `history`, `inspect`, `stats`).
+- `audit.py`: Zero-token ACP capability, alias/env/config/stage audit engine, `--check-pre`, and opt-in `--live` guardrail/read-only probes.
 - `config.py`: `FactoryConfig`, `StageConfig`, `CheckConfig`, `FleetConfig`, and `resolve_resources_dir`.
 - `env.py`: Workspace subprocess environment isolation (`build_workspace_env`), sensitive-env detection, bot identity, ripgrep config, and read-only `gh` shim.
 - `repo.py`: Stdlib-only repository-root detection (`resolve_main_repo_root`) with `.git` fast path, `git rev-parse` common-dir resolution, and linked-worktree `gitdir:` fallback.
@@ -147,7 +148,7 @@ Before signaling completion, verify:
 
 ### Check & Validator Wiring
 - Stage check commands: `.factory/config.toml` `[checks.<name>]` vs bundled defaults in `src/acp_factory/cli.py`.
-- Validator scripts live externally in `$FACTORY_SKILLS_DIR/<skill>/scripts/validate_*.py` (e.g. `issue-triage/scripts/validate_triage.py`).
+- Validator scripts live in `$FACTORY_SKILLS_DIR/<skill>/scripts/validate_*.py` (bundled under `src/acp_factory/resources/skills/<skill>/scripts/`, e.g. `issue-triage/scripts/validate_triage.py`).
 - `justfile` recipes (`just test`, `just test-fast`, `just fix`, `just typecheck`) vs `[checks.*]` — note `[checks.test]` runs `pytest -m 'not slow'`.
 - `<runs-dir>/latest/` is a symlink pointing to the most recent run directory for every completed non-dry-run stage (use `<runs-dir>/latest/attempt-1/transcript.summary.json` directly with `jq`).
 - `<runs-dir>/latest-report-issue-<n>.md` / `latest-report-branch-<slug>.md` and `latest-build-notes-issue-<n>.md` / `latest-build-notes-branch-<slug>.md` are scoped stage pointers (symlinks with a plain-copy fallback); unscoped `latest-*.md` is written only when neither issue nor branch is known. Standalone `acp-factory review` injects prior build notes only when the build run's recorded `branch` (and `head_sha` when both are present) matches, preventing stale-note leakage.
