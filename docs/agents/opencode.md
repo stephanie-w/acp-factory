@@ -28,21 +28,12 @@
 No separate read-only alias is required: OpenCode runs read-only inspection commands (`git diff`, `git log`, `rg`, `fd`) without tripping `acpterm`'s `read_only = true` shell gate, while `acpterm` still disables `fs/write_text_file` at the ACP handshake.
 
 > [!IMPORTANT]
-> **Routing tool permissions through `factory-guardrails`:** When no OpenCode config exists, OpenCode's built-in defaults auto-allow `bash` and `read` locally without sending ACP `session/request_permission`, which bypasses `factory-guardrails` and `read_only = true` shell checks. To enforce ACP permissions **only** for `acp-factory` without affecting your interactive `opencode` CLI sessions, save a dedicated `~/.config/opencode/factory.json`:
+> **Routing tool permissions through `factory-guardrails`:** When no OpenCode config exists, OpenCode's built-in defaults auto-allow `bash` and `read` locally without sending ACP `session/request_permission`, which bypasses `factory-guardrails`. To enforce ACP permissions **only** for `acp-factory` without affecting your interactive `opencode` CLI sessions, save a dedicated `~/.config/opencode/factory.json`:
 > ```json
 > {
 >   "$schema": "https://opencode.ai/config.json",
 >   "permission": {
->     "*": "ask",
->     "read": "ask",
->     "external_directory": "ask",
->     "bash": {
->       "*": "ask",
->       "git status*": "allow",
->       "git diff*": "allow",
->       "git log*": "allow",
->       "rg *": "allow"
->     }
+>     "*": "ask"
 >   }
 > }
 > ```
@@ -54,6 +45,7 @@ No separate read-only alias is required: OpenCode runs read-only inspection comm
 >   }
 > }
 > ```
+> With `OPENCODE_CONFIG` set to `{"permission": {"*": "ask"}}`, use `read_only = false` + `[guardrails] enabled = true` on stages that run shell commands (`triage`, `review`, `retro`, `refactor-review`) so `factory-guardrails` evaluates every command without maintaining a shell allowlist (ADR-0002). Review stages (`review`, `refactor-review`) default to `require_clean_worktree = true`, which automatically passes `--deny-writes` to `factory-guardrails` and allows `branch_concurrency = 2` (parallel forked review branches).
 > *(Or pass `OPENCODE_CONFIG_CONTENT='...'` if you also want it to override any repo-local `./opencode.json`.)* Verify enforcement with `acp-factory audit --agent opencode --live`.
 
 ---

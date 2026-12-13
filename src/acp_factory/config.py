@@ -1197,8 +1197,11 @@ def _validate_branch_concurrency(config: FactoryConfig) -> None:
     """Reject invalid branch concurrency or concurrent writes to a shared worktree.
 
     ``branch_concurrency`` must be a real integer >= 1. Values greater than 1 are
-    only safe when every branch agent is read-only, because branches share the
-    stage worktree and would otherwise race on file writes.
+    permitted when every branch agent is read-only or when the active stage
+    enforces ``require_clean_worktree = true`` (which passes ``--deny-writes``
+    to ``factory-guardrails`` to block ACP file-write kinds while intentionally
+    omitting userspace shell-write filtering per ADR-0002, relying on
+    ``mode = "plan"`` and the post-run clean-worktree/HEAD integrity check).
     """
     concurrency = config.branch_concurrency
     if isinstance(concurrency, bool) or not isinstance(concurrency, int):
@@ -1209,13 +1212,17 @@ def _validate_branch_concurrency(config: FactoryConfig) -> None:
         raise ValueError(
             f"branch_concurrency must be an integer >= 1, got {concurrency!r}."
         )
-    if concurrency > 1 and not config.agent.read_only:
+    clean_worktree = config.stage_capabilities(
+        config.active_stage
+    ).require_clean_worktree
+    if concurrency > 1 and not config.agent.read_only and not clean_worktree:
         stage_hint = (
             f" for stage '{config.active_stage}'" if config.active_stage else ""
         )
         raise ValueError(
-            f"branch_concurrency > 1{stage_hint} requires read_only=True for every "
-            "branch agent; the resolved agent is writable (read_only=False)."
+            f"branch_concurrency > 1{stage_hint} requires read_only=True or "
+            "require_clean_worktree=True; the resolved agent is writable "
+            "(read_only=False) without clean-worktree enforcement."
         )
 
 

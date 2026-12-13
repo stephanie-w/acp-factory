@@ -357,6 +357,12 @@ async def _run_session_loop(
 
     try:
         async with contextlib.AsyncExitStack() as local_stack:
+            stage_caps = (
+                config.stage_capabilities(config.active_stage)
+                if config.active_stage
+                else None
+            )
+            deny_writes = bool(stage_caps and stage_caps.require_clean_worktree)
             client_stack = exit_stack if exit_stack is not None else local_stack
             acp_client = await client_stack.enter_async_context(
                 FactoryACPClient(
@@ -370,6 +376,7 @@ async def _run_session_loop(
                     runs_dir=config.resolve_runs_dir(active_cwd),
                     deny_runs=bool(config.active_stage and not is_retro),
                     allow_runs=is_retro,
+                    deny_writes=deny_writes,
                     verbose=verbose,
                     silent=ui.quiet,
                     extra_env=session_env or None,
@@ -391,11 +398,6 @@ async def _run_session_loop(
                 session_task = task
             else:
                 session_task = task(forked)
-            stage_caps = (
-                config.stage_capabilities(config.active_stage)
-                if config.active_stage
-                else None
-            )
             report_only = effective_read_only or (
                 stage_caps is not None
                 and (stage_caps.require_clean_worktree or not stage_caps.worktree)
@@ -838,15 +840,20 @@ def _assemble_branch_results(
 
 
 def _resolve_branch_concurrency(config: FactoryConfig) -> int:
-    """Return a safe branch concurrency, falling back when a branch can write.
+    """Return a safe branch concurrency, falling back for mutating stages.
 
-    Config validation normally rejects concurrent branches unless the resolved
-    agent is read-only; this re-checks every resolved branch as defense in depth
-    against validation bypass (mutation or ``model_construct``).
+    Config validation rejects concurrent branches unless the resolved agent is
+    read-only or the active stage enforces ``require_clean_worktree`` (per
+    ADR-0002, clean-worktree stages pair ``--deny-writes`` for ACP file-write
+    kinds with post-run clean-worktree/HEAD integrity checks rather than a
+    userspace shell allowlist). This re-checks every resolved branch as defense
+    in depth against validation bypass (mutation or ``model_construct``).
     """
     requested = config.branch_concurrency
     if requested <= 1:
         return 1
+    if config.stage_capabilities(config.active_stage).require_clean_worktree:
+        return requested
     writable = [
         branch.name
         for branch in config.branches
@@ -854,8 +861,9 @@ def _resolve_branch_concurrency(config: FactoryConfig) -> int:
     ]
     if writable:
         logger.warning(
-            "branch_concurrency=%d requires read-only branch agents; writable "
-            "branch(es) %s detected, falling back to sequential execution.",
+            "branch_concurrency=%d requires read-only branch agents or "
+            "require_clean_worktree=True; writable branch(es) %s detected, "
+            "falling back to sequential execution.",
             requested,
             ", ".join(writable),
         )

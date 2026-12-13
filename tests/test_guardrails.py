@@ -1707,3 +1707,53 @@ async def test_tool_call_update_permission_guardrails(tmp_path: Path) -> None:
         "session", dangerous_execute, options
     )
     assert denied_execute.outcome.outcome == "cancelled"
+
+
+@pytest.mark.parametrize("kind", ["edit", "write", "delete", "move"])
+def test_guardrails_deny_writes_blocks_mutating_file_kinds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    """--deny-writes blocks mutating file kinds even for workspace-contained paths."""
+    target = tmp_path / "src.py"
+    target.write_text("ok", encoding="utf-8")
+    monkeypatch.setenv("ACPTERM_CWD", str(tmp_path))
+    monkeypatch.setenv("ACPTERM_PERMISSION_KIND", kind)
+    monkeypatch.setenv("ACPTERM_PERMISSION_PATH", str(target))
+    monkeypatch.setenv("ACPTERM_PERMISSION_COMMAND", "")
+    monkeypatch.setenv("ACPTERM_PERMISSION_TITLE", f"{kind} file")
+    monkeypatch.setenv(
+        "ACPTERM_PERMISSION_RAW_INPUT", json.dumps({"path": str(target)})
+    )
+
+    with pytest.raises(SystemExit) as exc:
+        guardrails_main(["--deny-writes"])
+    assert exc.value.code == 1
+
+
+@pytest.mark.parametrize(
+    ("kind", "command"),
+    [
+        ("read", ""),
+        ("search", ""),
+        ("execute", "git diff --stat"),
+    ],
+)
+def test_guardrails_deny_writes_allows_read_search_and_safe_execute(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str, command: str
+) -> None:
+    """--deny-writes keeps read, search, and safe execute working."""
+    target = tmp_path / "src.py"
+    target.write_text("ok", encoding="utf-8")
+    monkeypatch.setenv("ACPTERM_CWD", str(tmp_path))
+    monkeypatch.setenv("ACPTERM_PERMISSION_KIND", kind)
+    monkeypatch.setenv("ACPTERM_PERMISSION_PATH", str(target) if not command else "")
+    monkeypatch.setenv("ACPTERM_PERMISSION_COMMAND", command)
+    monkeypatch.setenv("ACPTERM_PERMISSION_TITLE", command or "read file")
+    monkeypatch.setenv(
+        "ACPTERM_PERMISSION_RAW_INPUT",
+        json.dumps({"command": command} if command else {"path": str(target)}),
+    )
+
+    with pytest.raises(SystemExit) as exc:
+        guardrails_main(["--deny-writes"])
+    assert exc.value.code == 0

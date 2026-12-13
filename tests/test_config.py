@@ -2025,8 +2025,27 @@ def test_with_overrides_preserves_and_applies_branch_concurrency() -> None:
     )
     with pytest.raises(ValueError, match=r"branch_concurrency.*read_only"):
         writable.with_overrides(branch_concurrency=2)
+    # Built-in review stage enforces require_clean_worktree=True, so
+    # read_only=False with branch_concurrency=2 is permitted.
+    assert cfg.with_overrides(stage="review", read_only=False).branch_concurrency == 2
+    # A stage without require_clean_worktree still rejects read_only=False + concurrency > 1.
+    custom = FactoryConfig(
+        stages={
+            "custom": StageConfig(
+                read_only=True, require_clean_worktree=False, branch_concurrency=2
+            )
+        }
+    )
     with pytest.raises(ValueError, match=r"branch_concurrency.*read_only"):
-        cfg.with_overrides(stage="review", read_only=False)
+        custom.with_overrides(stage="custom", read_only=False)
+    clean_custom = FactoryConfig(
+        stages={
+            "clean-custom": StageConfig(
+                read_only=False, require_clean_worktree=True, branch_concurrency=2
+            )
+        }
+    )
+    assert clean_custom.resolve_stage("clean-custom").branch_concurrency == 2
 
 
 def test_merge_agent_config_does_not_mutate_base() -> None:
