@@ -22,6 +22,7 @@ from acp_factory.acp.events import (
     _safe_json_value,
     _truncate_text,
 )
+from acp_factory.acp.spawn import SpawnHandshake
 from acp_factory.config import (
     AgentConfig,
     CheckConfig,
@@ -34,7 +35,11 @@ from acp_factory.history import IssueLifecycleSummary, StageLifecycleStats
 from acp_factory.runner import RunArtifactStore, RunMetadata
 from acp_factory.runner.artifacts import detect_used_skills
 from acp_factory.runner.loop import run_branch_review, run_issue_stage
-from acp_factory.runner.orchestrator import FactoryRunOutcome, run_factory
+from acp_factory.runner.orchestrator import (
+    FactoryRunOutcome,
+    _format_session_title,
+    run_factory,
+)
 from acp_factory.task import TaskContext
 from acp_factory.ui.display import FactoryDisplay
 from acp_factory.verdict import StageVerdict
@@ -532,6 +537,244 @@ async def test_run_factory_persists_session_title(
     data = json.loads((outcome.run_dir / "run.json").read_text(encoding="utf-8"))
     assert data["session_id"] == "ses_deadbeef"
     assert data["session_title"] == expected
+
+
+class _TitleSpawner:
+    """Minimal spawner returning a fixed agent so `start()` can be exercised."""
+
+    def __init__(self, agent: Any) -> None:
+        self.agent = agent
+        self.started = 0
+
+    def resolve_command(self, agent_cfg: AgentConfig) -> list[str]:
+        return ["fake-agent", agent_cfg.name]
+
+    def create_agent(self, **_kwargs: object) -> Any:
+        return self.agent
+
+    async def start(self, agent: Any, spec: object) -> SpawnHandshake:
+        _ = agent, spec
+        self.started += 1
+        return SpawnHandshake()
+
+
+@pytest.mark.parametrize(
+    ("session_name", "session_title", "expected_call"),
+    [
+        ("explicit-name", None, "explicit-name"),
+        (None, "  Selected title  ", "Selected title"),
+        ("explicit-name", "  ", None),
+        (None, "", None),
+        (None, None, None),
+    ],
+    ids=["explicit-name", "explicit-title", "blank-title", "empty-title", "synthetic"],
+)
+async def test_factory_acp_client_start_sets_session_title(
+    tmp_path: Path,
+    session_name: str | None,
+    session_title: str | None,
+    expected_call: str | None,
+) -> None:
+    """AC-1: `start()` sets a trimmed title once when one is resolvable."""
+    setter = AsyncMock(return_value=True)
+    agent = SimpleNamespace(session_id="ses_abc", set_session_title=setter)
+    spawner = _TitleSpawner(agent)
+    client = FactoryACPClient(
+        workspace=tmp_path,
+        agent_config=AgentConfig(discover_apm_resources=False),
+        session_name=session_name,
+        session_title=session_title,
+        spawner=cast(Any, spawner),
+    )
+
+    await client.start()
+
+    assert spawner.started == 1
+    if expected_call is None:
+        setter.assert_not_awaited()
+    else:
+        setter.assert_awaited_once_with(expected_call)
+
+
+@pytest.mark.parametrize(
+    ("title", "setter_result", "error"),
+    [
+        ("  Clean title  ", True, None),
+        ("Rejected title", False, None),
+        ("Exploding title", None, RuntimeError("session/set-title unsupported")),
+    ],
+    ids=["supported", "unsupported", "rpc-error"],
+)
+async def test_factory_acp_client_set_session_title(
+    tmp_path: Path, title: str, setter_result: bool | None, error: Exception | None
+) -> None:
+    """AC-2: supported setters trim/forward the title; failures degrade to False."""
+    setter = AsyncMock(return_value=setter_result, side_effect=error)
+    client = FactoryACPClient(
+        workspace=tmp_path, agent_config=AgentConfig(discover_apm_resources=False)
+    )
+    client._agent = cast(
+        Any, SimpleNamespace(session_id="ses_abc", set_session_title=setter)
+    )
+
+    assert await client.set_session_title(title) is (setter_result is True)
+    setter.assert_awaited_once_with(title.strip())
+
+
+@pytest.mark.parametrize(
+    ("agent", "title"),
+    [
+        (None, "Title"),
+        (SimpleNamespace(session_id=None, set_session_title=AsyncMock()), "Title"),
+        (SimpleNamespace(session_id="ses_abc"), "Title"),
+        (SimpleNamespace(session_id="ses_abc", set_session_title="nope"), "Title"),
+        (SimpleNamespace(session_id="ses_abc", set_session_title=AsyncMock()), "  "),
+        (SimpleNamespace(session_id="ses_abc", set_session_title=AsyncMock()), ""),
+    ],
+    ids=["unstarted", "no-session", "missing-setter", "non-callable", "blank", "empty"],
+)
+async def test_factory_acp_client_set_session_title_noop(
+    tmp_path: Path, agent: object | None, title: str
+) -> None:
+    """AC-2: unsupported agents and blank titles are rejected without an RPC call."""
+    client = FactoryACPClient(
+        workspace=tmp_path, agent_config=AgentConfig(discover_apm_resources=False)
+    )
+    if agent is not None:
+        client._agent = cast(Any, agent)
+
+    assert await client.set_session_title(title) is False
+    setter = getattr(agent, "set_session_title", None)
+    if isinstance(setter, AsyncMock):
+        setter.assert_not_awaited()
+
+
+async def test_start_without_title_support_keeps_list_title(tmp_path: Path) -> None:
+    """AC-2: unsupported title capability still completes and preserves `session/list`."""
+    from acp.schema import ListSessionsResponse, SessionInfo
+
+    list_sessions = AsyncMock(
+        return_value=ListSessionsResponse(
+            sessions=[
+                SessionInfo(sessionId="ses_abc", cwd=str(tmp_path), title="List Title")
+            ]
+        )
+    )
+    agent = SimpleNamespace(
+        session_id="ses_abc", _conn=SimpleNamespace(list_sessions=list_sessions)
+    )
+    client = FactoryACPClient(
+        workspace=tmp_path,
+        agent_config=AgentConfig(discover_apm_resources=False),
+        session_title="Requested title",
+        spawner=cast(Any, _TitleSpawner(agent)),
+    )
+
+    await client.start()
+
+    assert await client.get_session_title() == "List Title"
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "expected"),
+    [
+        ({"issue_number": 42, "stage": "spec"}, "issue-#42: spec"),
+        ({"issue_number": 42}, "issue-#42"),
+        ({"issue_number": 42, "stage": "   "}, "issue-#42"),
+        ({"stage": "review", "branch": "feat/my-branch"}, "review: feat/my-branch"),
+        ({"branch": "feat/my-branch"}, "feat/my-branch"),
+        ({"stage": "build"}, "build"),
+        (
+            {"issue_number": 42, "stage": "review", "stage_branch": "security"},
+            "issue-#42: review (security)",
+        ),
+        ({"stage_branch": "security"}, "security"),
+        ({"stage": "  ", "branch": "  ", "stage_branch": "  "}, None),
+        ({}, None),
+    ],
+    ids=[
+        "issue-stage",
+        "issue",
+        "blank-stage",
+        "stage-branch",
+        "branch",
+        "stage",
+        "issue-stage-branch",
+        "stage-branch-only",
+        "all-blank",
+        "none",
+    ],
+)
+def test_format_session_title(kwargs: dict[str, Any], expected: str | None) -> None:
+    """AC-3: titles stay concise across issue, branch, and configured stages."""
+    assert _format_session_title(**kwargs) == expected
+
+
+async def test_run_factory_passes_session_title(tmp_path: Path) -> None:
+    """AC-4: single, prime, and branched runs receive concise session titles."""
+    captured: list[dict[str, Any]] = []
+
+    class FakeClient:
+        def __init__(self, *args: object, **kwargs: Any) -> None:
+            _ = args
+            captured.append(kwargs)
+            self.session_id = f"ses_{len(captured)}"
+            self.tracker = AsyncMock()
+            self.tracker.history = []
+
+        async def __aenter__(self) -> FakeClient:
+            return self
+
+        async def __aexit__(self, *args: object) -> None:
+            _ = args
+
+        async def get_session_title(self) -> str | None:
+            return "Agent Title"
+
+        async def send_prompt(self, prompt: str, **kwargs: object) -> object:
+            _ = kwargs
+            return type(
+                "TurnResult",
+                (),
+                {
+                    "stop_reason": "end_turn",
+                    "summary": TurnSummary(
+                        prompt=prompt,
+                        response_text="done",
+                        thought_text="",
+                        stop_reason="end_turn",
+                        duration_seconds=0.01,
+                        tool_call_count=0,
+                    ),
+                },
+            )()
+
+    with patch("acp_factory.runner.orchestrator.FactoryACPClient", FakeClient):
+        single = await run_factory(
+            FactoryConfig(task="Run spec", active_stage="spec"),
+            tmp_path,
+            issue_number=42,
+        )
+        branch_config = FactoryConfig(
+            task="Run review",
+            active_stage="review",
+            branches=[StageBranchConfig(name="security", prompt="Audit security.")],
+        )
+        await run_factory(branch_config, tmp_path, issue_number=42)
+        await run_factory(branch_config, tmp_path, branch="feat/my-branch")
+
+    titles = [kwargs.get("session_title") for kwargs in captured]
+    assert titles == [
+        "issue-#42: spec",
+        "issue-#42: review",
+        "issue-#42: review (security)",
+        "review: feat/my-branch",
+        "review: feat/my-branch (security)",
+    ]
+    assert all("session_name" not in kwargs for kwargs in captured)
+    assert single.run_dir is not None
+    data = json.loads((single.run_dir / "run.json").read_text(encoding="utf-8"))
+    assert data["session_title"] == "Agent Title"
 
 
 def test_persist_run_artifacts_json(tmp_path: Path) -> None:

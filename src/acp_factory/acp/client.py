@@ -83,6 +83,7 @@ class FactoryACPClient:
         instructions: list[str] | None = None,
         discover_apm_resources: bool | None = None,
         session_name: str | None = None,
+        session_title: str | None = None,
         verbose: bool = False,
         silent: bool = False,
         read_only: bool | None = None,
@@ -118,6 +119,11 @@ class FactoryACPClient:
         )
         self.agent_config = agent_config
         self.session_name = session_name or f"factory-{uuid.uuid4().hex[:8]}"
+        self.session_title: str | None = (
+            (session_title.strip() or None)
+            if session_title is not None
+            else (session_name.strip() or None if session_name is not None else None)
+        )
         self.verbose = verbose
         self.silent = silent
         self.read_only = agent_config.read_only if read_only is None else read_only
@@ -237,6 +243,27 @@ class FactoryACPClient:
             return None
         return None
 
+    async def set_session_title(self, title: str) -> bool:
+        """Set the active session's human-readable title when the agent supports it.
+
+        Agents that do not advertise ``sessionCapabilities.title``, RPC/transport
+        failures, and unstarted clients degrade to False so startup never fails.
+        """
+        stripped = title.strip()
+        agent = self._agent
+        if not stripped or agent is None or self.session_id is None:
+            return False
+
+        setter = getattr(agent, "set_session_title", None)
+        if not callable(setter):
+            return False
+
+        try:
+            return bool(await setter(stripped))
+        except Exception as exc:  # Unsupported method or transport failure.
+            logger.debug("Could not set ACP session title: %s", exc)
+            return False
+
     async def start(
         self, *, load_existing: bool = False, fork_from: str | None = None
     ) -> None:
@@ -319,6 +346,9 @@ class FactoryACPClient:
                 )
             else:
                 self.forked = effective_fork_from is not None
+
+            if self.session_title:
+                await self.set_session_title(self.session_title)
 
             if self.agent_config.thought_level is not None:
                 await self._apply_thought_level(
