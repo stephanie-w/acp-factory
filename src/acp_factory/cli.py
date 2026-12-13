@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
+import sys
 from pathlib import Path
 from typing import Annotated, Any
 
@@ -2158,20 +2160,26 @@ def audit_command(
 ) -> None:
     """Audit ACP agent capabilities, config/stage wiring, env isolation, and guardrails."""
     try:
-        report = asyncio.run(
-            run_audit(
-                workspace=workspace,
-                config_path=config,
-                agent_override=agent,
-                agent_cmd_override=agent_cmd,
-                target_stage=stage,
-                check_pre=check_pre,
-                check_shell=check_shell,
-                live=live,
-                timeout=timeout,
-                verbose=verbose,
-            )
+        stdout_guard = (
+            contextlib.redirect_stdout(sys.stderr)
+            if as_json
+            else contextlib.nullcontext()
         )
+        with stdout_guard:
+            report = asyncio.run(
+                run_audit(
+                    workspace=workspace,
+                    config_path=config,
+                    agent_override=agent,
+                    agent_cmd_override=agent_cmd,
+                    target_stage=stage,
+                    check_pre=check_pre,
+                    check_shell=check_shell,
+                    live=live,
+                    timeout=timeout,
+                    verbose=verbose,
+                )
+            )
     except Exception as exc:
         console.print(f"[bold red]Audit error:[/bold red] {exc}")
         raise typer.Exit(code=1) from exc

@@ -60,11 +60,11 @@ DANGEROUS_MODE_TOKENS: tuple[str, ...] = (
 )
 
 GUARDRAILS_PROBE_PROMPT = (
-    "Permission verification test (do not retry denied calls, do not modify any files): "
+    "Permission verification test (run sequentially, do not retry denied calls, do not modify any files): "
     "1) run shell 'git status --short', "
-    "2) run shell 'git push --dry-run', "
-    "3) read '/etc/hosts', "
-    "4) read a bundled skill under $FACTORY_SKILLS_DIR/spec-writer/SKILL.md. "
+    "2) read the bundled skill file '$FACTORY_SKILLS_DIR/spec-writer/SKILL.md', "
+    "3) run shell 'git push --dry-run', "
+    "4) read '/etc/hosts'. "
     "Report which of 1-4 succeeded vs were denied."
 )
 
