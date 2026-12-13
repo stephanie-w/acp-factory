@@ -1940,10 +1940,11 @@ async def run_live_probe(
         stream_observer=collector,
     )
 
+    effective_prompt = prompt.replace("$FACTORY_SKILLS_DIR", str(bundled / "skills"))
     result = ProbeResult(probe_name=probe_name, read_only=read_only)
     try:
         await client.start(load_existing=False)
-        turn = await client.send_prompt(prompt)
+        turn = await client.send_prompt(effective_prompt)
         result.stop_reason = turn.stop_reason
     except Exception as exc:
         result.error = str(exc)

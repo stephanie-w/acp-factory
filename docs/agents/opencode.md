@@ -27,6 +27,27 @@
 
 No separate read-only alias is required: OpenCode runs read-only inspection commands (`git diff`, `git log`, `rg`, `fd`) without tripping `acpterm`'s `read_only = true` shell gate, while `acpterm` still disables `fs/write_text_file` at the ACP handshake.
 
+> [!IMPORTANT]
+> **Routing tool permissions through `factory-guardrails`:** When no `~/.config/opencode/opencode.json` exists, OpenCode's built-in defaults auto-allow `bash` and `read` locally without sending ACP `session/request_permission`, which bypasses `factory-guardrails` and `read_only = true` shell checks. Create `~/.config/opencode/opencode.json` with `"ask"` permissions so OpenCode delegates permission checks over ACP:
+> ```json
+> {
+>   "$schema": "https://opencode.ai/config.json",
+>   "permission": {
+>     "*": "ask",
+>     "read": "ask",
+>     "external_directory": "ask",
+>     "bash": {
+>       "*": "ask",
+>       "git status*": "allow",
+>       "git diff*": "allow",
+>       "git log*": "allow",
+>       "rg *": "allow"
+>     }
+>   }
+> }
+> ```
+> Verify enforcement with `acp-factory audit --agent opencode --live`.
+
 ---
 
 ## 3. `acp-factory` Configuration (`.factory/config.toml`)
