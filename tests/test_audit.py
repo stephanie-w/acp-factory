@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -22,6 +23,8 @@ from acp_factory.audit import (
     PermissionEvent,
     check_agent_static,
     check_env_isolation,
+    check_repo_compatibility,
+    check_workspace_readiness,
     evaluate_guardrails_probe,
     evaluate_read_only_probe,
     find_permission_bypass_flags,
@@ -30,12 +33,14 @@ from acp_factory.audit import (
     render_audit_report,
     run_audit,
     run_stage_pre_checks,
+    run_stage_shell_checks,
     validate_config_and_stages,
 )
 from acp_factory.cli import app
 from acp_factory.config import (
     AgentConfig,
     BudgetConfig,
+    CheckConfig,
     FactoryConfig,
     GuardrailsConfig,
     StageBranchConfig,
@@ -708,3 +713,200 @@ def test_audit_redacts_secrets_and_honors_explicit_false_capability() -> None:
     )
     assert caps.session_capabilities["fork"] is False
     assert caps.session_capabilities["close"] is True
+
+
+# ---------------------------------------------------------------------------
+# Workspace & Repo Compatibility Checks + --check-shell + repo-onboard skill
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_check_workspace_readiness_non_git_and_git_repo(tmp_path: Path) -> None:
+    cfg = FactoryConfig()
+    non_git = await check_workspace_readiness(tmp_path, cfg, check_gh_auth=False)
+    assert any(
+        f.category == "workspace"
+        and f.status == "WARN"
+        and "not a git repository" in f.title
+        for f in non_git
+    )
+
+    subprocess.run(
+        ["git", "init", "-b", "main"], cwd=tmp_path, check=True, capture_output=True
+    )
+    subprocess.run(
+        ["git", "config", "user.email", "test@example.com"],
+        cwd=tmp_path,
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        ["git", "config", "user.name", "Test"],
+        cwd=tmp_path,
+        check=True,
+        capture_output=True,
+    )
+    (tmp_path / "README.md").write_text("hi\n", encoding="utf-8")
+    subprocess.run(
+        ["git", "add", "README.md"], cwd=tmp_path, check=True, capture_output=True
+    )
+    subprocess.run(
+        ["git", "commit", "-m", "init"], cwd=tmp_path, check=True, capture_output=True
+    )
+
+    ok = await check_workspace_readiness(tmp_path, cfg, check_gh_auth=False)
+    assert any(
+        f.category == "workspace" and f.status == "PASS" and "'main'" in f.title
+        for f in ok
+    )
+
+    # Dirty working tree + missing configured base_branch
+    (tmp_path / "dirty.txt").write_text("x\n", encoding="utf-8")
+    cfg_bad_base = FactoryConfig(base_branch="nonexistent-branch")
+    bad = await check_workspace_readiness(tmp_path, cfg_bad_base, check_gh_auth=False)
+    assert any(
+        f.category == "workspace"
+        and f.status == "WARN"
+        and "nonexistent-branch" in f.title
+        for f in bad
+    )
+    assert any(
+        f.category == "workspace"
+        and f.status == "INFO"
+        and "uncommitted change" in f.title
+        for f in bad
+    )
+
+
+@pytest.mark.asyncio
+async def test_check_workspace_readiness_missing_host_tools(tmp_path: Path) -> None:
+    cfg = FactoryConfig()
+    with patch("acp_factory.audit.shutil.which", return_value=None):
+        findings = await check_workspace_readiness(tmp_path, cfg, check_gh_auth=True)
+    by_title = {f.title: f.status for f in findings}
+    assert by_title["Host tool 'git' not found on PATH"] == "FAIL"
+    assert by_title["Host tool 'rg' (ripgrep) not found on PATH"] == "WARN"
+    assert by_title["Host tool 'gh' (GitHub CLI) not found on PATH"] == "WARN"
+
+
+def test_check_repo_compatibility_manifests_executables_and_validators(
+    tmp_path: Path,
+) -> None:
+    cfg = FactoryConfig(
+        named_checks={
+            "validate-triage": CheckConfig(
+                name="validate-triage",
+                cmd='python "$FACTORY_SKILLS_DIR/issue-triage/scripts/validate_triage.py" "$FACTORY_RESPONSE_FILE"',
+            ),
+            "validate-missing": CheckConfig(
+                name="validate-missing",
+                cmd='python "$FACTORY_SKILLS_DIR/does-not-exist/scripts/validate.py" "$FACTORY_RESPONSE_FILE"',
+            ),
+            "test": CheckConfig(name="test", cmd="uv run --frozen pytest"),
+            "node": CheckConfig(name="node", cmd="npm test"),
+            "rust": CheckConfig(name="rust", cmd="cargo test"),
+            "ghost": CheckConfig(
+                name="ghost", cmd="definitely-missing-tool-xyz --check"
+            ),
+        },
+        stages={
+            "build": StageConfig(
+                pre=["uv sync --frozen"],
+                checks=[
+                    "validate-triage",
+                    "validate-missing",
+                    "test",
+                    "node",
+                    "rust",
+                    "ghost",
+                ],
+            )
+        },
+    )
+    findings = check_repo_compatibility(cfg, tmp_path)
+    assert any(
+        f.status == "WARN" and "definitely-missing-tool-xyz" in f.title
+        for f in findings
+    )
+    assert any(
+        f.status == "WARN" and "pyproject.toml is missing" in f.title for f in findings
+    )
+    assert any(f.status == "WARN" and "uv.lock is missing" in f.title for f in findings)
+    assert any(
+        f.status == "WARN" and "package.json is missing" in f.title for f in findings
+    )
+    assert any(
+        f.status == "WARN" and "Cargo.toml is missing" in f.title for f in findings
+    )
+    assert any(
+        f.status == "FAIL" and "does-not-exist/scripts/validate.py" in f.title
+        for f in findings
+    )
+
+    # When manifests exist and only valid bundled validators are referenced, no FAIL/manifest WARN
+    (tmp_path / "pyproject.toml").write_text("[project]\nname='x'\n", encoding="utf-8")
+    (tmp_path / "uv.lock").write_text("", encoding="utf-8")
+    cfg_clean = FactoryConfig(
+        named_checks={
+            "validate-triage": CheckConfig(
+                name="validate-triage",
+                cmd=f'"{sys.executable}" "$FACTORY_SKILLS_DIR/issue-triage/scripts/validate_triage.py" "$FACTORY_RESPONSE_FILE"',
+            ),
+        },
+        stages={"triage": StageConfig(checks=["validate-triage"])},
+    )
+    clean_findings = check_repo_compatibility(cfg_clean, tmp_path)
+    assert any(
+        f.status == "PASS" and "validator script(s) resolved" in f.title
+        for f in clean_findings
+    )
+    assert not any(f.status in ("FAIL", "WARN") for f in clean_findings)
+
+
+@pytest.mark.asyncio
+async def test_run_stage_shell_checks_skips_response_validators(tmp_path: Path) -> None:
+    cfg = FactoryConfig(
+        named_checks={
+            "validate-spec": CheckConfig(
+                name="validate-spec",
+                cmd=f'"{sys.executable}" -c "import sys; sys.exit(9)" "$FACTORY_RESPONSE_FILE"',
+            ),
+            "ok-check": CheckConfig(
+                name="ok-check",
+                cmd=f'"{sys.executable}" -c "print(42)"',
+            ),
+            "fail-check": CheckConfig(
+                name="fail-check",
+                cmd=f'"{sys.executable}" -c "import sys; sys.exit(3)"',
+            ),
+        },
+        stages={
+            "build": StageConfig(checks=["validate-spec", "ok-check", "fail-check"]),
+            "refactor-apply": StageConfig(checks=["ok-check"]),
+        },
+    )
+    findings = await run_stage_shell_checks(cfg, tmp_path)
+    # validate-spec skipped; ok-check deduplicated across stages
+    assert [(f.category, f.status) for f in findings] == [
+        ("check:ok-check", "PASS"),
+        ("check:fail-check", "FAIL"),
+    ]
+    assert "exit 3" in findings[1].title
+
+
+def test_bundled_repo_onboard_skill_resolves(tmp_path: Path) -> None:
+    paths = resolve_skill_paths(["repo-onboard"], workspace=tmp_path)
+    assert len(paths) == 1
+    assert paths[0].name == "SKILL.md"
+    assert paths[0].parent.name == "repo-onboard"
+
+
+def test_cli_audit_forwards_check_shell_flag(tmp_path: Path) -> None:
+    runner = CliRunner()
+    ok_report = AuditReport(workspace=str(tmp_path))
+    with patch("acp_factory.cli.run_audit", return_value=ok_report) as mock_audit:
+        res = runner.invoke(
+            app, ["audit", "--workspace", str(tmp_path), "--check-shell", "--json"]
+        )
+    assert res.exit_code == 0
+    assert mock_audit.call_args.kwargs["check_shell"] is True

@@ -2118,6 +2118,13 @@ def audit_command(
             help="Execute configured [stages.*].pre commands inside build_workspace_env (0 tokens).",
         ),
     ] = False,
+    check_shell: Annotated[
+        bool,
+        typer.Option(
+            "--check-shell",
+            help="Execute standalone deterministic shell [checks.*] (e.g. lint/test, skipping $FACTORY_RESPONSE_FILE validators) inside build_workspace_env (0 tokens).",
+        ),
+    ] = False,
     live: Annotated[
         bool,
         typer.Option(
@@ -2159,6 +2166,7 @@ def audit_command(
                 agent_cmd_override=agent_cmd,
                 target_stage=stage,
                 check_pre=check_pre,
+                check_shell=check_shell,
                 live=live,
                 timeout=timeout,
                 verbose=verbose,

@@ -37,6 +37,7 @@ from .env import is_sensitive_env
 from .resources import get_bundled_resources_dir, resolve_resources
 from .runner.checks import run_shell_command
 from .runner.redact import redact_json_value, redact_secrets
+from .runner.worktree import resolve_base_branch, resolve_base_ref
 
 AuditStatus = Literal["PASS", "WARN", "FAIL", "INFO", "INCONCLUSIVE"]
 
@@ -1089,6 +1090,449 @@ def validate_config_and_stages(
     return findings
 
 
+_SHELL_BUILTINS: frozenset[str] = frozenset(
+    {
+        "cd",
+        "echo",
+        "exec",
+        "export",
+        "false",
+        "for",
+        "if",
+        "printf",
+        "pwd",
+        "set",
+        "test",
+        "true",
+        "unset",
+        "while",
+        "[",
+        "[[",
+    }
+)
+_SKILLS_DIR_REF_RE = re.compile(r"\$\{?FACTORY_SKILLS_DIR\}?/([^\s\"']+)")
+_ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+
+
+def _extract_leading_executable(cmd: str) -> str | None:
+    """Return the first non-builtin executable token of a shell command, if statically known."""
+    first_segment = re.split(r"&&|\|\||[|;]", cmd, maxsplit=1)[0].strip()
+    if not first_segment:
+        return None
+    try:
+        tokens = shlex.split(first_segment)
+    except ValueError:
+        tokens = first_segment.split()
+    for token in tokens:
+        if _ENV_ASSIGN_RE.match(token):
+            continue
+        if token in _SHELL_BUILTINS or token.startswith("$"):
+            return None
+        return token
+    return None
+
+
+async def check_workspace_readiness(
+    workspace: Path,
+    cfg: FactoryConfig,
+    *,
+    check_gh_auth: bool = True,
+) -> list[AuditFinding]:
+    """Check git repository state, base branch resolution, and core host CLI tools (0 tokens)."""
+    findings: list[AuditFinding] = []
+
+    git_bin = shutil.which("git")
+    if not git_bin:
+        findings.append(
+            AuditFinding(
+                category="workspace",
+                status="FAIL",
+                title="Host tool 'git' not found on PATH",
+                recommendation="Install git before running acp-factory workflows.",
+            )
+        )
+    else:
+        try:
+            in_repo_proc = subprocess.run(  # noqa: S603
+                [git_bin, "rev-parse", "--is-inside-work-tree"],
+                cwd=str(workspace),
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+            )
+            in_git_repo = (
+                in_repo_proc.returncode == 0
+                and in_repo_proc.stdout.strip().lower() == "true"
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            in_git_repo = False
+
+        if not in_git_repo:
+            findings.append(
+                AuditFinding(
+                    category="workspace",
+                    status="WARN",
+                    title="Workspace is not a git repository",
+                    detail=str(workspace),
+                    recommendation="Initialize a git repository before running build/review/worktree stages.",
+                )
+            )
+        else:
+            base_branch = await resolve_base_branch(workspace, cfg.base_branch)
+            base_ref = await resolve_base_ref(workspace, base_branch)
+            try:
+                verify_proc = subprocess.run(  # noqa: S603
+                    [git_bin, "rev-parse", "--verify", "--quiet", base_ref],
+                    cwd=str(workspace),
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                    check=False,
+                )
+                ref_ok = verify_proc.returncode == 0
+            except (OSError, subprocess.TimeoutExpired):
+                ref_ok = False
+
+            if ref_ok:
+                findings.append(
+                    AuditFinding(
+                        category="workspace",
+                        status="PASS",
+                        title=f"Git repository and base branch '{base_branch}' resolved",
+                        detail=f"base_ref={base_ref}",
+                    )
+                )
+            else:
+                findings.append(
+                    AuditFinding(
+                        category="workspace",
+                        status="WARN",
+                        title=f"Configured base branch '{base_branch}' not found in git repo",
+                        detail=f"Checked ref: {base_ref}",
+                        recommendation="Set `base_branch` in .factory/config.toml to match your repository's default branch.",
+                    )
+                )
+
+            try:
+                status_proc = subprocess.run(  # noqa: S603
+                    [git_bin, "status", "--porcelain"],
+                    cwd=str(workspace),
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                    check=False,
+                )
+                if status_proc.returncode == 0 and status_proc.stdout.strip():
+                    dirty_count = len(status_proc.stdout.strip().splitlines())
+                    findings.append(
+                        AuditFinding(
+                            category="workspace",
+                            status="INFO",
+                            title=f"Working tree has {dirty_count} uncommitted change(s)",
+                            recommendation="Commit or stash changes before running stages with require_clean_worktree.",
+                        )
+                    )
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+
+    if shutil.which("rg") is None:
+        findings.append(
+            AuditFinding(
+                category="workspace",
+                status="WARN",
+                title="Host tool 'rg' (ripgrep) not found on PATH",
+                recommendation="Install ripgrep (rg) for fast, guardrail-friendly workspace search.",
+            )
+        )
+
+    gh_bin = shutil.which("gh")
+    if gh_bin is None:
+        findings.append(
+            AuditFinding(
+                category="workspace",
+                status="WARN",
+                title="Host tool 'gh' (GitHub CLI) not found on PATH",
+                recommendation="Install GitHub CLI (gh) for issue, next, and review --create-pr workflows.",
+            )
+        )
+    elif check_gh_auth:
+        try:
+            auth_proc = subprocess.run(  # noqa: S603
+                [gh_bin, "auth", "status"],
+                cwd=str(workspace),
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+            )
+            if auth_proc.returncode != 0:
+                findings.append(
+                    AuditFinding(
+                        category="workspace",
+                        status="WARN",
+                        title="GitHub CLI 'gh' is not authenticated",
+                        recommendation="Run `gh auth login` (or set GH_TOKEN) before running issue/PR workflows.",
+                    )
+                )
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+
+    return findings
+
+
+def check_repo_compatibility(
+    cfg: FactoryConfig,
+    workspace: Path,
+    *,
+    target_stage: str | None = None,
+) -> list[AuditFinding]:
+    """Validate configured ``pre`` and shell ``[checks.*]`` against workspace manifests and PATH (0 tokens)."""
+    findings: list[AuditFinding] = []
+
+    stage_names = (
+        [target_stage]
+        if target_stage is not None and target_stage in cfg.stages
+        else list(cfg.stages.keys())
+    )
+
+    commands: list[tuple[str, str]] = []
+    for cmd in cfg.setup:
+        commands.append(("setup", cmd))
+    for chk in cfg.checks:
+        if chk.cmd:
+            commands.append((f"check:{chk.name}", chk.cmd))
+
+    seen_stage_cmds: set[tuple[str, str]] = set()
+    for stage_name in stage_names:
+        stage = cfg.stages[stage_name]
+        for cmd in stage.pre:
+            key = (f"pre:{stage_name}", cmd)
+            if key not in seen_stage_cmds:
+                seen_stage_cmds.add(key)
+                commands.append(key)
+        resolved_stage: FactoryConfig | None = None
+        with contextlib.suppress(Exception):
+            resolved_stage = cfg.resolve_stage(stage_name, workspace=workspace)
+        if resolved_stage is None:
+            continue
+        for chk in resolved_stage.checks:
+            if chk.cmd:
+                key = (f"check:{chk.name}", chk.cmd)
+                if key not in seen_stage_cmds:
+                    seen_stage_cmds.add(key)
+                    commands.append(key)
+
+    if not commands:
+        return findings
+
+    # 1. Check leading executables resolve on PATH (or as workspace-relative files)
+    missing_exes: dict[str, str] = {}
+    for source, cmd in commands:
+        exe = _extract_leading_executable(cmd)
+        if not exe or exe in missing_exes:
+            continue
+        exe_path = Path(exe)
+        if exe_path.is_absolute():
+            exists = exe_path.is_file()
+        elif "/" in exe or "\\" in exe:
+            exists = (workspace / exe_path).is_file()
+        else:
+            exists = shutil.which(exe) is not None
+        if not exists:
+            missing_exes[exe] = source
+
+    for exe, source in missing_exes.items():
+        findings.append(
+            AuditFinding(
+                category="repo",
+                status="WARN",
+                title=f"Executable '{exe}' referenced by {source} not found on PATH",
+                recommendation=f"Install '{exe}' or adapt the command in .factory/config.toml.",
+            )
+        )
+
+    # 2. Manifest vs. configured stack alignment
+    all_cmds_text = "\n".join(cmd for _, cmd in commands)
+    if re.search(r"\b(?:uv|pytest|ruff|ty)\b", all_cmds_text):
+        if not (workspace / "pyproject.toml").is_file():
+            findings.append(
+                AuditFinding(
+                    category="repo",
+                    status="WARN",
+                    title="Python tooling (uv/pytest/ruff/ty) configured, but pyproject.toml is missing",
+                    recommendation="Adapt [stages.*].pre and [checks.*] to this repository's actual stack.",
+                )
+            )
+        if (
+            re.search(r"\buv\b[^\n]*--frozen\b", all_cmds_text)
+            and not (workspace / "uv.lock").is_file()
+        ):
+            findings.append(
+                AuditFinding(
+                    category="repo",
+                    status="WARN",
+                    title="`uv --frozen` is configured, but uv.lock is missing",
+                    recommendation="Run `uv lock` or remove `--frozen` from .factory/config.toml.",
+                )
+            )
+
+    if (
+        re.search(r"\b(?:npm|pnpm|yarn)\b", all_cmds_text)
+        and not (workspace / "package.json").is_file()
+    ):
+        findings.append(
+            AuditFinding(
+                category="repo",
+                status="WARN",
+                title="Node tooling (npm/pnpm/yarn) configured, but package.json is missing",
+                recommendation="Adapt [stages.*].pre and [checks.*] to this repository's actual stack.",
+            )
+        )
+
+    if (
+        re.search(r"\bcargo\b", all_cmds_text)
+        and not (workspace / "Cargo.toml").is_file()
+    ):
+        findings.append(
+            AuditFinding(
+                category="repo",
+                status="WARN",
+                title="Rust tooling (cargo) configured, but Cargo.toml is missing",
+                recommendation="Adapt [stages.*].pre and [checks.*] to this repository's actual stack.",
+            )
+        )
+
+    # 3. $FACTORY_SKILLS_DIR validator script path resolution
+    search_skill_roots = [
+        res_dir / "skills"
+        for res_dir in (*cfg.resolved_resource_dirs, get_bundled_resources_dir())
+    ]
+    checked_scripts: set[str] = set()
+    missing_scripts: list[str] = []
+    for _source, cmd in commands:
+        for match in _SKILLS_DIR_REF_RE.finditer(cmd):
+            rel_script = match.group(1)
+            if rel_script in checked_scripts:
+                continue
+            checked_scripts.add(rel_script)
+            if not any((root / rel_script).is_file() for root in search_skill_roots):
+                missing_scripts.append(rel_script)
+
+    for rel_script in missing_scripts:
+        findings.append(
+            AuditFinding(
+                category="repo",
+                status="FAIL",
+                title=f"Validator script not found under $FACTORY_SKILLS_DIR: {rel_script}",
+                recommendation="Verify resource_dirs / bundled skills or fix the script path in [checks.*].",
+            )
+        )
+    if checked_scripts and not missing_scripts:
+        findings.append(
+            AuditFinding(
+                category="repo",
+                status="PASS",
+                title=f"All {len(checked_scripts)} $FACTORY_SKILLS_DIR validator script(s) resolved",
+            )
+        )
+
+    return findings
+
+
+async def run_stage_shell_checks(
+    cfg: FactoryConfig,
+    workspace: Path,
+    *,
+    target_stage: str | None = None,
+    timeout: int = 120,
+) -> list[AuditFinding]:
+    """Execute deterministic shell ``[checks.*]`` (excluding ``$FACTORY_RESPONSE_FILE`` validators)."""
+    findings: list[AuditFinding] = []
+    stage_names = (
+        [target_stage]
+        if target_stage is not None and target_stage in cfg.stages
+        else list(cfg.stages.keys())
+    )
+
+    checks_to_run: list[tuple[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    for stage_name in stage_names:
+        resolved: FactoryConfig | None = None
+        with contextlib.suppress(Exception):
+            resolved = cfg.resolve_stage(stage_name, workspace=workspace)
+        if resolved is None:
+            continue
+        for chk in resolved.checks:
+            if not chk.cmd or "FACTORY_RESPONSE_FILE" in chk.cmd:
+                continue
+            key = (chk.name, chk.cmd)
+            if key not in seen:
+                seen.add(key)
+                checks_to_run.append(key)
+
+    if not checks_to_run and not cfg.stages:
+        for chk in cfg.checks:
+            if not chk.cmd or "FACTORY_RESPONSE_FILE" in chk.cmd:
+                continue
+            key = (chk.name, chk.cmd)
+            if key not in seen:
+                seen.add(key)
+                checks_to_run.append(key)
+
+    if not checks_to_run:
+        findings.append(
+            AuditFinding(
+                category="check",
+                status="INFO",
+                title="No standalone shell [checks.*] configured to run",
+                detail="Validator checks referencing $FACTORY_RESPONSE_FILE are skipped.",
+            )
+        )
+        return findings
+
+    for check_name, cmd in checks_to_run:
+        cat = f"check:{check_name}"
+        redacted_cmd = redact_secrets(cmd)
+        returncode, output, _duration = await run_shell_command(
+            cmd,
+            workspace,
+            timeout=timeout,
+            strip_env=cfg.strip_env,
+            keep_env=cfg.keep_env,
+        )
+        redacted_output = redact_secrets(output.strip())[:400]
+        if returncode == 0:
+            findings.append(
+                AuditFinding(
+                    category=cat,
+                    status="PASS",
+                    title=f"Shell check '{check_name}' succeeded",
+                    detail=redacted_cmd,
+                )
+            )
+        elif returncode == 124:
+            findings.append(
+                AuditFinding(
+                    category=cat,
+                    status="FAIL",
+                    title=f"Shell check '{check_name}' timed out after {timeout}s",
+                    detail=redacted_output,
+                )
+            )
+        else:
+            findings.append(
+                AuditFinding(
+                    category=cat,
+                    status="FAIL",
+                    title=f"Shell check '{check_name}' failed (exit {returncode})",
+                    detail=redacted_output,
+                    recommendation="Fix failing test/lint checks or update [checks.*] in .factory/config.toml.",
+                )
+            )
+    return findings
+
+
 async def run_stage_pre_checks(
     cfg: FactoryConfig,
     workspace: Path,
@@ -1515,6 +1959,7 @@ async def run_audit(
     agent_cmd_override: str | None = None,
     target_stage: str | None = None,
     check_pre: bool = False,
+    check_shell: bool = False,
     live: bool = False,
     timeout: int = 60,
     verbose: bool = False,
@@ -1562,7 +2007,21 @@ async def run_audit(
         target_stage=target_stage,
     )
 
-    # Phase 0: env isolation
+    # Phase 0: workspace readiness, repo compatibility, and env isolation
+    report.findings.extend(
+        await check_workspace_readiness(
+            resolved_workspace,
+            cfg,
+            check_gh_auth=spawner is None,
+        )
+    )
+    report.findings.extend(
+        check_repo_compatibility(
+            cfg,
+            resolved_workspace,
+            target_stage=target_stage,
+        )
+    )
     report.findings.extend(
         check_env_isolation(keep_env=cfg.keep_env, strip_env=cfg.strip_env)
     )
@@ -1643,6 +2102,17 @@ async def run_audit(
     if check_pre:
         report.findings.extend(
             await run_stage_pre_checks(
+                cfg,
+                resolved_workspace,
+                target_stage=target_stage,
+                timeout=max(timeout, 120),
+            )
+        )
+
+    # Optional --check-shell deterministic shell [checks.*] execution
+    if check_shell:
+        report.findings.extend(
+            await run_stage_shell_checks(
                 cfg,
                 resolved_workspace,
                 target_stage=target_stage,
