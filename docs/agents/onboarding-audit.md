@@ -16,6 +16,8 @@ It is designed to be **quota-conscious** (0 tokens for static + handshake checks
 > uv run acp-factory audit --stage review --live --json
 > ```
 > Use the manual steps below whenever you need to inspect raw `-v` frames directly or run Phases 4–5.
+>
+> The zero-token audit inspects `OPENCODE_CONFIG` / `OPENCODE_CONFIG_CONTENT` in resolved agent aliases and warns when the config asks on `bash` while `.factory/config.toml` has stages targeting that agent with `read_only = true`. `--live` also cross-checks read-only probe denials (`git diff`, `rg`) against those stages. Both warnings recommend only the ADR-0002 path — `read_only = false` + `[guardrails] enabled = true` (plus `require_clean_worktree = true` for `branch_concurrency > 1`) — never a read-only shell allowlist.
 
 ---
 

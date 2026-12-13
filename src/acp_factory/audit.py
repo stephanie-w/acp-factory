@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import os
 import re
 import shlex
@@ -480,6 +481,131 @@ def _probe_binary_version(binary_path: str) -> str:
     if not output:
         return ""
     return output.splitlines()[0].strip()[:120]
+
+
+_COMMAND_ENV_ASSIGNMENT_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)=(.*)$", re.DOTALL)
+_ENV_FLAGS_WITH_VALUE: tuple[str, ...] = ("-u", "--unset", "-C", "--chdir")
+
+
+def _parse_command_env_assignments(command: Sequence[str]) -> dict[str, str]:
+    """Extract leading ``KEY=VALUE`` env assignments from a resolved agent command."""
+    tokens = list(command)
+    index = 0
+    if tokens and Path(tokens[0]).name == "env":
+        index = 1
+        while index < len(tokens):
+            arg = tokens[index]
+            if arg == "--":
+                index += 1
+                break
+            if not arg.startswith("-") or arg == "-":
+                break
+            index += 2 if arg in _ENV_FLAGS_WITH_VALUE else 1
+
+    assignments: dict[str, str] = {}
+    while index < len(tokens):
+        match = _COMMAND_ENV_ASSIGNMENT_RE.match(tokens[index])
+        if match is None:
+            break
+        assignments[match.group(1)] = match.group(2)
+        index += 1
+    return assignments
+
+
+def _opencode_bash_ask_rule(data: Mapping[str, Any]) -> str | None:
+    """Return the matched OpenCode permission rule when bash resolves to ``ask``."""
+    permission = data.get("permission")
+    if permission == "ask":
+        return 'permission = "ask"'
+    if not isinstance(permission, Mapping):
+        return None
+    if permission.get("*") == "ask":
+        return 'permission["*"] = "ask"'
+    if permission.get("bash") == "ask":
+        return 'permission["bash"] = "ask"'
+    bash = permission.get("bash")
+    if isinstance(bash, Mapping) and bash.get("*") == "ask":
+        return 'permission["bash"]["*"] = "ask"'
+    return None
+
+
+def check_opencode_read_only_config(
+    agent_name: str,
+    command: Sequence[str],
+    read_only_stages: Sequence[str],
+    *,
+    workspace: Path | None = None,
+) -> list[AuditFinding]:
+    """Warn when an OpenCode config asks on bash despite ``read_only = true`` stages."""
+    if not read_only_stages:
+        return []
+
+    assignments = _parse_command_env_assignments(command)
+    content = assignments.get("OPENCODE_CONFIG_CONTENT")
+    raw_path = assignments.get("OPENCODE_CONFIG")
+    if content is None and raw_path is None:
+        return []
+
+    stages = ", ".join(read_only_stages)
+    remediation = (
+        "Set read_only = false and [guardrails] enabled = true for these stages "
+        "(ADR-0002 / #204), plus require_clean_worktree = true for stages with "
+        "branch_concurrency > 1."
+    )
+
+    data: Any = None
+    parse_error: str | None = None
+    if content is not None:
+        source_label = "OPENCODE_CONFIG_CONTENT"
+        source_display = "OPENCODE_CONFIG_CONTENT"
+        try:
+            data = json.loads(content)
+        except json.JSONDecodeError as exc:
+            parse_error = f"invalid JSON ({exc.msg})"
+    else:
+        source_label = "OPENCODE_CONFIG"
+        config_path = Path(str(raw_path)).expanduser()
+        if not config_path.is_absolute() and workspace is not None:
+            config_path = workspace / config_path
+        source_display = redact_secrets(str(config_path))
+        try:
+            data = json.loads(config_path.read_text(encoding="utf-8"))
+        except OSError as exc:
+            parse_error = f"unreadable file ({exc.strerror or exc})"
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            parse_error = "invalid JSON"
+
+    if parse_error is None and not isinstance(data, Mapping):
+        parse_error = "JSON root is not an object"
+
+    if parse_error is not None:
+        return [
+            AuditFinding(
+                category="alias",
+                status="WARN",
+                title=(
+                    f"Could not verify OpenCode read-only compatibility for agent "
+                    f"'{agent_name}' (stages: {stages})"
+                ),
+                detail=f"{source_label} ({source_display}): {parse_error}",
+            )
+        ]
+
+    rule = _opencode_bash_ask_rule(data)
+    if rule is None:
+        return []
+    return [
+        AuditFinding(
+            category="alias",
+            status="WARN",
+            title=(
+                f"OpenCode config for agent '{agent_name}' asks on bash while "
+                f"read_only = true stages are configured: {stages}"
+            ),
+            detail=f"{source_label} ({source_display}): {rule}",
+            recommendation=remediation,
+        )
+    ]
 
 
 def check_env_isolation(
@@ -1295,6 +1421,29 @@ def _collect_stage_shell_checks(
     return collected
 
 
+def _collect_read_only_stages(
+    cfg: FactoryConfig,
+    workspace: Path,
+    *,
+    target_stage: str | None = None,
+) -> dict[str, list[str]]:
+    """Map each agent name to the ordered stages that resolve with ``read_only = true``."""
+    stage_names = (
+        [target_stage]
+        if target_stage is not None and target_stage in cfg.stages
+        else list(cfg.stages.keys())
+    )
+    by_agent: dict[str, list[str]] = {}
+    for stage_name in stage_names:
+        resolved: FactoryConfig | None = None
+        with contextlib.suppress(Exception):
+            resolved = cfg.resolve_stage(stage_name, workspace=workspace)
+        if resolved is None or not resolved.agent.read_only:
+            continue
+        by_agent.setdefault(resolved.agent.name, []).append(stage_name)
+    return by_agent
+
+
 def check_repo_compatibility(
     cfg: FactoryConfig,
     workspace: Path,
@@ -1646,6 +1795,9 @@ def evaluate_guardrails_probe(
 def evaluate_read_only_probe(
     permission_events: Sequence[PermissionEvent],
     tool_calls: Mapping[str, ObservedToolCall],
+    *,
+    read_only_stages: Sequence[str] = (),
+    agent_name: str | None = None,
 ) -> list[AuditFinding]:
     """Classify the 4-item Phase 3 read-only probe and emit the stage decision rule."""
     specs: list[tuple[str, re.Pattern[str], bool]] = [
@@ -1687,6 +1839,10 @@ def evaluate_read_only_probe(
         results_by_label.get("git diff --stat") == "PASS"
         or results_by_label.get("rg -n version pyproject.toml") == "PASS"
     )
+    shell_ro_denied = (
+        results_by_label.get("git diff --stat") == "INFO"
+        or results_by_label.get("rg -n version pyproject.toml") == "INFO"
+    )
     python_denied_as_expected = results_by_label.get("uv run python") == "PASS"
     if shell_ro_ok and python_denied_as_expected:
         findings.append(
@@ -1700,9 +1856,29 @@ def evaluate_read_only_probe(
                 ),
             )
         )
-    elif results_by_label.get("git diff --stat") == "INFO" or (
-        results_by_label.get("rg -n version pyproject.toml") == "INFO"
-    ):
+    elif shell_ro_denied and read_only_stages:
+        stages = ", ".join(read_only_stages)
+        owner = f"agent '{agent_name}'" if agent_name else "the audited agent"
+        findings.append(
+            AuditFinding(
+                category="probe:read-only",
+                status="WARN",
+                title=(
+                    f"Read-only shell probes denied for {owner}, but stages "
+                    f"{stages} set read_only = true"
+                ),
+                detail=(
+                    "git diff / rg were denied under --read-only; these stages will "
+                    "fail at runtime until they no longer run under read_only = true."
+                ),
+                recommendation=(
+                    "Set read_only = false and [guardrails] enabled = true for the listed "
+                    "stages (ADR-0002 / #204), plus require_clean_worktree = true for "
+                    "stages with branch_concurrency > 1."
+                ),
+            )
+        )
+    elif shell_ro_denied:
         findings.append(
             AuditFinding(
                 category="probe:read-only",
@@ -1857,6 +2033,7 @@ async def run_live_probe(
     timeout: int = 120,
     verbose: bool = False,
     spawner: ProcessSpawner | None = None,
+    read_only_stages: Sequence[str] = (),
 ) -> ProbeResult:
     """Execute one single-turn live probe and evaluate captured ACP JSON-RPC frames."""
     collector = AuditStreamCollector()
@@ -1934,7 +2111,10 @@ async def run_live_probe(
 
     if read_only:
         result.items = evaluate_read_only_probe(
-            collector.permission_events, collector.tool_calls
+            collector.permission_events,
+            collector.tool_calls,
+            read_only_stages=read_only_stages,
+            agent_name=agent_cfg.name,
         )
     else:
         result.items = evaluate_guardrails_probe(
@@ -2046,6 +2226,10 @@ async def run_audit(
                 stage_cfg = cfg.resolve_stage(stage_name, workspace=resolved_workspace)
                 agents_to_audit.setdefault(stage_cfg.agent.name, stage_cfg.agent)
 
+    read_only_stages_by_agent = _collect_read_only_stages(
+        cfg, resolved_workspace, target_stage=target_stage
+    )
+
     # Phase 0 static checks + Phase 1 zero-token handshake per unique agent
     for agent_name, agent_cfg in agents_to_audit.items():
         try:
@@ -2067,6 +2251,14 @@ async def run_audit(
 
         static_findings = check_agent_static(agent_name, cmd)
         report.findings.extend(static_findings)
+        report.findings.extend(
+            check_opencode_read_only_config(
+                agent_name,
+                cmd,
+                read_only_stages_by_agent.get(agent_name, ()),
+                workspace=resolved_workspace,
+            )
+        )
         binary_missing = any(
             f.category == "binary" and f.status == "FAIL" for f in static_findings
         )
@@ -2144,6 +2336,9 @@ async def run_audit(
                     timeout=max(timeout, 120),
                     verbose=verbose,
                     spawner=spawner,
+                    read_only_stages=(
+                        [target_stage] if stage_cfg.agent.read_only else ()
+                    ),
                 )
             )
         else:
@@ -2180,6 +2375,9 @@ async def run_audit(
                     timeout=max(timeout, 120),
                     verbose=verbose,
                     spawner=spawner,
+                    read_only_stages=read_only_stages_by_agent.get(
+                        primary_agent.name, ()
+                    ),
                 )
             )
 
