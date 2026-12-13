@@ -590,7 +590,11 @@ def check_opencode_read_only_config(
             else:
                 data = json.loads(config_path.read_text(encoding="utf-8"))
         except OSError as exc:
-            parse_error = f"unreadable file ({exc.strerror or exc})"
+            parse_error = (
+                f"unreadable file ({exc.strerror})"
+                if exc.strerror
+                else "unreadable file"
+            )
         except (json.JSONDecodeError, UnicodeDecodeError):
             parse_error = "invalid JSON"
 
