@@ -1350,7 +1350,11 @@ def main(argv: list[str] | None = None) -> None:
         "--deny-writes",
         action="store_true",
         default=False,
-        help="Block mutating file operation kinds (edit/write/delete/move) in clean-worktree stages",
+        help=(
+            "Block mutating ACP file-operation kinds (edit/write/delete/move) "
+            "in clean-worktree stages; shell commands remain governed by "
+            "is_command_safe() per ADR-0002"
+        ),
     )
     args = parser.parse_args(argv)
 

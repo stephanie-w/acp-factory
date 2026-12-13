@@ -840,12 +840,14 @@ def _assemble_branch_results(
 
 
 def _resolve_branch_concurrency(config: FactoryConfig) -> int:
-    """Return a safe branch concurrency, falling back when a branch can write.
+    """Return a safe branch concurrency, falling back for mutating stages.
 
-    Config validation normally rejects concurrent branches unless the resolved
-    agent is read-only or the active stage enforces ``require_clean_worktree``;
-    this re-checks every resolved branch as defense in depth against validation
-    bypass (mutation or ``model_construct``).
+    Config validation rejects concurrent branches unless the resolved agent is
+    read-only or the active stage enforces ``require_clean_worktree`` (per
+    ADR-0002, clean-worktree stages pair ``--deny-writes`` for ACP file-write
+    kinds with post-run clean-worktree/HEAD integrity checks rather than a
+    userspace shell allowlist). This re-checks every resolved branch as defense
+    in depth against validation bypass (mutation or ``model_construct``).
     """
     requested = config.branch_concurrency
     if requested <= 1:
