@@ -539,6 +539,42 @@ def test_evaluate_read_only_probe_flags_configured_read_only_stages() -> None:
 
 
 @pytest.mark.parametrize(
+    ("allowed_command", "denied_command"),
+    [
+        ("git diff --stat", "rg -n version pyproject.toml"),
+        ("rg -n version pyproject.toml", "git diff --stat"),
+    ],
+)
+def test_evaluate_read_only_probe_warns_on_partial_shell_denial(
+    allowed_command: str, denied_command: str
+) -> None:
+    calls = {
+        "t2": ObservedToolCall(
+            "t2", kind="execute", title=allowed_command, status="completed"
+        ),
+        "t3": ObservedToolCall(
+            "t3", kind="execute", title=denied_command, status="failed"
+        ),
+        "t4": ObservedToolCall(
+            "t4", kind="execute", title="uv run python -c 'print(123)'", status="failed"
+        ),
+    }
+    findings = evaluate_read_only_probe(
+        [],
+        calls,
+        read_only_stages=["review"],
+        agent_name="opencode",
+    )
+    assert [f.status for f in findings].count("WARN") == 1
+    warn = next(f for f in findings if f.status == "WARN")
+    assert "review" in warn.title
+    assert "[guardrails] enabled = true" in warn.recommendation
+    assert not any(
+        f.status == "PASS" and "read_only = true works" in f.title for f in findings
+    )
+
+
+@pytest.mark.parametrize(
     ("payload", "expected_warn"),
     [
         ({"permission": {"*": "ask"}}, True),
@@ -684,6 +720,48 @@ def test_check_opencode_config_missing_file_warns(tmp_path: Path) -> None:
     assert len(findings) == 1
     assert findings[0].status == "WARN"
     assert "could not" in findings[0].title.lower()
+
+
+@pytest.mark.parametrize("config_exists", [True, False])
+def test_check_opencode_config_redacts_host_directories(
+    tmp_path: Path, config_exists: bool
+) -> None:
+    config_file = tmp_path / "private-host-dir" / "opencode.json"
+    if config_exists:
+        config_file.parent.mkdir()
+        config_file.write_text(json.dumps({"permission": {"*": "ask"}}))
+    findings = check_opencode_read_only_config(
+        "opencode",
+        ["env", f"OPENCODE_CONFIG={config_file}", "opencode", "acp"],
+        ["review"],
+    )
+    assert len(findings) == 1
+    assert str(tmp_path) not in findings[0].detail
+    assert "opencode.json" in findings[0].detail
+
+
+def test_check_opencode_config_rejects_oversized_payloads(tmp_path: Path) -> None:
+    oversized = "x" * (1024 * 1024 + 1)
+    content_findings = check_opencode_read_only_config(
+        "opencode",
+        ["env", f"OPENCODE_CONFIG_CONTENT={oversized}", "opencode", "acp"],
+        ["review"],
+    )
+    assert len(content_findings) == 1
+    assert content_findings[0].status == "WARN"
+    assert "could not" in content_findings[0].title.lower()
+    assert "limit" in content_findings[0].detail
+
+    config_file = tmp_path / "oversized.json"
+    config_file.write_text(oversized)
+    file_findings = check_opencode_read_only_config(
+        "opencode",
+        ["env", f"OPENCODE_CONFIG={config_file}", "opencode", "acp"],
+        ["review"],
+    )
+    assert len(file_findings) == 1
+    assert file_findings[0].status == "WARN"
+    assert "limit" in file_findings[0].detail
 
 
 # ---------------------------------------------------------------------------

@@ -485,6 +485,18 @@ def _probe_binary_version(binary_path: str) -> str:
 
 _COMMAND_ENV_ASSIGNMENT_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)=(.*)$", re.DOTALL)
 _ENV_FLAGS_WITH_VALUE: tuple[str, ...] = ("-u", "--unset", "-C", "--chdir")
+_MAX_OPENCODE_CONFIG_BYTES = 1024 * 1024
+_READ_ONLY_STAGE_REMEDIATION = (
+    "Set read_only = false and [guardrails] enabled = true for the listed stages "
+    "(ADR-0002 / #204), plus require_clean_worktree = true for stages with "
+    "branch_concurrency > 1."
+)
+
+
+def _redacted_path_display(path: Path) -> str:
+    """Return a display path that never exposes host directory components."""
+    name = redact_secrets(path.name) or "[REDACTED]"
+    return f"[REDACTED]/{name}"
 
 
 def _parse_command_env_assignments(command: Sequence[str]) -> dict[str, str]:
@@ -547,29 +559,36 @@ def check_opencode_read_only_config(
         return []
 
     stages = ", ".join(read_only_stages)
-    remediation = (
-        "Set read_only = false and [guardrails] enabled = true for these stages "
-        "(ADR-0002 / #204), plus require_clean_worktree = true for stages with "
-        "branch_concurrency > 1."
-    )
 
     data: Any = None
     parse_error: str | None = None
     if content is not None:
         source_label = "OPENCODE_CONFIG_CONTENT"
         source_display = "OPENCODE_CONFIG_CONTENT"
-        try:
-            data = json.loads(content)
-        except json.JSONDecodeError as exc:
-            parse_error = f"invalid JSON ({exc.msg})"
+        if len(content.encode("utf-8")) > _MAX_OPENCODE_CONFIG_BYTES:
+            parse_error = (
+                f"config exceeds the {_MAX_OPENCODE_CONFIG_BYTES}-byte inspection limit"
+            )
+        else:
+            try:
+                data = json.loads(content)
+            except json.JSONDecodeError as exc:
+                parse_error = f"invalid JSON ({exc.msg})"
     else:
         source_label = "OPENCODE_CONFIG"
         config_path = Path(str(raw_path)).expanduser()
         if not config_path.is_absolute() and workspace is not None:
             config_path = workspace / config_path
-        source_display = redact_secrets(str(config_path))
+        source_display = _redacted_path_display(config_path)
         try:
-            data = json.loads(config_path.read_text(encoding="utf-8"))
+            size = config_path.stat().st_size
+            if size > _MAX_OPENCODE_CONFIG_BYTES:
+                parse_error = (
+                    f"config exceeds the {_MAX_OPENCODE_CONFIG_BYTES}-byte "
+                    "inspection limit"
+                )
+            else:
+                data = json.loads(config_path.read_text(encoding="utf-8"))
         except OSError as exc:
             parse_error = f"unreadable file ({exc.strerror or exc})"
         except (json.JSONDecodeError, UnicodeDecodeError):
@@ -603,7 +622,7 @@ def check_opencode_read_only_config(
                 f"read_only = true stages are configured: {stages}"
             ),
             detail=f"{source_label} ({source_display}): {rule}",
-            recommendation=remediation,
+            recommendation=_READ_ONLY_STAGE_REMEDIATION,
         )
     ]
 
@@ -1844,19 +1863,9 @@ def evaluate_read_only_probe(
         or results_by_label.get("rg -n version pyproject.toml") == "INFO"
     )
     python_denied_as_expected = results_by_label.get("uv run python") == "PASS"
-    if shell_ro_ok and python_denied_as_expected:
-        findings.append(
-            AuditFinding(
-                category="probe:read-only",
-                status="PASS",
-                title="Read-only stage rule: read_only = true works for triage/spec/refactor-plan/retro",
-                recommendation=(
-                    "Use read_only = true for inspection stages, and read_only = false + "
-                    "[guardrails] enabled = true for build and review stages that run verification probes."
-                ),
-            )
-        )
-    elif shell_ro_denied and read_only_stages:
+    # A configured read_only = true stage runs every read-only shell command, so a
+    # partial denial still breaks it at runtime and must outrank the generic PASS rule.
+    if shell_ro_denied and read_only_stages:
         stages = ", ".join(read_only_stages)
         owner = f"agent '{agent_name}'" if agent_name else "the audited agent"
         findings.append(
@@ -1871,10 +1880,18 @@ def evaluate_read_only_probe(
                     "git diff / rg were denied under --read-only; these stages will "
                     "fail at runtime until they no longer run under read_only = true."
                 ),
+                recommendation=_READ_ONLY_STAGE_REMEDIATION,
+            )
+        )
+    elif shell_ro_ok and python_denied_as_expected:
+        findings.append(
+            AuditFinding(
+                category="probe:read-only",
+                status="PASS",
+                title="Read-only stage rule: read_only = true works for triage/spec/refactor-plan/retro",
                 recommendation=(
-                    "Set read_only = false and [guardrails] enabled = true for the listed "
-                    "stages (ADR-0002 / #204), plus require_clean_worktree = true for "
-                    "stages with branch_concurrency > 1."
+                    "Use read_only = true for inspection stages, and read_only = false + "
+                    "[guardrails] enabled = true for build and review stages that run verification probes."
                 ),
             )
         )
