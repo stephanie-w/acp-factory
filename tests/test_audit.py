@@ -788,6 +788,19 @@ async def test_check_workspace_readiness_missing_host_tools(tmp_path: Path) -> N
     assert by_title["Host tool 'rg' (ripgrep) not found on PATH"] == "WARN"
     assert by_title["Host tool 'gh' (GitHub CLI) not found on PATH"] == "WARN"
 
+    # Under the read-only gh shim, gh auth status should not emit a false-positive WARN
+    def _shim_which(name: str) -> str | None:
+        if name == "gh":
+            return "/tmp/acp-factory-gh-shim/gh"
+        return None
+
+    with patch("acp_factory.audit.shutil.which", side_effect=_shim_which):
+        shim_findings = await check_workspace_readiness(
+            tmp_path, cfg, check_gh_auth=True
+        )
+    assert any(f.status == "INFO" and "gh` shim" in f.title for f in shim_findings)
+    assert not any("not authenticated" in f.title for f in shim_findings)
+
 
 def test_check_repo_compatibility_manifests_executables_and_validators(
     tmp_path: Path,

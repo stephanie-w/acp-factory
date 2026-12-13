@@ -1267,26 +1267,45 @@ async def check_workspace_readiness(
             )
         )
     elif check_gh_auth:
-        try:
-            auth_proc = subprocess.run(  # noqa: S603
-                [gh_bin, "auth", "status"],
-                cwd=str(workspace),
-                capture_output=True,
-                text=True,
-                timeout=5,
-                check=False,
-            )
-            if auth_proc.returncode != 0:
-                findings.append(
-                    AuditFinding(
-                        category="workspace",
-                        status="WARN",
-                        title="GitHub CLI 'gh' is not authenticated",
-                        recommendation="Run `gh auth login` (or set GH_TOKEN) before running issue/PR workflows.",
-                    )
+        if "acp-factory-gh-shim" in Path(gh_bin).parts:
+            findings.append(
+                AuditFinding(
+                    category="workspace",
+                    status="INFO",
+                    title="Skipping `gh auth status` under read-only acp-factory `gh` shim",
                 )
-        except (OSError, subprocess.TimeoutExpired):
-            pass
+            )
+        else:
+            try:
+                auth_proc = subprocess.run(  # noqa: S603
+                    [gh_bin, "auth", "status"],
+                    cwd=str(workspace),
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                    check=False,
+                )
+                if auth_proc.returncode != 0:
+                    stderr_text = auth_proc.stderr or ""
+                    if "[acp-factory policy]" in stderr_text:
+                        findings.append(
+                            AuditFinding(
+                                category="workspace",
+                                status="INFO",
+                                title="Skipping `gh auth status` under read-only acp-factory `gh` shim",
+                            )
+                        )
+                    else:
+                        findings.append(
+                            AuditFinding(
+                                category="workspace",
+                                status="WARN",
+                                title="GitHub CLI 'gh' is not authenticated",
+                                recommendation="Run `gh auth login` (or set GH_TOKEN) before running issue/PR workflows.",
+                            )
+                        )
+            except (OSError, subprocess.TimeoutExpired):
+                pass
 
     return findings
 
