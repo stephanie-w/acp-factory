@@ -1075,7 +1075,7 @@ async def run_factory(
                     failure_reason = prime_breach
                     budget_breached = True
                 else:
-                    prime_agent = config.agent.model_copy(update={"read_only": True})
+                    prime_agent = config.agent
                     prime = await _run_session_loop(
                         config=config,
                         agent_config=prime_agent,
@@ -1090,7 +1090,7 @@ async def run_factory(
                         context_tag=context_tag,
                         verbose=verbose,
                         max_attempts=1,
-                        read_only=True,
+                        read_only=prime_agent.read_only,
                         spill_dir=spill_dir,
                         spawner=spawner,
                         exit_stack=prime_cleanup,

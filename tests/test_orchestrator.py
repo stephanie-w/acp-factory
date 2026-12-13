@@ -470,6 +470,43 @@ async def test_branch_concurrency_allows_clean_worktree_stage_with_read_only_fal
     assert max_active == 2
 
 
+async def test_prime_turn_honors_configured_read_only_false(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Prime turn inherits config.agent.read_only instead of forcing read_only=True."""
+    cfg = FactoryConfig(
+        agent=AgentConfig(read_only=False),
+        active_stage="review",
+        branch_concurrency=2,
+        branches=[StageBranchConfig(name="code-reviewer", prompt="Review code.")],
+        task="Prime.",
+    )
+    seen_prime_read_only: list[bool | None] = []
+
+    async def fake_session_loop(**kwargs: Any) -> _SessionLoopOutcome:
+        if " · " not in kwargs["context_tag"]:
+            seen_prime_read_only.append(kwargs["read_only"])
+            assert kwargs["agent_config"].read_only is False
+            return _SessionLoopOutcome(
+                succeeded=True,
+                attempts_used=1,
+                last_response_text="prime context",
+                turns_used=1,
+            )
+        return _branch_session_outcome("code-reviewer")
+
+    monkeypatch.setattr(
+        "acp_factory.runner.orchestrator._run_session_loop",
+        fake_session_loop,
+    )
+
+    outcome = await run_factory(cfg, tmp_path)
+
+    assert outcome.succeeded is True
+    assert seen_prime_read_only == [False]
+
+
 def _fake_loop_client(
     *,
     usage: dict[str, Any],
