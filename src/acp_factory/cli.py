@@ -52,7 +52,7 @@ from .task import (
     extract_repo_slug,
     format_blocker_ref,
 )
-from .ui.display import FactoryDisplay, console
+from .ui.display import FactoryDisplay, _safe_markup, console
 
 app = typer.Typer(
     name="acp-factory",
@@ -347,6 +347,13 @@ def run_cmd(
             help="Skip pre-flight git fetch and upstream branch sync.",
         ),
     ] = False,
+    stop_on_denial: Annotated[
+        bool,
+        typer.Option(
+            "--stop-on-denial",
+            help="Cancel the active turn and exit non-zero on the first observed permission denial.",
+        ),
+    ] = False,
 ) -> None:
     """Execute the [Setup -> Worker Agent -> Checks -> Feedback Loop] workflow."""
     resolved_workspace = workspace.resolve()
@@ -410,6 +417,7 @@ def run_cmd(
                 display=_quiet_display(ctx),
                 verbose=verbose,
                 export_transcript=export,
+                stop_on_denial=stop_on_denial,
             )
         )
     except KeyboardInterrupt as exc:
@@ -501,6 +509,13 @@ def issue_cmd(
             help="Skip pre-flight git fetch and upstream branch sync.",
         ),
     ] = False,
+    stop_on_denial: Annotated[
+        bool,
+        typer.Option(
+            "--stop-on-denial",
+            help="Cancel the active turn and exit non-zero on the first observed permission denial.",
+        ),
+    ] = False,
 ) -> None:
     """Inspect a GitHub Issue's `factory:*` label, run its stage, update its body in-place, and transition its label."""
     try:
@@ -525,6 +540,7 @@ def issue_cmd(
                 max_cost=eff_max_cost,
                 max_turns=eff_max_turns,
                 offline=offline,
+                stop_on_denial=stop_on_denial,
             )
         )
     except GitSyncError as exc:
@@ -542,7 +558,8 @@ def issue_cmd(
         )
     elif outcome.failure_reason:
         console.print(
-            f"[bold red]Issue #{issue_number} stage failed:[/bold red] {outcome.failure_reason}"
+            f"[bold red]Issue #{issue_number} stage failed:[/bold red] "
+            f"{_safe_markup(outcome.failure_reason)}"
         )
     if outcome.report_path:
         console.print(f"[bold cyan]Review Report:[/bold cyan] {outcome.report_path}")
