@@ -676,3 +676,35 @@ def test_cli_audit_json_and_exit_codes(tmp_path: Path) -> None:
     with patch("acp_factory.cli.run_audit", return_value=fail_report):
         res_fail = runner.invoke(app, ["audit", "--workspace", str(tmp_path), "--json"])
     assert res_fail.exit_code == 1
+
+
+def test_audit_redacts_secrets_and_honors_explicit_false_capability() -> None:
+    token = "ghp_1234567890abcdefghij1234567890"
+    findings = check_agent_static("copilot", [sys.executable, "--token", token])
+    assert all(token not in f.detail for f in findings)
+
+    ev = PermissionEvent(
+        request_id=1,
+        tool_call_id="tc-1",
+        kind="execute",
+        title=f"git push https://u:{token}@example.com",
+        raw_input={"command": f"git push https://u:{token}@example.com"},
+        outcome="denied",
+    )
+    serialized = ev.to_dict()
+    assert token not in serialized["title"]
+    assert token not in serialized["raw_input"]["command"]
+
+    caps = parse_handshake_capabilities(
+        "agent",
+        ["agent", "--acp"],
+        {
+            "protocolVersion": 1,
+            "agentCapabilities": {
+                "sessionCapabilities": {"fork": False, "close": {}},
+            },
+        },
+        None,
+    )
+    assert caps.session_capabilities["fork"] is False
+    assert caps.session_capabilities["close"] is True

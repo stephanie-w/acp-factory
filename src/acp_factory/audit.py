@@ -36,6 +36,7 @@ from .config import AgentConfig, FactoryConfig, GuardrailsConfig
 from .env import is_sensitive_env
 from .resources import get_bundled_resources_dir, resolve_resources
 from .runner.checks import run_shell_command
+from .runner.redact import redact_json_value, redact_secrets
 
 AuditStatus = Literal["PASS", "WARN", "FAIL", "INFO", "INCONCLUSIVE"]
 
@@ -119,7 +120,7 @@ class HandshakeCapabilities:
         """Serialize handshake capabilities to a JSON-compatible dictionary."""
         return {
             "agent_name": self.agent_name,
-            "command": list(self.command),
+            "command": [redact_secrets(tok) for tok in self.command],
             "protocol_version": self.protocol_version,
             "agent_info": dict(self.agent_info),
             "session_capabilities": dict(self.session_capabilities),
@@ -130,7 +131,7 @@ class HandshakeCapabilities:
             "config_options": list(self.config_options),
             "thought_level_option": self.thought_level_option,
             "clean_close": self.clean_close,
-            "error": self.error,
+            "error": redact_secrets(self.error) if self.error else None,
         }
 
 
@@ -153,9 +154,9 @@ class PermissionEvent:
             "request_id": self.request_id,
             "tool_call_id": self.tool_call_id,
             "kind": self.kind,
-            "title": self.title,
-            "locations": list(self.locations),
-            "raw_input": dict(self.raw_input),
+            "title": redact_secrets(self.title),
+            "locations": [redact_secrets(loc) for loc in self.locations],
+            "raw_input": redact_json_value(dict(self.raw_input)),
             "outcome": self.outcome,
             "option_id": self.option_id,
         }
@@ -446,6 +447,7 @@ def check_agent_static(
         )
         return findings
 
+    redacted_cmd = redact_secrets(shlex.join(command))
     binary = command[0]
     resolved_binary = (
         binary
@@ -458,7 +460,7 @@ def check_agent_static(
                 category="binary",
                 status="FAIL",
                 title=f"Executable '{binary}' for agent '{agent_name}' not found on PATH",
-                detail=f"Command: {shlex.join(command)}",
+                detail=f"Command: {redacted_cmd}",
                 recommendation="Install the CLI or update the command path in ~/.acpterm/config.json.",
             )
         )
@@ -483,7 +485,7 @@ def check_agent_static(
                 category="alias",
                 status="FAIL",
                 title=f"Permission-bypass flag(s) in '{agent_name}' command: {', '.join(bypass_flags)}",
-                detail=f"Command: {shlex.join(command)}",
+                detail=f"Command: {redacted_cmd}",
                 recommendation=(
                     "Remove auto-approval flags from ~/.acpterm/config.json or .factory/config.toml "
                     "so ACP session/request_permission flows through factory-guardrails."
@@ -496,7 +498,7 @@ def check_agent_static(
                 category="alias",
                 status="PASS",
                 title=f"Agent '{agent_name}' alias has no permission-bypass flags",
-                detail=shlex.join(command),
+                detail=redacted_cmd,
             )
         )
 
@@ -630,14 +632,18 @@ def parse_handshake_capabilities(
         if isinstance(agent_caps, Mapping):
             sess_caps = agent_caps.get("sessionCapabilities")
             sess_map = sess_caps if isinstance(sess_caps, Mapping) else {}
+
+            def _cap_enabled(key: str) -> bool:
+                val = sess_map.get(key)
+                return val is not None and val is not False
+
             caps.session_capabilities = {
-                "fork": sess_map.get("fork") is not None,
-                "close": sess_map.get("close") is not None,
-                "list": sess_map.get("list") is not None,
-                "delete": sess_map.get("delete") is not None,
-                "resume": sess_map.get("resume") is not None,
-                "additionalDirectories": sess_map.get("additionalDirectories")
-                is not None,
+                "fork": _cap_enabled("fork"),
+                "close": _cap_enabled("close"),
+                "list": _cap_enabled("list"),
+                "delete": _cap_enabled("delete"),
+                "resume": _cap_enabled("resume"),
+                "additionalDirectories": _cap_enabled("additionalDirectories"),
                 "loadSession": bool(agent_caps.get("loadSession")),
             }
 

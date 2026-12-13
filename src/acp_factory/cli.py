@@ -2164,7 +2164,7 @@ def audit_command(
                 verbose=verbose,
             )
         )
-    except (FileNotFoundError, ValueError) as exc:
+    except Exception as exc:
         console.print(f"[bold red]Audit error:[/bold red] {exc}")
         raise typer.Exit(code=1) from exc
 

@@ -136,7 +136,9 @@ def _installed_spawn_globals(
         (acpterm_agent_mod, "spawn_stdio_transport", spawn),
         (acpterm_agent_cache, "store", store),
     ]
-    if stream_observer is not None:
+    if stream_observer is not None and hasattr(
+        acpterm_agent_mod, "_verbose_stream_observer"
+    ):
         overrides.append(
             (acpterm_agent_mod, "_verbose_stream_observer", stream_observer)
         )
