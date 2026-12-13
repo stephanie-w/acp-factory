@@ -23,6 +23,7 @@ from acp_factory.audit import (
     PermissionEvent,
     check_agent_static,
     check_env_isolation,
+    check_opencode_read_only_config,
     check_repo_compatibility,
     check_workspace_readiness,
     evaluate_guardrails_probe,
@@ -503,6 +504,266 @@ def test_evaluate_read_only_probe_rules() -> None:
     )
 
 
+def test_evaluate_read_only_probe_flags_configured_read_only_stages() -> None:
+    calls_strict = {
+        "t2": ObservedToolCall(
+            "t2", kind="execute", title="git diff --stat", status="failed"
+        ),
+    }
+    findings = evaluate_read_only_probe(
+        [],
+        calls_strict,
+        read_only_stages=["review", "refactor-review"],
+        agent_name="opencode",
+    )
+    warn = [f for f in findings if f.status == "WARN"]
+    assert len(warn) == 1
+    assert warn[0].category == "probe:read-only"
+    assert "review" in warn[0].title
+    assert "refactor-review" in warn[0].title
+    assert "opencode" in warn[0].title
+    assert "read_only = false" in warn[0].recommendation
+    assert "[guardrails] enabled = true" in warn[0].recommendation
+    assert "require_clean_worktree = true" in warn[0].recommendation
+    assert "allowlist" not in warn[0].recommendation.lower()
+    assert not any(
+        f.status == "INFO" and "Read-only stage rule" in f.title for f in findings
+    )
+
+    # No configured read_only = true stages -> unchanged INFO summary rule.
+    findings_info = evaluate_read_only_probe([], calls_strict)
+    assert not any(f.status == "WARN" for f in findings_info)
+    assert any(
+        f.status == "INFO" and "Read-only stage rule" in f.title for f in findings_info
+    )
+
+
+@pytest.mark.parametrize(
+    ("allowed_command", "denied_command"),
+    [
+        ("git diff --stat", "rg -n version pyproject.toml"),
+        ("rg -n version pyproject.toml", "git diff --stat"),
+    ],
+)
+def test_evaluate_read_only_probe_warns_on_partial_shell_denial(
+    allowed_command: str, denied_command: str
+) -> None:
+    calls = {
+        "t2": ObservedToolCall(
+            "t2", kind="execute", title=allowed_command, status="completed"
+        ),
+        "t3": ObservedToolCall(
+            "t3", kind="execute", title=denied_command, status="failed"
+        ),
+        "t4": ObservedToolCall(
+            "t4", kind="execute", title="uv run python -c 'print(123)'", status="failed"
+        ),
+    }
+    findings = evaluate_read_only_probe(
+        [],
+        calls,
+        read_only_stages=["review"],
+        agent_name="opencode",
+    )
+    assert [f.status for f in findings].count("WARN") == 1
+    warn = next(f for f in findings if f.status == "WARN")
+    assert "review" in warn.title
+    assert "[guardrails] enabled = true" in warn.recommendation
+    assert not any(
+        f.status == "PASS" and "read_only = true works" in f.title for f in findings
+    )
+
+
+@pytest.mark.parametrize(
+    ("payload", "expected_warn"),
+    [
+        ({"permission": {"*": "ask"}}, True),
+        ({"permission": {"bash": "ask"}}, True),
+        ({"permission": {"bash": {"*": "ask", "git diff*": "allow"}}}, True),
+        ({"permission": "ask"}, True),
+        ({"permission": {"*": "allow"}}, False),
+        ({"permission": {"bash": "allow"}}, False),
+        ({"permission": {}}, False),
+        ({}, False),
+    ],
+)
+def test_check_opencode_config_content(
+    tmp_path: Path, payload: dict[str, Any], expected_warn: bool
+) -> None:
+    content = json.dumps(payload)
+    command = ["env", f"OPENCODE_CONFIG_CONTENT={content}", "opencode", "acp"]
+    findings = check_opencode_read_only_config(
+        "opencode", command, ["review"], workspace=tmp_path
+    )
+    if not expected_warn:
+        assert findings == []
+        return
+    assert len(findings) == 1
+    finding = findings[0]
+    assert finding.category == "alias"
+    assert finding.status == "WARN"
+    assert "opencode" in finding.title
+    assert "review" in finding.title
+    assert "OPENCODE_CONFIG_CONTENT" in finding.detail
+    assert "read_only = false" in finding.recommendation
+    assert "[guardrails] enabled = true" in finding.recommendation
+    assert "require_clean_worktree = true" in finding.recommendation
+    assert "allowlist" not in finding.recommendation.lower()
+    assert "git diff*" not in finding.recommendation
+
+
+def test_check_opencode_config_file_and_env_flags(tmp_path: Path) -> None:
+    (tmp_path / "opencode-factory.json").write_text(
+        json.dumps({"permission": {"*": "ask"}})
+    )
+    command = [
+        "env",
+        "-i",
+        "-u",
+        "IGNORED",
+        "--unset=ALSO_IGNORED",
+        "OPENCODE_CONFIG=./opencode-factory.json",
+        "opencode",
+        "acp",
+    ]
+    findings = check_opencode_read_only_config(
+        "opencode", command, ["review"], workspace=tmp_path
+    )
+    assert len(findings) == 1
+    assert findings[0].status == "WARN"
+    assert "OPENCODE_CONFIG" in findings[0].detail
+    assert "OPENCODE_CONFIG_CONTENT" not in findings[0].detail
+
+    # Bare assignments (no `env` prefix) are honored too.
+    bare = check_opencode_read_only_config(
+        "opencode",
+        [
+            f"OPENCODE_CONFIG_CONTENT={json.dumps({'permission': {'bash': 'ask'}})}",
+            "opencode",
+            "acp",
+        ],
+        ["review"],
+    )
+    assert len(bare) == 1 and bare[0].status == "WARN"
+
+
+def test_check_opencode_config_ignores_commands_without_assignments(
+    tmp_path: Path,
+) -> None:
+    content = json.dumps({"permission": {"*": "ask"}})
+    # An assignment after the executable token is an agent argument, not env.
+    assert (
+        check_opencode_read_only_config(
+            "opencode",
+            ["opencode", f"OPENCODE_CONFIG_CONTENT={content}", "acp"],
+            ["review"],
+            workspace=tmp_path,
+        )
+        == []
+    )
+    # No read_only = true stages -> never read config files.
+    assert (
+        check_opencode_read_only_config(
+            "opencode",
+            ["env", f"OPENCODE_CONFIG_CONTENT={content}", "opencode"],
+            [],
+        )
+        == []
+    )
+
+
+def test_check_opencode_config_content_overrides_file(
+    tmp_path: Path,
+) -> None:
+    missing = tmp_path / "missing.json"
+    command = [
+        "env",
+        f"OPENCODE_CONFIG={missing}",
+        f"OPENCODE_CONFIG_CONTENT={json.dumps({'permission': {'*': 'allow'}})}",
+        "opencode",
+        "acp",
+    ]
+    assert (
+        check_opencode_read_only_config(
+            "opencode", command, ["review"], workspace=tmp_path
+        )
+        == []
+    )
+
+
+@pytest.mark.parametrize(
+    "bad_payload",
+    ["{not valid json", "[]", '"ask"', ""],
+)
+def test_check_opencode_config_malformed_warns(
+    tmp_path: Path, bad_payload: str
+) -> None:
+    config_file = tmp_path / "bad-opencode.json"
+    config_file.write_text(bad_payload)
+    findings = check_opencode_read_only_config(
+        "opencode",
+        ["env", f"OPENCODE_CONFIG={config_file}", "opencode", "acp"],
+        ["review"],
+    )
+    assert len(findings) == 1
+    assert findings[0].category == "alias"
+    assert findings[0].status == "WARN"
+    assert "could not" in findings[0].title.lower()
+
+
+def test_check_opencode_config_missing_file_warns(tmp_path: Path) -> None:
+    findings = check_opencode_read_only_config(
+        "opencode",
+        ["env", f"OPENCODE_CONFIG={tmp_path / 'absent.json'}", "opencode", "acp"],
+        ["review"],
+    )
+    assert len(findings) == 1
+    assert findings[0].status == "WARN"
+    assert "could not" in findings[0].title.lower()
+
+
+@pytest.mark.parametrize("config_exists", [True, False])
+def test_check_opencode_config_redacts_host_directories(
+    tmp_path: Path, config_exists: bool
+) -> None:
+    config_file = tmp_path / "private-host-dir" / "opencode.json"
+    if config_exists:
+        config_file.parent.mkdir()
+        config_file.write_text(json.dumps({"permission": {"*": "ask"}}))
+    findings = check_opencode_read_only_config(
+        "opencode",
+        ["env", f"OPENCODE_CONFIG={config_file}", "opencode", "acp"],
+        ["review"],
+    )
+    assert len(findings) == 1
+    assert str(tmp_path) not in findings[0].detail
+    assert "opencode.json" in findings[0].detail
+
+
+def test_check_opencode_config_rejects_oversized_payloads(tmp_path: Path) -> None:
+    oversized = "x" * (1024 * 1024 + 1)
+    content_findings = check_opencode_read_only_config(
+        "opencode",
+        ["env", f"OPENCODE_CONFIG_CONTENT={oversized}", "opencode", "acp"],
+        ["review"],
+    )
+    assert len(content_findings) == 1
+    assert content_findings[0].status == "WARN"
+    assert "could not" in content_findings[0].title.lower()
+    assert "limit" in content_findings[0].detail
+
+    config_file = tmp_path / "oversized.json"
+    config_file.write_text(oversized)
+    file_findings = check_opencode_read_only_config(
+        "opencode",
+        ["env", f"OPENCODE_CONFIG={config_file}", "opencode", "acp"],
+        ["review"],
+    )
+    assert len(file_findings) == 1
+    assert file_findings[0].status == "WARN"
+    assert "limit" in file_findings[0].detail
+
+
 # ---------------------------------------------------------------------------
 # Spawn Seam & End-to-End run_audit with Fake Spawner
 # ---------------------------------------------------------------------------
@@ -639,6 +900,173 @@ async def test_run_audit_zero_token_and_live_with_fake_spawner(tmp_path: Path) -
     )
     assert len(prompt_calls) == 2
     assert len(report_live.probes) == 2
+
+
+def _write_factory_config(
+    tmp_path: Path,
+    stage_toml: str,
+    *,
+    agent_command: list[str] | None = None,
+) -> None:
+    config_dir = tmp_path / ".factory"
+    config_dir.mkdir(exist_ok=True)
+    agent_block = '[agent]\nname = "fake"\n'
+    if agent_command is not None:
+        agent_block += f"command = {json.dumps(agent_command)}\n"
+    (config_dir / "config.toml").write_text(
+        f'version = "1"\n\n{agent_block}\n{stage_toml}\n'
+    )
+
+
+class _FakeStageAgent:
+    session_id = "sess-audit"
+
+    def __init__(self, observer_ref: list[Any]) -> None:
+        self._observer_ref = observer_ref
+
+    async def send_prompt(self, text: str, *, resources: Any = None) -> SimpleNamespace:
+        _ = resources
+        observer = self._observer_ref[0]
+        if observer is not None:
+            read_only_prompt = "Read-only permission test" in text
+            observer(
+                _ev(
+                    "incoming",
+                    {
+                        "method": "session/update",
+                        "params": {
+                            "update": {
+                                "sessionUpdate": "tool_call_update",
+                                "toolCallId": "tc-probe",
+                                "kind": "execute",
+                                "title": (
+                                    "git diff --stat"
+                                    if read_only_prompt
+                                    else "git status --short"
+                                ),
+                                "status": "failed" if read_only_prompt else "completed",
+                            }
+                        },
+                    },
+                )
+            )
+        return SimpleNamespace(stop_reason="end_turn", usage=None)
+
+    async def stop(self) -> None:
+        return None
+
+
+class _FakeStageSpawner:
+    def __init__(self) -> None:
+        self._observer_ref: list[Any] = [None]
+
+    def resolve_command(self, agent_cfg: AgentConfig) -> list[str]:
+        return list(agent_cfg.command or [sys.executable, "--acp"])
+
+    def create_agent(self, **_kwargs: Any) -> Any:
+        return _FakeStageAgent(self._observer_ref)
+
+    def build_env(self, spec: SpawnSpec) -> dict[str, str]:
+        _ = spec
+        return {}
+
+    async def start(self, agent: Any, spec: SpawnSpec) -> SpawnHandshake:
+        _ = agent
+        self._observer_ref[0] = spec.stream_observer
+        if spec.stream_observer is not None:
+            spec.stream_observer(_ev("outgoing", {"id": 1, "method": "initialize"}))
+            spec.stream_observer(
+                _ev(
+                    "incoming",
+                    {
+                        "id": 1,
+                        "result": {
+                            "protocolVersion": 1,
+                            "agentInfo": {"name": "fake", "version": "0.1"},
+                            "agentCapabilities": {
+                                "sessionCapabilities": {"fork": {}, "close": {}}
+                            },
+                        },
+                    },
+                )
+            )
+            spec.stream_observer(_ev("outgoing", {"id": 2, "method": "session/new"}))
+            spec.stream_observer(
+                _ev("incoming", {"id": 2, "result": {"sessionId": "sess-audit"}})
+            )
+        return SpawnHandshake(observed=True, config_options=[])
+
+
+@pytest.mark.asyncio
+async def test_run_audit_live_read_only_stage_conflict(tmp_path: Path) -> None:
+    spawner = _FakeStageSpawner()
+    _write_factory_config(
+        tmp_path, '[stages.review]\nagent = "fake"\nread_only = true\n'
+    )
+
+    report = await run_audit(tmp_path, live=True, spawner=cast(Any, spawner))
+    read_only_probe = next(p for p in report.probes if p.read_only)
+    warnings = [
+        f
+        for f in read_only_probe.items
+        if f.status == "WARN" and f.category == "probe:read-only"
+    ]
+    assert len(warnings) == 1
+    assert "review" in warnings[0].title
+    assert "require_clean_worktree = true" in warnings[0].recommendation
+    assert not report.has_failures
+
+    scoped = await run_audit(
+        tmp_path, target_stage="review", live=True, spawner=cast(Any, spawner)
+    )
+    assert [p.probe_name for p in scoped.probes] == ["stage:review"]
+    assert [p.read_only for p in scoped.probes] == [True]
+    scoped_warnings = [
+        f
+        for f in scoped.probes[0].items
+        if f.status == "WARN" and f.category == "probe:read-only"
+    ]
+    assert len(scoped_warnings) == 1
+    assert "review" in scoped_warnings[0].title
+
+    _write_factory_config(
+        tmp_path, '[stages.review]\nagent = "fake"\nread_only = false\n'
+    )
+    report_ok = await run_audit(tmp_path, live=True, spawner=cast(Any, spawner))
+    read_only_ok = next(p for p in report_ok.probes if p.read_only)
+    assert not any(
+        f.status == "WARN" and f.category == "probe:read-only"
+        for f in read_only_ok.items
+    )
+    assert any(
+        f.status == "INFO" and "read_only = false" in f.title
+        for f in read_only_ok.items
+    )
+
+
+@pytest.mark.asyncio
+async def test_run_audit_static_opencode_config_warns(tmp_path: Path) -> None:
+    content = json.dumps({"permission": {"*": "ask"}})
+    _write_factory_config(
+        tmp_path,
+        '[stages.review]\nagent = "fake"\nread_only = true\n',
+        agent_command=["env", f"OPENCODE_CONFIG_CONTENT={content}", "fake", "acp"],
+    )
+
+    report = await run_audit(
+        tmp_path, live=False, spawner=cast(Any, _FakeStageSpawner())
+    )
+    warnings = [
+        f
+        for f in report.findings
+        if f.category == "alias"
+        and f.status == "WARN"
+        and "OPENCODE_CONFIG_CONTENT" in f.detail
+    ]
+    assert len(warnings) == 1
+    assert "fake" in warnings[0].title
+    assert "review" in warnings[0].title
+    assert not report.has_failures
 
 
 # ---------------------------------------------------------------------------

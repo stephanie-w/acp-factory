@@ -48,6 +48,9 @@ No separate read-only alias is required: OpenCode runs read-only inspection comm
 > With `OPENCODE_CONFIG` set to `{"permission": {"*": "ask"}}`, use `read_only = false` + `[guardrails] enabled = true` on stages that run shell commands (`triage`, `review`, `retro`, `refactor-review`) so `factory-guardrails` evaluates every command without maintaining a shell allowlist (ADR-0002). Review stages (`review`, `refactor-review`) default to `require_clean_worktree = true`, which automatically passes `--deny-writes` to `factory-guardrails` and allows `branch_concurrency = 2` (parallel forked review branches).
 > *(Or pass `OPENCODE_CONFIG_CONTENT='...'` if you also want it to override any repo-local `./opencode.json`.)* Verify enforcement with `acp-factory audit --agent opencode --live`.
 
+> [!NOTE]
+> **Audit coverage for `read_only = true` stages:** Zero-token `acp-factory audit` inspects the `OPENCODE_CONFIG` / `OPENCODE_CONFIG_CONTENT` assignments in the resolved alias command and warns when the OpenCode config asks on `bash` (`"*": "ask"`, `"bash": "ask"`, or `"bash": {"*": "ask"}`) while configured stages target `opencode` with `read_only = true`. `acp-factory audit --live` additionally warns when `git diff --stat` / `rg` are denied under `--read-only` for an agent that still has `read_only = true` stages. Both warnings recommend only the ADR-0002 / [#204](https://github.com/stephanie-w/acp-factory/issues/204) path: `read_only = false` + `[guardrails] enabled = true`, plus `require_clean_worktree = true` for stages with `branch_concurrency > 1`.
+
 ---
 
 ## 3. `acp-factory` Configuration (`.factory/config.toml`)
