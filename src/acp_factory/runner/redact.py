@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 import re
 from collections.abc import Mapping
-from typing import Any
+from typing import cast
 
 from ..env import is_sensitive_env
 
@@ -77,12 +77,12 @@ def redact_secrets(
     return _redact_with_values(text, _sensitive_env_values(env, min_env_len))
 
 
-def redact_json_value(
-    value: Any,
+def redact_json_value[T](
+    value: T,
     *,
     env: Mapping[str, str] | None = None,
     min_env_len: int = DEFAULT_MIN_ENV_VALUE_LEN,
-) -> Any:
+) -> T:
     """Recursively redact string leaves in JSON-like data.
 
     Dictionary keys are preserved so persisted JSON schemas stay intact. Lists
@@ -91,7 +91,7 @@ def redact_json_value(
     """
     sensitive_values = _sensitive_env_values(env, min_env_len)
 
-    def _walk(item: Any) -> Any:
+    def _walk(item: object) -> object:
         if isinstance(item, str):
             return _redact_with_values(item, sensitive_values)
         if isinstance(item, dict):
@@ -102,4 +102,4 @@ def redact_json_value(
             return tuple(_walk(inner) for inner in item)
         return item
 
-    return _walk(value)
+    return cast(T, _walk(value))

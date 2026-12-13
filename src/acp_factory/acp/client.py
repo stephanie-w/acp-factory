@@ -15,8 +15,17 @@ from pathlib import Path
 from types import TracebackType
 from typing import TYPE_CHECKING, Any
 
+from acp.connection import StreamEvent
+from acp.schema import (
+    ListSessionsResponse,
+    SessionConfigOptionBoolean,
+    SessionConfigOptionSelect,
+    SessionConfigSelectGroup,
+    SessionConfigSelectOption,
+)
 from acpterm import agent_cache as acpterm_agent_cache
 from acpterm.acp_agent import ACPAgent
+from acpterm.hooks import HookDefinition
 from rich.console import Console
 from rich.markup import escape as escape_markup
 
@@ -37,10 +46,13 @@ from .events import TurnEventTracker, TurnSummary, extract_usage_metrics
 from .permissions import PermissionDenialObserver, PermissionEvent
 from .spawn import (
     AcptermProcessSpawner,
+    ConfigOption,
     ForkUnsupportedError,
     ProcessSpawner,
     SpawnSpec,
 )
+
+type ConfigOptionLike = ConfigOption | Mapping[str, object]
 
 if TYPE_CHECKING:
     from ..runner.guardrails import GuardrailDecision
@@ -98,7 +110,7 @@ class FactoryACPClient:
         thought_max_chars: int | None = None,
         fork_from: str | None = None,
         spawner: ProcessSpawner | None = None,
-        stream_observer: Callable[[Any], None] | None = None,
+        stream_observer: Callable[[StreamEvent], None] | None = None,
         stop_on_denial: bool = False,
         strict_denials: bool = False,
     ) -> None:
@@ -234,6 +246,15 @@ class FactoryACPClient:
             logger.debug("Could not list ACP sessions for title lookup: %s", exc)
             return None
 
+        if isinstance(response, ListSessionsResponse):
+            for session in response.sessions:
+                if session.session_id != session_id:
+                    continue
+                if isinstance(session.title, str) and session.title.strip():
+                    return session.title.strip()
+                return None
+            return None
+
         for session in getattr(response, "sessions", None) or []:
             if getattr(session, "session_id", None) != session_id:
                 continue
@@ -272,10 +293,8 @@ class FactoryACPClient:
         self.forked = False
         self._denial_observer = None
 
-        hooks: list[Any] = []
+        hooks: list[HookDefinition] = []
         if self.guardrails and self.guardrails.enabled:
-            from acpterm.hooks import HookDefinition
-
             hook_cmd = f'"{sys.executable}" -m acp_factory.runner.guardrails'
             for res_dir in self.resource_dirs:
                 hook_cmd += f' --resources-dir "{res_dir}"'
@@ -360,7 +379,7 @@ class FactoryACPClient:
             await self.stop()
             raise
 
-    def _compose_stream_observer(self) -> Callable[[Any], None] | None:
+    def _compose_stream_observer(self) -> Callable[[StreamEvent], None] | None:
         """Compose the denial observer with any caller-supplied stream observer.
 
         With ``stop_on_denial`` disabled the caller's observer (possibly None)
@@ -381,7 +400,7 @@ class FactoryACPClient:
         if caller_observer is None:
             return observer
 
-        def composed(event: Any) -> None:
+        def composed(event: StreamEvent) -> None:
             observer(event)
             caller_observer(event)
 
@@ -411,15 +430,28 @@ class FactoryACPClient:
         )
 
     @staticmethod
-    def _option_field(option: Any, key: str, default: Any = None) -> Any:
-        """Read a config-option field from either an ACP object or a cached dict."""
+    def _option_category(option: ConfigOptionLike) -> str | None:
         if isinstance(option, Mapping):
-            return option.get(key, default)
-        return getattr(option, key, default)
+            val = option.get("category")
+            return val if isinstance(val, str) else None
+        return option.category
+
+    @staticmethod
+    def _option_id(option: ConfigOptionLike) -> str | None:
+        if isinstance(option, Mapping):
+            val = option.get("id")
+            return val if isinstance(val, str) else None
+        return option.id
+
+    @staticmethod
+    def _is_boolean_option(option: ConfigOptionLike) -> bool:
+        if isinstance(option, Mapping):
+            return option.get("type") == "boolean"
+        return isinstance(option, SessionConfigOptionBoolean)
 
     def _resolve_config_options(
-        self, *, observed: bool, config_options: Any
-    ) -> list[Any]:
+        self, *, observed: bool, config_options: Sequence[ConfigOption] | None
+    ) -> list[ConfigOptionLike]:
         """Return the session's advertised config options.
 
         A live handshake wins even when it advertises none, so stale on-disk
@@ -434,34 +466,57 @@ class FactoryACPClient:
         return list(cached) if cached else []
 
     @classmethod
-    def _find_thought_level_option(cls, options: list[Any]) -> Any | None:
+    def _find_thought_level_option(
+        cls, options: Sequence[ConfigOptionLike]
+    ) -> ConfigOptionLike | None:
         """Select the thought-level option, preferring the ACP category over its id."""
         for option in options:
-            if cls._option_field(option, "category") == "thought_level":
+            if cls._option_category(option) == "thought_level":
                 return option
         for option in options:
-            if cls._option_field(option, "id") == "thought_level":
+            if cls._option_id(option) == "thought_level":
                 return option
         return None
 
     @classmethod
-    def _select_values(cls, option: Any) -> list[str]:
+    def _select_values(cls, option: ConfigOptionLike) -> list[str]:
         """Extract valid value ids from flat/groups ACP options and cached dicts."""
         values: list[str] = []
-        for item in cls._option_field(option, "options", []) or []:
-            value = cls._option_field(item, "value")
-            if isinstance(value, str):
-                values.append(value)
-                continue
-            item_id = cls._option_field(item, "id")
-            if isinstance(item_id, str):
-                values.append(item_id)
-            for sub in cls._option_field(item, "options", []) or []:
-                sub_value = cls._option_field(sub, "value")
-                if not isinstance(sub_value, str):
-                    sub_value = cls._option_field(sub, "id")
-                if isinstance(sub_value, str):
-                    values.append(sub_value)
+        if isinstance(option, SessionConfigOptionSelect):
+            for item in option.options:
+                if isinstance(item, SessionConfigSelectOption):
+                    values.append(item.value)
+                elif isinstance(item, SessionConfigSelectGroup):
+                    values.extend(sub.value for sub in item.options)
+            return values
+        if isinstance(option, Mapping):
+            raw_items = option.get("options")
+            if not isinstance(raw_items, Sequence) or isinstance(
+                raw_items, (str, bytes)
+            ):
+                return values
+            for item in raw_items:
+                if not isinstance(item, Mapping):
+                    continue
+                value = item.get("value")
+                if isinstance(value, str):
+                    values.append(value)
+                    continue
+                item_id = item.get("id")
+                if isinstance(item_id, str):
+                    values.append(item_id)
+                sub_items = item.get("options")
+                if isinstance(sub_items, Sequence) and not isinstance(
+                    sub_items, (str, bytes)
+                ):
+                    for sub in sub_items:
+                        if not isinstance(sub, Mapping):
+                            continue
+                        sub_value = sub.get("value")
+                        if not isinstance(sub_value, str):
+                            sub_value = sub.get("id")
+                        if isinstance(sub_value, str):
+                            values.append(sub_value)
         return values
 
     def _warn(self, message: str) -> None:
@@ -470,7 +525,11 @@ class FactoryACPClient:
             console.print(f"[yellow]Warning: {escape_markup(message)}[/yellow]")
 
     async def _apply_thought_level(
-        self, level: str, *, observed: bool, config_options: Any
+        self,
+        level: str,
+        *,
+        observed: bool,
+        config_options: Sequence[ConfigOption] | None,
     ) -> None:
         """Apply ``level`` through the ACP session's ``thought_level`` config option.
 
@@ -489,7 +548,7 @@ class FactoryACPClient:
             )
             return
 
-        option_id = self._option_field(option, "id")
+        option_id = self._option_id(option)
         if not isinstance(option_id, str) or not option_id:
             self._warn(
                 f"Cannot apply thought_level '{level}' for agent "
@@ -528,10 +587,10 @@ class FactoryACPClient:
             console.print(f"[dim]\\[thought_level][/dim] {escape_markup(str(coerced))}")
 
     def _coerce_thought_level(
-        self, option: Any, option_id: str, level: str
+        self, option: ConfigOptionLike, option_id: str, level: str
     ) -> str | bool | None:
         """Validate ``level`` against the advertised option, or warn and return None."""
-        if self._option_field(option, "type") == "boolean":
+        if self._is_boolean_option(option):
             lowered = level.casefold()
             if lowered in _BOOLEAN_TRUE_VALUES:
                 return True

@@ -15,6 +15,8 @@ from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
+from acp.connection import StreamEvent
+
 if TYPE_CHECKING:
     from ..runner.guardrails import GuardrailDecision
 
@@ -61,7 +63,7 @@ _MYSQL_PASSWORD_FLAG_RE = re.compile(
 class PermissionEvent:
     """One observed ``session/request_permission`` round-trip."""
 
-    request_id: Any
+    request_id: int | str | None
     tool_call_id: str
     kind: str
     title: str
@@ -111,13 +113,13 @@ class _ToolCallMetadata:
     raw_input: dict[str, Any] = field(default_factory=dict)
 
 
-def extract_locations(raw_locations: Any) -> list[str]:
+def extract_locations(raw_locations: object) -> list[str]:
     """Return non-empty path strings from an ACP ``locations`` array."""
     if not isinstance(raw_locations, list):
         return []
     locations: list[str] = []
     for location in raw_locations:
-        path: Any = (
+        path: object = (
             location.get("path")
             if isinstance(location, Mapping)
             else (location if isinstance(location, str) else None)
@@ -127,7 +129,7 @@ def extract_locations(raw_locations: Any) -> list[str]:
     return locations
 
 
-def extract_option_kinds(raw_options: Any) -> dict[str, str]:
+def extract_option_kinds(raw_options: object) -> dict[str, str]:
     """Map advertised ``optionId`` values to their ACP option kinds."""
     option_kinds: dict[str, str] = {}
     if not isinstance(raw_options, list):
@@ -198,7 +200,7 @@ class PermissionDenialObserver:
         self._guardrails_enabled = guardrails_enabled
         self._guardrail_evaluator = guardrail_evaluator
         self._strict_denials = strict_denials
-        self._pending: dict[Any, tuple[PermissionEvent, dict[str, str]]] = {}
+        self._pending: dict[int | str, tuple[PermissionEvent, dict[str, str]]] = {}
         self._tool_calls: dict[str, _ToolCallMetadata] = {}
         self._callback: Callable[[PermissionEvent], None] | None = None
         self._notified = False
@@ -210,35 +212,35 @@ class PermissionDenialObserver:
         self._callback = callback
         self._notified = False
 
-    def __call__(self, event: Any) -> None:
+    def __call__(self, event: StreamEvent) -> None:
         """Process one ACP stream event without breaking the transport on junk."""
         try:
             self._process(event)
         except Exception as exc:  # Malformed frames must never kill the stream.
             logger.debug("Ignoring malformed permission stream event: %s", exc)
 
-    def _process(self, event: Any) -> None:
-        msg = getattr(event, "message", None)
+    def _process(self, event: StreamEvent) -> None:
+        msg = event.message
         if not isinstance(msg, Mapping):
             return
-        direction_raw = getattr(event, "direction", "")
+        direction_raw = event.direction
         direction = str(getattr(direction_raw, "value", direction_raw)).lower()
         method = msg.get("method")
         msg_id = msg.get("id")
 
         if "outgoing" in direction:
-            if not isinstance(method, str) and msg_id is not None:
+            if not isinstance(method, str) and isinstance(msg_id, (int, str)):
                 self._record_response(msg_id, msg)
             return
 
-        if isinstance(method, str) and msg_id is not None:
+        if isinstance(method, str) and isinstance(msg_id, (int, str)):
             if method == "session/request_permission":
                 self._record_request(msg_id, msg.get("params"))
             return
         if isinstance(method, str) and method == "session/update":
             self._record_session_update(msg.get("params"))
 
-    def _record_request(self, request_id: Any, params: Any) -> None:
+    def _record_request(self, request_id: int | str, params: object) -> None:
         if not isinstance(params, Mapping):
             return
         tool_call = params.get("toolCall")
@@ -270,7 +272,7 @@ class PermissionDenialObserver:
             extract_option_kinds(params.get("options")),
         )
 
-    def _record_response(self, request_id: Any, msg: Mapping[str, Any]) -> None:
+    def _record_response(self, request_id: int | str, msg: Mapping[str, Any]) -> None:
         pending = self._pending.pop(request_id, None)
         if pending is None:
             return
@@ -334,7 +336,7 @@ class PermissionDenialObserver:
             return
         self._notify(event)
 
-    def _record_session_update(self, params: Any) -> None:
+    def _record_session_update(self, params: object) -> None:
         if not isinstance(params, Mapping):
             return
         update = params.get("update", params)
@@ -406,7 +408,7 @@ def _is_gh_tool_call(metadata: _ToolCallMetadata) -> bool:
     return title == "gh" or title.startswith("gh ") or " gh " in f" {title} "
 
 
-def _iter_text_values(value: Any) -> Iterator[str]:
+def _iter_text_values(value: object) -> Iterator[str]:
     """Yield every string nested in a JSON-like tool-call payload."""
     if isinstance(value, str):
         yield value
@@ -434,7 +436,7 @@ _EXIT_CODE_KEYS: tuple[str, ...] = (
 )
 
 
-def _extract_exit_code(payload: Any) -> int | None:
+def _extract_exit_code(payload: object) -> int | None:
     """Return an integer exit code from a ``rawOutput`` mapping, if present."""
     if not isinstance(payload, Mapping):
         return None
@@ -460,7 +462,7 @@ def _is_failed_tool_call_update(update: Mapping[str, Any]) -> bool:
     return exit_code is not None and exit_code != 0
 
 
-def _find_policy_line(value: Any) -> str | None:
+def _find_policy_line(value: object) -> str | None:
     """Return a line starting with ``[acp-factory policy]`` in *value*, if any."""
     for text in _iter_text_values(value):
         for line in text.splitlines():
@@ -470,7 +472,7 @@ def _find_policy_line(value: Any) -> str | None:
     return None
 
 
-def _is_sensitive_key(key: Any) -> bool:
+def _is_sensitive_key(key: object) -> bool:
     """Return whether a rawInput key name conventionally holds a secret."""
     return isinstance(key, str) and any(
         token in key.lower() for token in _SENSITIVE_KEY_TOKENS
@@ -491,7 +493,7 @@ def _redact_inline_secrets(text: str) -> str:
     )
 
 
-def _redact_diagnostic_raw_input(value: Any) -> Any:
+def _redact_diagnostic_raw_input(value: object) -> object:
     """Redact secret-shaped keys and inline credentials in a JSON-like value."""
     if isinstance(value, Mapping):
         return {
@@ -530,7 +532,7 @@ def _truncate_json_serialized(serialized: str, max_chars: int) -> str:
     return f"{serialized[:cut]}..." if cut else "..."
 
 
-def _format_raw_input(raw_input: Any) -> str:
+def _format_raw_input(raw_input: object) -> str:
     """Render redacted ``rawInput`` as compact, truncated JSON."""
     from ..runner.redact import redact_json_value
 

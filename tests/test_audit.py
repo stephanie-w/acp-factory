@@ -6,12 +6,13 @@ import json
 import subprocess
 import sys
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import patch
 
 import acpterm.acp_agent as acpterm_agent_mod
 import pytest
+from acp.connection import StreamDirection, StreamEvent
+from acp.schema import PromptResponse
 from typer.testing import CliRunner
 
 from acp_factory.acp.spawn import AcptermProcessSpawner, SpawnHandshake, SpawnSpec
@@ -50,8 +51,8 @@ from acp_factory.config import (
 from acp_factory.resources import resolve_skill_paths
 
 
-def _ev(direction: str, message: dict[str, Any]) -> SimpleNamespace:
-    return SimpleNamespace(direction=direction, message=message)
+def _ev(direction: str, message: dict[str, Any]) -> StreamEvent:
+    return StreamEvent(direction=StreamDirection(direction), message=message)
 
 
 # ---------------------------------------------------------------------------
@@ -810,7 +811,7 @@ async def test_run_audit_zero_token_and_live_with_fake_spawner(tmp_path: Path) -
 
         async def send_prompt(
             self, text: str, *, resources: Any = None
-        ) -> SimpleNamespace:
+        ) -> PromptResponse:
             _ = resources
             prompt_calls.append(text)
             obs = self._observer_ref[0]
@@ -832,7 +833,7 @@ async def test_run_audit_zero_token_and_live_with_fake_spawner(tmp_path: Path) -
                         },
                     )
                 )
-            return SimpleNamespace(stop_reason="end_turn", usage=None)
+            return PromptResponse(stop_reason="end_turn", usage=None)
 
         async def stop(self) -> None:
             return None
@@ -924,7 +925,7 @@ class _FakeStageAgent:
     def __init__(self, observer_ref: list[Any]) -> None:
         self._observer_ref = observer_ref
 
-    async def send_prompt(self, text: str, *, resources: Any = None) -> SimpleNamespace:
+    async def send_prompt(self, text: str, *, resources: Any = None) -> PromptResponse:
         _ = resources
         observer = self._observer_ref[0]
         if observer is not None:
@@ -950,7 +951,7 @@ class _FakeStageAgent:
                     },
                 )
             )
-        return SimpleNamespace(stop_reason="end_turn", usage=None)
+        return PromptResponse(stop_reason="end_turn", usage=None)
 
     async def stop(self) -> None:
         return None

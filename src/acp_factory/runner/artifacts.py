@@ -78,7 +78,7 @@ class BranchRunOutcome:
     used_skills: list[str] = field(default_factory=list)
 
 
-def _iter_leaf_strings(value: Any) -> list[str]:
+def _iter_leaf_strings(value: object) -> list[str]:
     """Return every string leaf nested under ``value`` without scanning keys."""
     if isinstance(value, str):
         return [value]

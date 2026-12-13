@@ -7,12 +7,17 @@ import logging
 import os
 from io import StringIO
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from _fakes import FakeACPSpawner
+from acp.schema import (
+    SessionConfigOptionBoolean,
+    SessionConfigOptionSelect,
+    SessionConfigSelectGroup,
+    SessionConfigSelectOption,
+)
 
 from acp_factory.acp.client import FactoryACPClient
 from acp_factory.acp.spawn import ForkUnsupportedError, SpawnHandshake, SpawnSpec
@@ -612,23 +617,27 @@ def _thought_level_option(
     category: str | None = "thought_level",
     values: tuple[str, ...] = ("low", "medium", "high"),
     grouped: bool = False,
-) -> SimpleNamespace:
-    """Build a stand-in for an ACP SessionConfigOptionSelect (flat or grouped)."""
+) -> SessionConfigOptionSelect:
+    """Build a real ACP SessionConfigOptionSelect (flat or grouped)."""
     if grouped:
-        items = [
-            SimpleNamespace(
+        items: list[SessionConfigSelectOption] | list[SessionConfigSelectGroup] = [
+            SessionConfigSelectGroup(
                 group="effort",
                 name="Effort",
-                options=[SimpleNamespace(value=value, name=value) for value in values],
+                options=[
+                    SessionConfigSelectOption(value=value, name=value)
+                    for value in values
+                ],
             )
         ]
     else:
-        items = [SimpleNamespace(value=value, name=value) for value in values]
-    return SimpleNamespace(
+        items = [SessionConfigSelectOption(value=value, name=value) for value in values]
+    return SessionConfigOptionSelect(
         id=option_id,
         name="Thought level",
         type="select",
         category=category,
+        current_value=values[0] if values else "",
         options=items,
     )
 
@@ -739,8 +748,12 @@ async def test_thought_level_matches_option_id_and_grouped_values(
 
 async def test_thought_level_boolean_option_coercion(tmp_path: Path) -> None:
     """AC-3: boolean thought_level options receive a real boolean value."""
-    option = SimpleNamespace(
-        id="thinking", name="Thinking", type="boolean", category="thought_level"
+    option = SessionConfigOptionBoolean(
+        id="thinking",
+        name="Thinking",
+        type="boolean",
+        category="thought_level",
+        current_value=False,
     )
 
     client, agent, _ = await _start_client_with_handshake(
@@ -769,8 +782,13 @@ async def test_thought_level_unsupported_agent_warns_and_continues(
 ) -> None:
     """AC-4: an agent without the option produces a warning instead of a crash."""
     buf = StringIO()
-    model_option = SimpleNamespace(
-        id="model", name="Model", type="select", category="model", options=[]
+    model_option = SessionConfigOptionSelect(
+        id="model",
+        name="Model",
+        type="select",
+        category="model",
+        current_value="",
+        options=[],
     )
 
     client, agent, _ = await _start_client_with_handshake(
@@ -830,8 +848,12 @@ async def test_thought_level_invalid_value_warns_without_rpc(
 async def test_thought_level_invalid_boolean_warns_without_rpc(tmp_path: Path) -> None:
     """AC-4: unrecognized boolean strings warn instead of coercing silently."""
     buf = StringIO()
-    option = SimpleNamespace(
-        id="thinking", name="Thinking", type="boolean", category="thought_level"
+    option = SessionConfigOptionBoolean(
+        id="thinking",
+        name="Thinking",
+        type="boolean",
+        category="thought_level",
+        current_value=False,
     )
 
     await _start_client_with_handshake(

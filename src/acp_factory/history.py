@@ -150,14 +150,14 @@ class IssueLifecycleSummary:
     used_skills: tuple[str, ...] = ()
 
 
-def _non_negative_int(value: Any) -> int:
+def _non_negative_int(value: object) -> int:
     """Return a non-negative int, or 0 for bools, non-ints, and negative values."""
     if isinstance(value, bool) or not isinstance(value, int) or value < 0:
         return 0
     return value
 
 
-def _non_negative_float(value: Any) -> float:
+def _non_negative_float(value: object) -> float:
     """Return a finite non-negative float, or 0.0 for bad or negative values."""
     if isinstance(value, bool) or not isinstance(value, int | float):
         return 0.0
@@ -167,7 +167,7 @@ def _non_negative_float(value: Any) -> float:
     return parsed
 
 
-def _skill_names(value: Any) -> tuple[str, ...]:
+def _skill_names(value: object) -> tuple[str, ...]:
     """Return sorted non-empty string skills from a list/tuple, ignoring anything else."""
     if not isinstance(value, list | tuple):
         return ()

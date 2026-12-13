@@ -7,7 +7,8 @@ from collections.abc import Sequence
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from types import TracebackType
+from typing import TYPE_CHECKING
 
 from rich.console import Console
 from rich.live import Live
@@ -480,7 +481,7 @@ class FactoryDisplay:
         *,
         enabled: bool = True,
         message: str = "Running agent turn...",
-    ) -> AbstractContextManager[Any]:
+    ) -> AbstractContextManager[object]:
         """Return a Rich status spinner in quiet mode while an agent turn runs."""
         if not enabled or not self.quiet:
             return nullcontext()
@@ -604,7 +605,7 @@ class ConcurrentBranchDisplay:
         self,
         exc_type: type[BaseException] | None,
         exc: BaseException | None,
-        traceback: Any,
+        traceback: TracebackType | None,
     ) -> None:
         had_live = self._live is not None
         try:
@@ -728,7 +729,7 @@ class _BranchDisplay(FactoryDisplay):
         *,
         enabled: bool = True,
         message: str = "Running agent turn...",
-    ) -> AbstractContextManager[Any]:
+    ) -> AbstractContextManager[object]:
         """Never nest a Rich status spinner inside concurrent branch execution."""
         return nullcontext()
 

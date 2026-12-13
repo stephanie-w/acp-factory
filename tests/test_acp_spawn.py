@@ -11,6 +11,16 @@ from typing import Any, cast
 import acpterm.acp_agent as acpterm_agent_mod
 import pytest
 from _fakes import FakeACPSpawner
+from acp.schema import (
+    AgentCapabilities,
+    ForkSessionResponse,
+    InitializeResponse,
+    NewSessionResponse,
+    SessionAdditionalDirectoriesCapabilities,
+    SessionCapabilities,
+    SessionConfigOptionSelect,
+    SessionForkCapabilities,
+)
 from acpterm import agent_cache as acpterm_agent_cache
 
 from acp_factory.acp.client import FactoryACPClient
@@ -110,7 +120,7 @@ async def test_start_installs_seam_and_restores_acpterm_globals(
         acpterm_agent_cache.store,
     )
     observed: dict[str, Any] = {}
-    option = SimpleNamespace(
+    option = SessionConfigOptionSelect(
         id="thought_level",
         name="Thought level",
         category="thought_level",
@@ -126,7 +136,7 @@ async def test_start_installs_seam_and_restores_acpterm_globals(
             observed["command"] = acpterm_agent_mod.resolve_agent_command("ignored")
             observed["spawn"] = acpterm_agent_mod.spawn_stdio_transport
             observed["store"] = acpterm_agent_cache.store
-            acpterm_agent_cache.store("ignored", config_options=cast(Any, [option]))
+            acpterm_agent_cache.store("ignored", config_options=[option])
 
     spec = SpawnSpec(
         command=["fake-agent", "--acp"],
@@ -426,18 +436,23 @@ async def test_additional_directories_handshake_handles_supported_and_unsupporte
         additional_directories=[res_dir],
     )
 
-    session_caps = SimpleNamespace(
-        additional_directories=SimpleNamespace() if supports_additional_dirs else None,
+    session_caps = SessionCapabilities(
+        additional_directories=(
+            SessionAdditionalDirectoriesCapabilities()
+            if supports_additional_dirs
+            else None
+        ),
         fork=None,
         resume=None,
     )
-    init_resp = SimpleNamespace(
-        agent_capabilities=SimpleNamespace(
+    init_resp = InitializeResponse(
+        protocol_version=1,
+        agent_capabilities=AgentCapabilities(
             session_capabilities=session_caps,
             load_session=False,
-        )
+        ),
     )
-    new_session_resp = SimpleNamespace(
+    new_session_resp = NewSessionResponse(
         session_id="sess-1",
         config_options=None,
         modes=None,
@@ -517,18 +532,19 @@ async def test_fork_handshake_forks_or_reports_unsupported(
         permission_hooks=[],
     )
 
-    session_caps = SimpleNamespace(
+    session_caps = SessionCapabilities(
         additional_directories=None,
-        fork=SimpleNamespace() if supports_fork else None,
+        fork=SessionForkCapabilities() if supports_fork else None,
         resume=None,
     )
-    init_resp = SimpleNamespace(
-        agent_capabilities=SimpleNamespace(
+    init_resp = InitializeResponse(
+        protocol_version=1,
+        agent_capabilities=AgentCapabilities(
             session_capabilities=session_caps,
             load_session=False,
-        )
+        ),
     )
-    forked_resp = SimpleNamespace(
+    forked_resp = ForkSessionResponse(
         session_id="sess-child",
         config_options=None,
         modes=None,

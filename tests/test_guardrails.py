@@ -1708,6 +1708,143 @@ async def test_tool_call_update_permission_guardrails(tmp_path: Path) -> None:
     )
     assert denied_execute.outcome.outcome == "cancelled"
 
+    locations_only_outside = ToolCallUpdate(
+        toolCallId="call-loc-outside",
+        title="Read outside via locations only",
+        kind="read",
+        locations=[ToolCallLocation(path="/etc/hosts")],
+    )
+    assert (
+        await client.request_permission("session", locations_only_outside, options)
+    ).outcome.outcome == "cancelled"
+
+    locations_only_inside = ToolCallUpdate(
+        toolCallId="call-loc-inside",
+        title="Read inside via locations only",
+        kind="read",
+        locations=[ToolCallLocation(path=str(inside))],
+    )
+    assert (
+        await client.request_permission("session", locations_only_inside, options)
+    ).outcome.outcome == "selected"
+
+    raw_input_only_outside = ToolCallUpdate(
+        toolCallId="call-raw-outside",
+        title="Read outside via rawInput only",
+        kind="read",
+        rawInput={"path": "/etc/hosts"},
+    )
+    assert (
+        await client.request_permission("session", raw_input_only_outside, options)
+    ).outcome.outcome == "cancelled"
+
+
+async def test_tool_call_update_permission_guardrails_deny_writes_and_resources(
+    tmp_path: Path,
+) -> None:
+    """AC-4: end-to-end ToolCallUpdate contract for --deny-writes and --resources-dir."""
+    from acp.schema import PermissionOption, ToolCallLocation, ToolCallUpdate
+    from acpterm.acp_agent import AgentClient
+    from acpterm.hooks import HookDefinition
+
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    inside = ws / "app.py"
+    inside.write_text("print('hi')\n")
+
+    res_dir = tmp_path / "resources"
+    res_dir.mkdir()
+    res_file = res_dir / "guide.md"
+    res_file.write_text("# Guide\n")
+
+    options = [
+        PermissionOption(optionId="allow-once", name="Allow once", kind="allow_once")
+    ]
+
+    deny_writes_client = AgentClient(
+        silent=True,
+        permission_hooks=[
+            HookDefinition(
+                name="factory-guardrails",
+                on="permission",
+                run=(
+                    f"{shlex.quote(sys.executable)} -m acp_factory.runner.guardrails "
+                    "--deny-writes"
+                ),
+            )
+        ],
+        project_root=ws,
+    )
+    for mutating_kind in ("edit", "delete", "move"):
+        mutating_call = ToolCallUpdate(
+            toolCallId=f"call-{mutating_kind}",
+            title=f"{mutating_kind} app.py",
+            kind=mutating_kind,
+            locations=[ToolCallLocation(path=str(inside))],
+            rawInput={"path": str(inside)},
+        )
+        res = await deny_writes_client.request_permission(
+            "session", mutating_call, options
+        )
+        assert res.outcome.outcome == "cancelled"
+
+    read_call = ToolCallUpdate(
+        toolCallId="call-read-inside",
+        title="Read app.py",
+        kind="read",
+        locations=[ToolCallLocation(path=str(inside))],
+        rawInput={"path": str(inside)},
+    )
+    assert (
+        await deny_writes_client.request_permission("session", read_call, options)
+    ).outcome.outcome == "selected"
+
+    safe_exec = ToolCallUpdate(
+        toolCallId="call-safe-exec",
+        title="git diff --stat",
+        kind="execute",
+        rawInput={"command": "git diff --stat"},
+    )
+    assert (
+        await deny_writes_client.request_permission("session", safe_exec, options)
+    ).outcome.outcome == "selected"
+
+    resources_client = AgentClient(
+        silent=True,
+        permission_hooks=[
+            HookDefinition(
+                name="factory-guardrails",
+                on="permission",
+                run=(
+                    f"{shlex.quote(sys.executable)} -m acp_factory.runner.guardrails "
+                    f"--resources-dir {shlex.quote(str(res_dir))}"
+                ),
+            )
+        ],
+        project_root=ws,
+    )
+    res_read = ToolCallUpdate(
+        toolCallId="call-res-read",
+        title="Read resource guide",
+        kind="read",
+        locations=[ToolCallLocation(path=str(res_file))],
+        rawInput={"path": str(res_file)},
+    )
+    assert (
+        await resources_client.request_permission("session", res_read, options)
+    ).outcome.outcome == "selected"
+
+    res_edit = ToolCallUpdate(
+        toolCallId="call-res-edit",
+        title="Edit resource guide",
+        kind="edit",
+        locations=[ToolCallLocation(path=str(res_file))],
+        rawInput={"path": str(res_file)},
+    )
+    assert (
+        await resources_client.request_permission("session", res_edit, options)
+    ).outcome.outcome == "cancelled"
+
 
 @pytest.mark.parametrize("kind", ["edit", "write", "delete", "move"])
 def test_guardrails_deny_writes_blocks_mutating_file_kinds(

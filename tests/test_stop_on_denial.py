@@ -15,6 +15,7 @@ from typing import Any, cast
 from unittest.mock import patch
 
 import pytest
+from acp.connection import StreamDirection, StreamEvent
 from rich.console import Console
 from typer.testing import CliRunner
 
@@ -56,8 +57,8 @@ _TOOL_CALL = {
 }
 
 
-def _frame(direction: str, message: dict[str, Any]) -> Any:
-    return SimpleNamespace(direction=direction, message=message)
+def _frame(direction: str, message: dict[str, Any]) -> StreamEvent:
+    return StreamEvent(direction=StreamDirection(direction), message=message)
 
 
 def _permission_request(
@@ -188,7 +189,7 @@ def test_observer_enriches_request_from_cached_tool_call() -> None:
     [
         SimpleNamespace(message=None),
         SimpleNamespace(message="not-a-mapping"),
-        SimpleNamespace(message={}, direction="incoming"),
+        _frame("incoming", {}),
         _frame("incoming", {"id": 1, "method": "session/request_permission"}),
         _frame(
             "incoming",

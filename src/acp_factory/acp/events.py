@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import math
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from acp.schema import Cost
 from acpterm.output import _state as acpterm_output_state
 from acpterm.transcript import TranscriptRecorder
 
@@ -26,7 +27,7 @@ class UsageTotals:
     turns: int = 0
 
 
-def _non_negative_int(value: int | float | bool | None) -> int:
+def _non_negative_int(value: object) -> int:
     """Coerce a telemetry value to a non-negative int, defaulting to 0 for bad input."""
     if isinstance(value, bool) or value is None:
         return 0
@@ -39,7 +40,7 @@ def _non_negative_int(value: int | float | bool | None) -> int:
     return 0
 
 
-def _non_negative_float(value: int | float | bool | None) -> float:
+def _non_negative_float(value: object) -> float:
     """Coerce a telemetry value to a non-negative float, defaulting to 0.0 for bad input."""
     if isinstance(value, bool) or value is None:
         return 0.0
@@ -60,7 +61,7 @@ def extract_usage_metrics(usage: dict[str, Any] | None) -> tuple[int, float]:
     if not usage:
         return 0, 0.0
 
-    raw_tokens: Any = None
+    raw_tokens: object = None
     from_total = False
     for key in ("total_tokens", "totalTokens", "tokens"):
         if usage.get(key) is not None:
@@ -79,8 +80,10 @@ def extract_usage_metrics(usage: dict[str, Any] | None) -> tuple[int, float]:
         cached_read = _non_negative_int(usage.get("cached_read_tokens"))
         tokens = max(0, tokens - cached_read)
     cost = usage.get("cost")
-    if isinstance(cost, dict):
-        amount: Any = cost.get("amount")
+    if isinstance(cost, Mapping):
+        amount: object = cost.get("amount")
+    elif isinstance(cost, Cost):
+        amount = cost.amount
     else:
         amount = getattr(cost, "amount", None)
     return tokens, _non_negative_float(amount)
@@ -294,7 +297,7 @@ class _TurnTranscriptRecorder(TranscriptRecorder):
         tool_call_id: str,
         title: str,
         kind: str,
-        raw_input: Any | None = None,
+        raw_input: object = None,
         name: str | None = None,
         content: str | None = None,
     ) -> None:
@@ -315,8 +318,8 @@ class _TurnTranscriptRecorder(TranscriptRecorder):
         status: str | None = None,
         title: str | None = None,
         content: str | None = None,
-        raw_output: Any | None = None,
-        raw_input: Any | None = None,
+        raw_output: object = None,
+        raw_input: object = None,
         name: str | None = None,
     ) -> None:
         """Reset post-tool message buffer if an unseen tool call starts via update."""

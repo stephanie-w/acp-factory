@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from typing import Any
 
 import pytest
 
@@ -131,7 +132,7 @@ def test_redact_secrets_leaves_normal_text_unchanged(text: str) -> None:
 def test_redact_json_value_recurses_and_preserves_shape() -> None:
     """AC-3: nested string leaves are redacted while keys and primitives survive."""
     secret = 'pa"ss\\word\nnext'
-    payload = {
+    payload: dict[str, Any] = {
         "DB_PASSWORD": secret,
         "nested": [f"value {secret}", {"text": secret, "count": 3, "ok": True}],
         "tuple": (secret, 1.5, None),

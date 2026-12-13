@@ -16,15 +16,26 @@ from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Protocol
 
 import acpterm.acp_agent as acpterm_agent_mod
+from acp.connection import StreamEvent
+from acp.schema import (
+    AvailableCommand,
+    SessionConfigOptionBoolean,
+    SessionConfigOptionSelect,
+    SessionModeState,
+)
 from acpterm import agent_cache as acpterm_agent_cache
 from acpterm.acp_agent import ACPAgent
 from acpterm.config import Config as AcptermConfig
+from acpterm.hooks import HookDefinition
+from acpterm.transcript import TranscriptRecorder
 
 from ..config import AgentConfig
 from ..env import build_workspace_env
+
+type ConfigOption = SessionConfigOptionSelect | SessionConfigOptionBoolean
 
 _FORK_UNSUPPORTED_MESSAGE = "does not support session/fork"
 
@@ -48,7 +59,7 @@ class SpawnSpec:
     model_override: str | None = None
     mode_override: str | None = None
     timeout: int = 600
-    stream_observer: Callable[[Any], None] | None = None
+    stream_observer: Callable[[StreamEvent], None] | None = None
 
 
 @dataclass(frozen=True)
@@ -56,7 +67,7 @@ class SpawnHandshake:
     """Session negotiation data observed while the agent process started."""
 
     observed: bool = False
-    config_options: Any = None
+    config_options: Sequence[ConfigOption] | None = None
 
 
 class ProcessSpawner(Protocol):
@@ -76,8 +87,8 @@ class ProcessSpawner(Protocol):
         verbose: bool,
         read_only: bool,
         silent: bool,
-        transcript_recorder: Any,
-        permission_hooks: list[Any],
+        transcript_recorder: TranscriptRecorder | None,
+        permission_hooks: list[HookDefinition],
         additional_directories: Sequence[Path] | None = None,
         enable_elicitation: bool = False,
     ) -> ACPAgent:
@@ -121,17 +132,17 @@ def _validate_spec(spec: SpawnSpec) -> None:
 @contextmanager
 def _installed_spawn_globals(
     *,
-    resolve_command: Any,
-    spawn: Any,
-    store: Any,
-    stream_observer: Any = None,
+    resolve_command: object,
+    spawn: object,
+    store: object,
+    stream_observer: object = None,
 ) -> Generator[None]:
     """Temporarily install the factory spawn overrides, then restore acpterm's own.
 
     Every original is captured before any assignment so a failing start can
     never leave partially rewired module state behind.
     """
-    overrides: list[tuple[Any, str, Any]] = [
+    overrides: list[tuple[object, str, object]] = [
         (acpterm_agent_mod, "resolve_agent_command", resolve_command),
         (acpterm_agent_mod, "spawn_stdio_transport", spawn),
         (acpterm_agent_cache, "store", store),
@@ -171,8 +182,8 @@ class AcptermProcessSpawner:
         verbose: bool,
         read_only: bool,
         silent: bool,
-        transcript_recorder: Any,
-        permission_hooks: list[Any],
+        transcript_recorder: TranscriptRecorder | None,
+        permission_hooks: list[HookDefinition],
         additional_directories: Sequence[Path] | None = None,
         enable_elicitation: bool = False,
     ) -> ACPAgent:
@@ -206,17 +217,18 @@ class AcptermProcessSpawner:
         """Spawn ``agent`` inside the workspace encoded by ``spec``."""
         _validate_spec(spec)
 
-        handshake: dict[str, Any] = {"observed": False, "config_options": None}
+        observed = False
+        observed_config_options: Sequence[ConfigOption] | None = None
         original_spawn = acpterm_agent_mod.spawn_stdio_transport
         original_store = acpterm_agent_cache.store
         original_observer = getattr(acpterm_agent_mod, "_verbose_stream_observer", None)
         orig_verbose = bool(getattr(agent, "_verbose", False))
 
-        wrapped_observer: Callable[[Any], None] | None = None
+        wrapped_observer: Callable[[StreamEvent], None] | None = None
         if spec.stream_observer is not None:
             user_observer = spec.stream_observer
 
-            def _observed_stream(event: Any) -> None:
+            def _observed_stream(event: StreamEvent) -> None:
                 user_observer(event)
                 if orig_verbose and callable(original_observer):
                     original_observer(event)
@@ -250,13 +262,14 @@ class AcptermProcessSpawner:
 
         def _capture_store(
             agent_name: str,
-            config_options: Any = None,
-            modes: Any = None,
-            commands: Any = None,
+            config_options: list[ConfigOption] | None = None,
+            modes: SessionModeState | None = None,
+            commands: list[AvailableCommand] | None = None,
         ) -> None:
             """Record the live handshake before acpterm caches and discards it."""
-            handshake["observed"] = True
-            handshake["config_options"] = config_options
+            nonlocal observed, observed_config_options
+            observed = True
+            observed_config_options = config_options
             original_store(
                 agent_name,
                 config_options=config_options,
@@ -295,6 +308,6 @@ class AcptermProcessSpawner:
                 agent._verbose = orig_verbose
 
         return SpawnHandshake(
-            observed=bool(handshake["observed"]),
-            config_options=handshake["config_options"],
+            observed=observed,
+            config_options=observed_config_options,
         )

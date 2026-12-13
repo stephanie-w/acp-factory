@@ -76,7 +76,6 @@ select = [
 ignore = [
     "E501",  # line too long (handled by line-length)
     "RUF012", # mutable class defaults
-    "ANN401",
 ]
 
 unfixable = [

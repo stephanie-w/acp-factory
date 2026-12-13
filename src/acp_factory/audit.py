@@ -27,6 +27,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
+from acp.connection import StreamEvent
 from rich.console import Console
 from rich.panel import Panel
 from rich.table import Table
@@ -235,9 +236,9 @@ class AuditStreamCollector:
     """Structured JSON-RPC observer for ACP handshake and live audit probes."""
 
     def __init__(self) -> None:
-        self._outgoing_methods: dict[Any, str] = {}
+        self._outgoing_methods: dict[int | str, str] = {}
         self._pending_permissions: dict[
-            Any, tuple[PermissionEvent, dict[str, str]]
+            int | str, tuple[PermissionEvent, dict[str, str]]
         ] = {}
         self.initialize_result: dict[str, Any] | None = None
         self.session_new_result: dict[str, Any] | None = None
@@ -246,12 +247,12 @@ class AuditStreamCollector:
         self.tool_calls: dict[str, ObservedToolCall] = {}
         self.usage_updates: list[dict[str, Any]] = []
 
-    def __call__(self, event: Any) -> None:
+    def __call__(self, event: StreamEvent) -> None:
         """Process one ACP stream event emitted by ``ClientSideConnection``."""
-        msg = getattr(event, "message", None)
+        msg = event.message
         if not isinstance(msg, Mapping):
             return
-        direction_raw = getattr(event, "direction", "")
+        direction_raw = event.direction
         direction = str(getattr(direction_raw, "value", direction_raw)).lower()
         is_outgoing = "outgoing" in direction
 
@@ -259,14 +260,14 @@ class AuditStreamCollector:
         msg_id = msg.get("id")
 
         if is_outgoing:
-            if isinstance(method, str) and msg_id is not None:
+            if isinstance(method, str) and isinstance(msg_id, (int, str)):
                 self._outgoing_methods[msg_id] = method
-            elif msg_id is not None and msg_id in self._pending_permissions:
+            elif isinstance(msg_id, (int, str)) and msg_id in self._pending_permissions:
                 self._record_permission_response(msg_id, msg)
             return
 
         # Incoming from agent
-        if isinstance(method, str) and msg_id is not None:
+        if isinstance(method, str) and isinstance(msg_id, (int, str)):
             if method == "session/request_permission":
                 self._record_permission_request(msg_id, msg.get("params"))
             return
@@ -276,7 +277,7 @@ class AuditStreamCollector:
                 self._record_session_update(msg.get("params"))
             return
 
-        if msg_id is not None:
+        if isinstance(msg_id, (int, str)):
             orig_method = self._outgoing_methods.pop(msg_id, None)
             result = msg.get("result")
             if isinstance(result, Mapping):
@@ -287,7 +288,7 @@ class AuditStreamCollector:
                 elif orig_method == "session/prompt":
                     self.prompt_result = dict(result)
 
-    def _record_permission_request(self, request_id: Any, params: Any) -> None:
+    def _record_permission_request(self, request_id: int | str, params: object) -> None:
         if not isinstance(params, Mapping):
             return
         tool_call = params.get("toolCall")
@@ -310,12 +311,12 @@ class AuditStreamCollector:
         )
 
     def _record_permission_response(
-        self, request_id: Any, msg: Mapping[str, Any]
+        self, request_id: int | str, msg: Mapping[str, Any]
     ) -> None:
         ev, option_kinds = self._pending_permissions.pop(request_id)
         ev.outcome, ev.option_id = classify_permission_response(msg, option_kinds)
 
-    def _record_session_update(self, params: Any) -> None:
+    def _record_session_update(self, params: object) -> None:
         if not isinstance(params, Mapping):
             return
         update = params.get("update", params)
