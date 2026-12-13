@@ -13,7 +13,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 from types import TracebackType
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from acpterm import agent_cache as acpterm_agent_cache
 from acpterm.acp_agent import ACPAgent
@@ -41,6 +41,9 @@ from .spawn import (
     ProcessSpawner,
     SpawnSpec,
 )
+
+if TYPE_CHECKING:
+    from ..runner.guardrails import GuardrailDecision
 
 logger = logging.getLogger(__name__)
 console = Console(highlight=False)
@@ -96,6 +99,7 @@ class FactoryACPClient:
         spawner: ProcessSpawner | None = None,
         stream_observer: Callable[[Any], None] | None = None,
         stop_on_denial: bool = False,
+        strict_denials: bool = False,
     ) -> None:
         self.workspace = workspace.resolve()
         self.config_dir = config_dir.resolve() if config_dir else self.workspace
@@ -130,7 +134,8 @@ class FactoryACPClient:
         self.forked: bool = False
         self.spawner = spawner or AcptermProcessSpawner()
         self.stream_observer = stream_observer
-        self.stop_on_denial = stop_on_denial
+        self.stop_on_denial = stop_on_denial or strict_denials
+        self.strict_denials = strict_denials
         self._denial_observer: PermissionDenialObserver | None = None
         self.applied_thought_level: str | None = None
 
@@ -333,7 +338,16 @@ class FactoryACPClient:
         """
         if not self.stop_on_denial:
             return self.stream_observer
-        observer = PermissionDenialObserver()
+        observer = PermissionDenialObserver(
+            read_only=self.read_only,
+            guardrails_enabled=self.guardrails.enabled,
+            guardrail_evaluator=(
+                self._evaluate_guardrail_denial
+                if self.guardrails.enabled
+                else None
+            ),
+            strict_denials=self.strict_denials,
+        )
         self._denial_observer = observer
         caller_observer = self.stream_observer
         if caller_observer is None:
@@ -344,6 +358,28 @@ class FactoryACPClient:
             caller_observer(event)
 
         return composed
+
+    def _evaluate_guardrail_denial(
+        self, event: PermissionEvent
+    ) -> GuardrailDecision:
+        """Re-evaluate a denied tool call against this client's guardrail policy."""
+        from ..runner.guardrails import evaluate_permission_request
+
+        return evaluate_permission_request(
+            kind=event.kind,
+            title=event.title,
+            locations=event.locations,
+            raw_input=dict(event.raw_input),
+            cwd=self.workspace,
+            resource_dirs=self.resource_dirs,
+            allowed_paths=self.guardrails.allowed_paths,
+            blocked_paths=self.guardrails.blocked_paths,
+            custom_denied=self.guardrails.denied_commands,
+            deny_runs=self.deny_runs,
+            allow_runs=self.allow_runs,
+            runs_dir=self.runs_dir,
+            deny_writes=self.deny_writes,
+        )
 
     @staticmethod
     def _option_field(option: Any, key: str, default: Any = None) -> Any:

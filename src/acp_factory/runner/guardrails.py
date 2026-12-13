@@ -12,7 +12,30 @@ import shutil
 import sys
 import tempfile
 from collections.abc import Sequence
+from dataclasses import dataclass
 from pathlib import Path
+
+
+@dataclass(frozen=True)
+class GuardrailDecision:
+    """Outcome of one guardrail evaluation.
+
+    ``category`` names the rule that produced a denial so callers can attribute
+    it and tailor configuration fix hints. ``is_nudge`` marks documented
+    intentional redirects (lockfile dumps, ``grep``/``find`` alternatives) that
+    agents can self-correct, distinguishing them from hard policy blocks.
+    """
+
+    allowed: bool
+    reason: str | None = None
+    category: str | None = None
+    is_nudge: bool = False
+
+
+def _allowed() -> GuardrailDecision:
+    """Return an allow decision."""
+    return GuardrailDecision(allowed=True)
+
 
 # Built-in patterns for catastrophic, unrecoverable, or unauthorized host operations.
 # Modeled after the headless hard-block rules in coding-ai-resources/pi-extensions/bash-guard.
@@ -768,56 +791,82 @@ def _check_blocked_read_path(
     target_resolved: Path,
     ws_resolved: Path,
     blocked_paths: Sequence[str | Path] | None,
-) -> str | None:
-    """Return a denial reason for reads of lockfiles or noisy cache directories."""
+) -> GuardrailDecision:
+    """Classify reads of lockfiles, noisy cache directories, or blocked paths."""
     relative = target_resolved.relative_to(ws_resolved)
     parts = relative.parts
     if relative.name in GENERATED_LOCKFILE_MANIFESTS:
-        return _lockfile_reason(str(relative), relative.name)
+        return GuardrailDecision(
+            allowed=False,
+            reason=_lockfile_reason(str(relative), relative.name),
+            category="lockfile_redirect",
+            is_nudge=True,
+        )
     noisy = _noisy_directory_in_parts(parts)
     if noisy is not None:
-        return (
-            f"'{relative}' is inside noisy cache/vendor directory '{noisy}', "
-            "which is blocked by guardrails"
+        return GuardrailDecision(
+            allowed=False,
+            reason=(
+                f"'{relative}' is inside noisy cache/vendor directory '{noisy}', "
+                "which is blocked by guardrails"
+            ),
+            category="noisy_dir",
         )
     matched = _blocked_path_match(target_resolved, ws_resolved, blocked_paths)
     if matched is not None:
-        return (
-            f"'{relative}' matches configured blocked path '{matched}' "
-            "from blocked_paths"
+        return GuardrailDecision(
+            allowed=False,
+            reason=(
+                f"'{relative}' matches configured blocked path '{matched}' "
+                "from blocked_paths"
+            ),
+            category="blocked_path",
         )
-    return None
+    return _allowed()
 
 
 def _dump_target_reason(
     target: str, blocked_paths: Sequence[str | Path] | None
-) -> str | None:
-    """Return a denial reason for a path passed to a file-dump command."""
+) -> GuardrailDecision:
+    """Classify a path passed to a file-dump command."""
     parts = _path_parts(target)
     if not parts:
-        return None
+        return _allowed()
     name = parts[-1]
     if name in GENERATED_LOCKFILE_MANIFESTS:
-        return _lockfile_reason(target, name)
+        return GuardrailDecision(
+            allowed=False,
+            reason=_lockfile_reason(target, name),
+            category="lockfile_redirect",
+            is_nudge=True,
+        )
     noisy = _noisy_directory_in_parts(parts)
     if noisy is not None:
-        return (
-            f"'{target}' is inside noisy cache/vendor directory '{noisy}', "
-            "which is blocked by guardrails"
+        return GuardrailDecision(
+            allowed=False,
+            reason=(
+                f"'{target}' is inside noisy cache/vendor directory '{noisy}', "
+                "which is blocked by guardrails"
+            ),
+            category="noisy_dir",
         )
     for blocked in blocked_paths or []:
         matched = _blocked_path_parts_match(parts, blocked)
         if matched is not None:
-            return (
-                f"'{target}' matches configured blocked path '{matched}' "
-                "from blocked_paths"
+            return GuardrailDecision(
+                allowed=False,
+                reason=(
+                    f"'{target}' matches configured blocked path '{matched}' "
+                    "from blocked_paths"
+                ),
+                category="blocked_path",
             )
-    return None
+    return _allowed()
 
 
 def _check_dump_command(
     command: str, args: Sequence[str], blocked_paths: Sequence[str | Path] | None
-) -> str | None:
+) -> GuardrailDecision:
     """Check paths passed to a file-dump command such as ``cat`` or ``head``."""
     index = 0
     while index < len(args):
@@ -828,11 +877,16 @@ def _check_dump_command(
         if arg.startswith("-") and arg != "-":
             index += 1
             continue
-        reason = _dump_target_reason(arg, blocked_paths)
-        if reason is not None:
-            return f"File-dump command '{command}' is blocked: {reason}"
+        decision = _dump_target_reason(arg, blocked_paths)
+        if not decision.allowed:
+            return GuardrailDecision(
+                allowed=False,
+                reason=f"File-dump command '{command}' is blocked: {decision.reason}",
+                category=decision.category,
+                is_nudge=decision.is_nudge,
+            )
         index += 1
-    return None
+    return _allowed()
 
 
 def _is_recursive_grep(args: Sequence[str]) -> bool:
@@ -950,13 +1004,13 @@ def _check_resource_tokens(
     rg_available: bool,
     fd_available: bool,
     workspace: str | Path | None,
-) -> str | None:
+) -> GuardrailDecision:
     """Inspect one already-unwrapped simple command for blocked resource access."""
     index = 0
     while index < len(tokens) and _is_assignment(tokens[index]):
         index += 1
     if index >= len(tokens):
-        return None
+        return _allowed()
 
     name = _command_name(tokens[index])
     args = tokens[index + 1 :]
@@ -965,17 +1019,27 @@ def _check_resource_tokens(
         return _check_dump_command(name, args, blocked_paths)
     if name in _GREP_COMMANDS:
         if rg_available and _is_recursive_grep(args):
-            return (
-                "Recursive grep is blocked when 'rg' is available; "
-                "use 'rg' instead for gitignore-aware searches"
+            return GuardrailDecision(
+                allowed=False,
+                reason=(
+                    "Recursive grep is blocked when 'rg' is available; "
+                    "use 'rg' instead for gitignore-aware searches"
+                ),
+                category="grep_redirect",
+                is_nudge=True,
             )
-        return None
+        return _allowed()
     if name == "find" and fd_available and _is_broad_find(args, workspace):
-        return (
-            "Broad find is blocked when 'fd' is available; "
-            "use 'fd' instead for gitignore-aware searches"
+        return GuardrailDecision(
+            allowed=False,
+            reason=(
+                "Broad find is blocked when 'fd' is available; "
+                "use 'fd' instead for gitignore-aware searches"
+            ),
+            category="find_redirect",
+            is_nudge=True,
         )
-    return None
+    return _allowed()
 
 
 def _check_resource_command(
@@ -985,22 +1049,22 @@ def _check_resource_command(
     rg_available: bool,
     fd_available: bool,
     workspace: str | Path | None = None,
-) -> str | None:
+) -> GuardrailDecision:
     """Inspect every unwrapped command for blocked dumps and unbounded searches."""
     for tokens in _iter_unwrapped_commands(cmd_str):
-        reason = _check_resource_tokens(
+        decision = _check_resource_tokens(
             tokens,
             blocked_paths=blocked_paths,
             rg_available=rg_available,
             fd_available=fd_available,
             workspace=workspace,
         )
-        if reason:
-            return reason
-    return None
+        if not decision.allowed:
+            return decision
+    return _allowed()
 
 
-def is_path_contained(
+def _evaluate_path_containment(
     target_path: str | Path,
     workspace: str | Path,
     *,
@@ -1012,15 +1076,15 @@ def is_path_contained(
     deny_runs: bool = False,
     allow_runs: bool = False,
     runs_dir: str | Path | None = None,
-) -> tuple[bool, str | None]:
-    """Verify that a target file path is contained within the workspace or explicitly permitted paths."""
+) -> GuardrailDecision:
+    """Classify a target path against workspace, resource, and block rules."""
     if not target_path:
-        return True, None
+        return _allowed()
 
     ws_resolved = Path(workspace).expanduser().resolve()
     target_str = str(target_path).strip()
     if not target_str:
-        return True, None
+        return _allowed()
 
     target = Path(target_str).expanduser()
     if not target.is_absolute():
@@ -1029,18 +1093,26 @@ def is_path_contained(
     try:
         target_resolved = target.resolve()
     except (OSError, RuntimeError) as exc:
-        return False, f"Invalid target path '{target_path}': {exc}"
+        return GuardrailDecision(
+            allowed=False,
+            reason=f"Invalid target path '{target_path}': {exc}",
+            category="missing_path",
+        )
 
     if _is_env_secret_path(target_resolved):
-        return (
-            False,
-            f"Target path '{target_path}' references a '.env' file, which is blocked by guardrails",
+        return GuardrailDecision(
+            allowed=False,
+            reason=(
+                f"Target path '{target_path}' references a '.env' file, "
+                "which is blocked by guardrails"
+            ),
+            category="env_secret",
         )
 
     # Spill files from truncated check output are read-only accessible so agents
     # can inspect omitted lines without exposing all of the system temp dir.
     if is_read and _is_spill_path(target_resolved):
-        return True, None
+        return _allowed()
 
     # Run artifacts must be isolated before the workspace and allowlist checks so a
     # runs_dir nested inside either boundary is still restricted.
@@ -1050,38 +1122,54 @@ def is_path_contained(
         or target_resolved.is_relative_to(runs_dir_resolved)
     ):
         if deny_runs:
-            return (
-                False,
-                f"Target path '{target_path}' references run artifacts directory "
-                f"'{runs_dir_resolved}', which is restricted for this stage",
+            return GuardrailDecision(
+                allowed=False,
+                reason=(
+                    f"Target path '{target_path}' references run artifacts directory "
+                    f"'{runs_dir_resolved}', which is restricted for this stage"
+                ),
+                category="runs_dir",
             )
         if is_read and allow_runs:
-            return True, None
+            return _allowed()
 
     # 1. Target is inside current workspace
     if target_resolved == ws_resolved or target_resolved.is_relative_to(ws_resolved):
         if deny_runs and _is_run_artifact_path(target_resolved, ws_resolved):
-            return (
-                False,
-                f"Target path '{target_path}' references '.factory/runs' or run artifacts, which are restricted for this stage",
+            return GuardrailDecision(
+                allowed=False,
+                reason=(
+                    f"Target path '{target_path}' references '.factory/runs' or run "
+                    "artifacts, which are restricted for this stage"
+                ),
+                category="runs_dir",
             )
         if is_read:
-            blocked_reason = _check_blocked_read_path(
+            decision = _check_blocked_read_path(
                 target_resolved, ws_resolved, blocked_paths
             )
-            if blocked_reason is not None:
-                return (
-                    False,
-                    f"Target path '{target_path}' is blocked by guardrails: {blocked_reason}",
+            if not decision.allowed:
+                return GuardrailDecision(
+                    allowed=False,
+                    reason=(
+                        f"Target path '{target_path}' is blocked by guardrails: "
+                        f"{decision.reason}"
+                    ),
+                    category=decision.category,
+                    is_nudge=decision.is_nudge,
                 )
         else:
             matched = _blocked_path_match(target_resolved, ws_resolved, blocked_paths)
             if matched is not None:
-                return (
-                    False,
-                    f"Target path '{target_path}' matches configured blocked path '{matched}' from blocked_paths",
+                return GuardrailDecision(
+                    allowed=False,
+                    reason=(
+                        f"Target path '{target_path}' matches configured blocked path "
+                        f"'{matched}' from blocked_paths"
+                    ),
+                    category="blocked_path",
                 )
-        return True, None
+        return _allowed()
 
     # 2. Reading from external or bundled resources catalogs (e.g. skills, instructions, or prompts)
     if is_read:
@@ -1099,7 +1187,7 @@ def is_path_contained(
             if target_resolved == res_resolved or target_resolved.is_relative_to(
                 res_resolved
             ):
-                return True, None
+                return _allowed()
 
     # 3. Explicitly allowed paths from configuration
     if allowed_paths:
@@ -1108,9 +1196,153 @@ def is_path_contained(
             if target_resolved == allowed_res or target_resolved.is_relative_to(
                 allowed_res
             ):
-                return True, None
+                return _allowed()
 
-    return False, f"Target path '{target_path}' escapes workspace '{workspace}'"
+    return GuardrailDecision(
+        allowed=False,
+        reason=f"Target path '{target_path}' escapes workspace '{workspace}'",
+        category="outside_workspace",
+    )
+
+
+def is_path_contained(
+    target_path: str | Path,
+    workspace: str | Path,
+    *,
+    allowed_paths: list[str | Path] | None = None,
+    blocked_paths: list[str | Path] | None = None,
+    is_read: bool = False,
+    resources_dir: str | Path | None = None,
+    resource_dirs: Sequence[str | Path] | None = None,
+    deny_runs: bool = False,
+    allow_runs: bool = False,
+    runs_dir: str | Path | None = None,
+) -> tuple[bool, str | None]:
+    """Verify that a target file path is contained within the workspace or explicitly permitted paths."""
+    decision = _evaluate_path_containment(
+        target_path,
+        workspace,
+        allowed_paths=allowed_paths,
+        blocked_paths=blocked_paths,
+        is_read=is_read,
+        resources_dir=resources_dir,
+        resource_dirs=resource_dirs,
+        deny_runs=deny_runs,
+        allow_runs=allow_runs,
+        runs_dir=runs_dir,
+    )
+    return decision.allowed, decision.reason
+
+
+def _evaluate_command_safety(
+    command: str,
+    *,
+    custom_denied: list[str] | None = None,
+    blocked_paths: list[str | Path] | None = None,
+    deny_runs: bool = False,
+    runs_dir: str | Path | None = None,
+    rg_available: bool | None = None,
+    fd_available: bool | None = None,
+    workspace: str | Path | None = None,
+) -> GuardrailDecision:
+    """Classify a shell command against dangerous and unauthorized patterns."""
+    cmd_str = command.strip()
+    if not cmd_str:
+        return _allowed()
+
+    if deny_runs and _RUN_ARTIFACTS_CMD_RE.search(cmd_str):
+        return GuardrailDecision(
+            allowed=False,
+            reason=(
+                "Command references '.factory/runs' or run artifacts, which are "
+                f"restricted for this stage: '{cmd_str}'"
+            ),
+            category="runs_dir",
+        )
+
+    runs_dir_resolved = _resolve_runs_dir(runs_dir)
+    if (
+        deny_runs
+        and runs_dir_resolved is not None
+        and _command_references_runs_dir(cmd_str, runs_dir_resolved)
+    ):
+        return GuardrailDecision(
+            allowed=False,
+            reason=(
+                f"Command references run artifacts directory '{runs_dir_resolved}', "
+                f"which is restricted for this stage: '{cmd_str}'"
+            ),
+            category="runs_dir",
+        )
+
+    if _ENV_FILE_CMD_RE.search(cmd_str):
+        return GuardrailDecision(
+            allowed=False,
+            reason=(
+                f"Command targets a '.env' file, which is blocked by guardrails: "
+                f"'{cmd_str}'"
+            ),
+            category="env_secret",
+        )
+
+    for pattern, reason in DANGEROUS_COMMAND_PATTERNS:
+        if pattern.search(cmd_str):
+            return GuardrailDecision(
+                allowed=False,
+                reason=f"Command blocked by guardrail: {reason} ('{cmd_str}')",
+                category="dangerous_command",
+            )
+
+    for pattern in SENSITIVE_HOST_PATHS:
+        if pattern.search(cmd_str):
+            return GuardrailDecision(
+                allowed=False,
+                reason=f"Command targets sensitive host path: '{cmd_str}'",
+                category="dangerous_command",
+            )
+
+    env_dump_reason = _check_env_dump_command(cmd_str)
+    if env_dump_reason:
+        return GuardrailDecision(
+            allowed=False,
+            reason=(
+                f"Command blocked by guardrail: {env_dump_reason} ('{cmd_str}')"
+            ),
+            category="env_secret",
+        )
+
+    resource_decision = _check_resource_command(
+        cmd_str,
+        blocked_paths=blocked_paths,
+        rg_available=_tool_available(rg_available, "rg"),
+        fd_available=_tool_available(fd_available, "fd", "fdfind"),
+        workspace=workspace,
+    )
+    if not resource_decision.allowed:
+        return GuardrailDecision(
+            allowed=False,
+            reason=(
+                f"Command blocked by guardrail: {resource_decision.reason} "
+                f"('{cmd_str}')"
+            ),
+            category=resource_decision.category,
+            is_nudge=resource_decision.is_nudge,
+        )
+
+    if custom_denied:
+        for denied in custom_denied:
+            denied_clean = denied.strip()
+            if denied_clean and denied_clean.lower() in cmd_str.lower():
+                return GuardrailDecision(
+                    allowed=False,
+                    reason=(
+                        f"Command matched custom denied pattern '{denied_clean}': "
+                        f"'{cmd_str}'"
+                    ),
+                    category="custom_denied",
+                )
+
+    return _allowed()
 
 
 def is_command_safe(
@@ -1125,65 +1357,17 @@ def is_command_safe(
     workspace: str | Path | None = None,
 ) -> tuple[bool, str | None]:
     """Verify that a shell command does not match dangerous or unauthorized patterns."""
-    cmd_str = command.strip()
-    if not cmd_str:
-        return True, None
-
-    if deny_runs and _RUN_ARTIFACTS_CMD_RE.search(cmd_str):
-        return (
-            False,
-            f"Command references '.factory/runs' or run artifacts, which are restricted for this stage: '{cmd_str}'",
-        )
-
-    runs_dir_resolved = _resolve_runs_dir(runs_dir)
-    if (
-        deny_runs
-        and runs_dir_resolved is not None
-        and _command_references_runs_dir(cmd_str, runs_dir_resolved)
-    ):
-        return (
-            False,
-            f"Command references run artifacts directory '{runs_dir_resolved}', which is restricted for this stage: '{cmd_str}'",
-        )
-
-    if _ENV_FILE_CMD_RE.search(cmd_str):
-        return (
-            False,
-            f"Command targets a '.env' file, which is blocked by guardrails: '{cmd_str}'",
-        )
-
-    for pattern, reason in DANGEROUS_COMMAND_PATTERNS:
-        if pattern.search(cmd_str):
-            return False, f"Command blocked by guardrail: {reason} ('{cmd_str}')"
-
-    for pattern in SENSITIVE_HOST_PATHS:
-        if pattern.search(cmd_str):
-            return False, f"Command targets sensitive host path: '{cmd_str}'"
-
-    env_dump_reason = _check_env_dump_command(cmd_str)
-    if env_dump_reason:
-        return False, f"Command blocked by guardrail: {env_dump_reason} ('{cmd_str}')"
-
-    resource_reason = _check_resource_command(
-        cmd_str,
+    decision = _evaluate_command_safety(
+        command,
+        custom_denied=custom_denied,
         blocked_paths=blocked_paths,
-        rg_available=_tool_available(rg_available, "rg"),
-        fd_available=_tool_available(fd_available, "fd", "fdfind"),
+        deny_runs=deny_runs,
+        runs_dir=runs_dir,
+        rg_available=rg_available,
+        fd_available=fd_available,
         workspace=workspace,
     )
-    if resource_reason:
-        return False, f"Command blocked by guardrail: {resource_reason} ('{cmd_str}')"
-
-    if custom_denied:
-        for denied in custom_denied:
-            denied_clean = denied.strip()
-            if denied_clean and denied_clean.lower() in cmd_str.lower():
-                return (
-                    False,
-                    f"Command matched custom denied pattern '{denied_clean}': '{cmd_str}'",
-                )
-
-    return True, None
+    return decision.allowed, decision.reason
 
 
 def _parse_env_json_list(env_var: str) -> list[str]:
@@ -1306,6 +1490,117 @@ def _extract_permission_commands(
     return list(dict.fromkeys(candidates))
 
 
+def evaluate_permission_request(
+    *,
+    kind: str,
+    title: str = "",
+    path: str = "",
+    locations: Sequence[str] | None = None,
+    command: str = "",
+    raw_input: dict[str, object] | None = None,
+    cwd: str | Path,
+    resource_dirs: Sequence[str | Path] | None = None,
+    allowed_paths: Sequence[str | Path] | None = None,
+    blocked_paths: Sequence[str | Path] | None = None,
+    custom_denied: Sequence[str] | None = None,
+    deny_runs: bool = False,
+    allow_runs: bool = False,
+    runs_dir: str | Path | None = None,
+    deny_writes: bool = False,
+    rg_available: bool | None = None,
+    fd_available: bool | None = None,
+) -> GuardrailDecision:
+    """Evaluate one ACP permission request against every guardrail rule.
+
+    This is the single source of truth shared by the ``acpterm`` permission hook
+    (:func:`main`) and the in-process denial observer, so attribution and policy
+    evaluation cannot drift.
+
+    Args:
+        kind: Normalized ACP permission kind (``read``, ``edit``, ``execute``…).
+        title: Human-readable tool title, used as a command candidate.
+        path: Explicit target path carried by the hook environment.
+        locations: ACP locations attached to the permission request.
+        command: Explicit command carried by the hook environment.
+        raw_input: Parsed ACP ``rawInput`` mapping.
+        cwd: Workspace root used for containment checks.
+        resource_dirs: Read-only resource roots permitted for reads.
+        allowed_paths: Explicitly permitted external paths.
+        blocked_paths: Configured blocked path entries.
+        custom_denied: Configured denied command patterns.
+        deny_runs: Whether run artifacts are restricted for this stage.
+        allow_runs: Whether read-only run-artifact access is permitted.
+        runs_dir: Resolved run artifacts directory.
+        deny_writes: Whether mutating file operations are blocked.
+        rg_available: Injected ``rg`` availability, or ``None`` to use ``PATH``.
+        fd_available: Injected ``fd`` availability, or ``None`` to use ``PATH``.
+
+    Returns:
+        The decision with its denial category and nudge flag.
+    """
+    normalized_kind = kind.strip().lower()
+
+    if deny_writes and normalized_kind in _WRITE_OPERATION_KINDS:
+        return GuardrailDecision(
+            allowed=False,
+            reason=(
+                f"Write operation '{normalized_kind}' is blocked in clean-worktree "
+                "mode (--deny-writes)"
+            ),
+            category="deny_writes",
+        )
+
+    is_read = normalized_kind in ("read", "view")
+
+    target_paths = _extract_permission_paths(path, raw_input)
+    for location in locations or ():
+        text = _non_empty_text(location)
+        if text is not None and text not in target_paths:
+            target_paths.append(text)
+    if normalized_kind in _FILE_OPERATION_KINDS and not target_paths:
+        return GuardrailDecision(
+            allowed=False,
+            reason=(
+                f"File operation '{normalized_kind}' has no resolvable target path"
+            ),
+            category="missing_path",
+        )
+
+    for candidate_path in target_paths:
+        decision = _evaluate_path_containment(
+            candidate_path,
+            cwd,
+            allowed_paths=list(allowed_paths or ()),
+            blocked_paths=list(blocked_paths or ()),
+            is_read=is_read,
+            resource_dirs=resource_dirs,
+            deny_runs=deny_runs,
+            allow_runs=allow_runs,
+            runs_dir=runs_dir,
+        )
+        if not decision.allowed:
+            return decision
+
+    commands = _extract_permission_commands(
+        command, raw_input, path, title, kind=normalized_kind
+    )
+    for cmd_candidate in commands:
+        decision = _evaluate_command_safety(
+            cmd_candidate,
+            custom_denied=list(custom_denied or ()),
+            blocked_paths=list(blocked_paths or ()),
+            deny_runs=deny_runs,
+            runs_dir=runs_dir,
+            rg_available=rg_available,
+            fd_available=fd_available,
+            workspace=cwd,
+        )
+        if not decision.allowed:
+            return decision
+
+    return _allowed()
+
+
 def main(argv: list[str] | None = None) -> None:
     """CLI entrypoint invoked by acpterm permission hook."""
     parser = argparse.ArgumentParser(
@@ -1359,12 +1654,6 @@ def main(argv: list[str] | None = None) -> None:
     args = parser.parse_args(argv)
 
     kind = os.environ.get("ACPTERM_PERMISSION_KIND", "").strip().lower()
-    if args.deny_writes and kind in _WRITE_OPERATION_KINDS:
-        print(
-            f"[guardrails] DENIED: Write operation '{kind}' is blocked in clean-worktree mode (--deny-writes)",
-            file=sys.stderr,
-        )
-        sys.exit(1)
     title = os.environ.get("ACPTERM_PERMISSION_TITLE", "").strip()
     path = os.environ.get("ACPTERM_PERMISSION_PATH", "").strip()
     command = os.environ.get("ACPTERM_PERMISSION_COMMAND", "").strip()
@@ -1391,47 +1680,25 @@ def main(argv: list[str] | None = None) -> None:
         *_parse_env_json_list("FACTORY_GUARDRAILS_DENIED_COMMANDS"),
     ]
 
-    is_read = kind in ("read", "view")
-
-    # 1. Path containment check for every target path the request carries.
-    target_paths = _extract_permission_paths(path, raw_input)
-    if kind in _FILE_OPERATION_KINDS and not target_paths:
-        print(
-            f"[guardrails] DENIED: File operation '{kind}' has no resolvable target path",
-            file=sys.stderr,
-        )
+    decision = evaluate_permission_request(
+        kind=kind,
+        title=title,
+        path=path,
+        command=command,
+        raw_input=raw_input,
+        cwd=cwd,
+        resource_dirs=res_dirs,
+        allowed_paths=allowed_paths,
+        blocked_paths=blocked_paths,
+        custom_denied=custom_denied,
+        deny_runs=args.deny_runs,
+        allow_runs=args.allow_runs,
+        runs_dir=args.runs_dir,
+        deny_writes=args.deny_writes,
+    )
+    if not decision.allowed:
+        print(f"[guardrails] DENIED: {decision.reason}", file=sys.stderr)
         sys.exit(1)
-    for candidate_path in target_paths:
-        safe_path, path_reason = is_path_contained(
-            candidate_path,
-            cwd,
-            allowed_paths=allowed_paths,
-            blocked_paths=blocked_paths,
-            is_read=is_read,
-            resource_dirs=res_dirs,
-            deny_runs=args.deny_runs,
-            allow_runs=args.allow_runs,
-            runs_dir=args.runs_dir,
-        )
-        if not safe_path:
-            print(f"[guardrails] DENIED: {path_reason}", file=sys.stderr)
-            sys.exit(1)
-
-    # 2. Command safety check for every command candidate the request carries.
-    commands = _extract_permission_commands(command, raw_input, path, title, kind=kind)
-    for cmd_candidate in commands:
-        safe_cmd, cmd_reason = is_command_safe(
-            cmd_candidate,
-            custom_denied=custom_denied,
-            blocked_paths=blocked_paths,
-            deny_runs=args.deny_runs,
-            runs_dir=args.runs_dir,
-            workspace=cwd,
-        )
-        if not safe_cmd:
-            print(f"[guardrails] DENIED: {cmd_reason}", file=sys.stderr)
-            sys.exit(1)
-
     sys.exit(0)
 
 

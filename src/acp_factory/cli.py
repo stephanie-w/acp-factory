@@ -354,6 +354,16 @@ def run_cmd(
             help="Cancel the active turn and exit non-zero on the first observed permission denial.",
         ),
     ] = False,
+    strict_denials: Annotated[
+        bool,
+        typer.Option(
+            "--strict-denials",
+            help=(
+                "Imply --stop-on-denial and also abort on intentional guardrail "
+                "redirect nudges (lockfile dumps, grep/find alternatives)."
+            ),
+        ),
+    ] = False,
 ) -> None:
     """Execute the [Setup -> Worker Agent -> Checks -> Feedback Loop] workflow."""
     resolved_workspace = workspace.resolve()
@@ -417,7 +427,8 @@ def run_cmd(
                 display=_quiet_display(ctx),
                 verbose=verbose,
                 export_transcript=export,
-                stop_on_denial=stop_on_denial,
+                stop_on_denial=stop_on_denial or strict_denials,
+                strict_denials=strict_denials,
             )
         )
     except KeyboardInterrupt as exc:
@@ -516,6 +527,16 @@ def issue_cmd(
             help="Cancel the active turn and exit non-zero on the first observed permission denial.",
         ),
     ] = False,
+    strict_denials: Annotated[
+        bool,
+        typer.Option(
+            "--strict-denials",
+            help=(
+                "Imply --stop-on-denial and also abort on intentional guardrail "
+                "redirect nudges (lockfile dumps, grep/find alternatives)."
+            ),
+        ),
+    ] = False,
 ) -> None:
     """Inspect a GitHub Issue's `factory:*` label, run its stage, update its body in-place, and transition its label."""
     try:
@@ -540,7 +561,8 @@ def issue_cmd(
                 max_cost=eff_max_cost,
                 max_turns=eff_max_turns,
                 offline=offline,
-                stop_on_denial=stop_on_denial,
+                stop_on_denial=stop_on_denial or strict_denials,
+                strict_denials=strict_denials,
             )
         )
     except GitSyncError as exc:

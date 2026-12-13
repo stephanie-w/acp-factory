@@ -21,6 +21,7 @@ from acp_factory.acp.client import FactoryACPClient
 from acp_factory.acp.permissions import (
     PermissionDenialObserver,
     PermissionEvent,
+    format_denial_fix_hint,
     format_permission_denial_diagnostic,
 )
 from acp_factory.acp.spawn import ProcessSpawner, SpawnHandshake, SpawnSpec
@@ -32,6 +33,7 @@ from acp_factory.config import (
     GuardrailsConfig,
     RetryConfig,
 )
+from acp_factory.runner.guardrails import evaluate_permission_request
 from acp_factory.runner.orchestrator import FactoryRunOutcome, run_factory
 from acp_factory.ui.display import FactoryDisplay
 
@@ -638,3 +640,194 @@ def test_issue_cli_strips_terminal_control_sequences_from_diagnostic(
     assert "\x07" not in result.output
     assert "]52;c;cHduZWQ=" in result.output
     assert "[red]edit[/red]" in result.output
+
+
+def _guardrail_evaluator(tmp_path: Path, **overrides: Any) -> Any:
+    """Return an in-process evaluator bound to *tmp_path* as the workspace."""
+
+    def evaluate(event: PermissionEvent) -> Any:
+        params: dict[str, Any] = {
+            "kind": event.kind,
+            "title": event.title,
+            "locations": event.locations,
+            "raw_input": dict(event.raw_input),
+            "cwd": tmp_path,
+            "rg_available": True,
+            "fd_available": True,
+        }
+        params.update(overrides)
+        return evaluate_permission_request(**params)
+
+    return evaluate
+
+
+def _guarded_observer(
+    tmp_path: Path,
+    *,
+    read_only: bool = False,
+    strict_denials: bool = False,
+    **overrides: Any,
+) -> tuple[PermissionDenialObserver, list[PermissionEvent]]:
+    observer = PermissionDenialObserver(
+        read_only=read_only,
+        guardrails_enabled=True,
+        guardrail_evaluator=_guardrail_evaluator(tmp_path, **overrides),
+        strict_denials=strict_denials,
+    )
+    observed: list[PermissionEvent] = []
+    observer.set_denial_callback(observed.append)
+    return observer, observed
+
+
+def _deny(
+    observer: PermissionDenialObserver,
+    request_id: int,
+    tool_call: dict[str, Any],
+) -> None:
+    observer(_permission_request(request_id, tool_call))
+    observer(_permission_response(request_id, None))
+
+
+def test_read_only_source_attribution_and_fix_hint() -> None:
+    """AC-1: a non-read denial under read_only is attributed to acpterm."""
+    observer = PermissionDenialObserver(read_only=True, guardrails_enabled=True)
+    observed: list[PermissionEvent] = []
+    observer.set_denial_callback(observed.append)
+
+    _deny(observer, 1, _TOOL_CALL)
+
+    assert len(observed) == 1
+    event = observed[0]
+    assert event.denial_source == "acpterm read_only"
+    assert event.denial_reason is not None
+    assert "read_only = true" in event.denial_reason
+    assert event.is_nudge is False
+
+    text = format_permission_denial_diagnostic(
+        event, agent="opencode", read_only=True, guardrails_enabled=True
+    )
+    assert "source: acpterm read_only" in text
+    assert "reason: read_only = true" in text
+    assert "hint: Set read_only = false" in text
+    assert "[guardrails] enabled = true" in text
+
+
+def test_read_only_read_denial_attributes_to_guardrails(tmp_path: Path) -> None:
+    """AC-2: read calls under read_only route through guardrails, not acpterm."""
+    blocked = tmp_path / "secret.txt"
+    blocked.write_text("classified")
+    observer, observed = _guarded_observer(
+        tmp_path, read_only=True, blocked_paths=[str(blocked)]
+    )
+
+    _deny(
+        observer,
+        1,
+        {
+            "toolCallId": "tc-1",
+            "kind": "read",
+            "title": "Read secret.txt",
+            "rawInput": {"path": str(blocked)},
+        },
+    )
+
+    assert len(observed) == 1
+    event = observed[0]
+    assert event.denial_source == "factory-guardrails"
+    assert event.denial_category == "blocked_path"
+    assert event.denial_reason is not None
+    assert event.denial_reason.startswith("[guardrails] DENIED: ")
+    assert event.is_nudge is False
+    text = format_permission_denial_diagnostic(
+        event, agent="opencode", read_only=True, guardrails_enabled=True
+    )
+    assert "source: factory-guardrails" in text
+    assert "blocked_paths" in text
+
+
+def test_guardrails_command_reason_is_redacted_in_diagnostic(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """AC-2: inline credentials in a guardrail reason never reach the diagnostic."""
+    secret = "S3cr3t!"
+    monkeypatch.setenv("FACTORY_TEST_API_KEY", secret)
+    observer, observed = _guarded_observer(tmp_path, custom_denied=["mysql"])
+
+    _deny(
+        observer,
+        1,
+        {
+            "toolCallId": "tc-1",
+            "kind": "execute",
+            "title": "Run mysql",
+            "rawInput": {"command": f"mysql --password={secret} -e 'select 1'"},
+        },
+    )
+
+    assert len(observed) == 1
+    event = observed[0]
+    assert event.denial_category == "custom_denied"
+    text = format_permission_denial_diagnostic(
+        event, agent="opencode", read_only=False, guardrails_enabled=True
+    )
+    assert secret not in text
+    assert "[REDACTED]" in text
+    assert "denied_commands" in text
+
+
+@pytest.mark.parametrize(
+    ("category", "fragment"),
+    [
+        ("outside_workspace", "allowed_paths"),
+        ("blocked_path", "blocked_paths"),
+        ("custom_denied", "denied_commands"),
+        ("deny_writes", "editing stage"),
+        ("runs_dir", "retro"),
+        ("lockfile_redirect", "--strict-denials"),
+        ("grep_redirect", "--strict-denials"),
+        ("find_redirect", "--strict-denials"),
+        ("env_secret", "Review the [guardrails] DENIED reason"),
+        ("missing_path", "Review the [guardrails] DENIED reason"),
+        ("dangerous_command", "Review the [guardrails] DENIED reason"),
+        (None, "Review the [guardrails] DENIED reason"),
+    ],
+)
+def test_fix_hint_for_guardrail_categories(category: str | None, fragment: str) -> None:
+    """AC-2: each guardrail category maps to a concrete configuration fix."""
+    event = PermissionEvent(
+        request_id=1,
+        tool_call_id="tc-1",
+        kind="read",
+        title="Read",
+        denial_source="factory-guardrails",
+        denial_category=category,
+    )
+
+    hint = format_denial_fix_hint(
+        event, read_only=False, guardrails_enabled=True, stage="build"
+    )
+
+    assert fragment in hint
+
+
+@pytest.mark.parametrize(
+    ("source", "fragment"),
+    [
+        ("acpterm read_only", "read_only = false"),
+        ("gh read-only shim", "read-only gh shim"),
+        (None, "effective read_only"),
+    ],
+)
+def test_fix_hint_for_sources(source: str | None, fragment: str) -> None:
+    """AC-1/AC-3: source-level hints name the actual blocking layer."""
+    event = PermissionEvent(
+        request_id=1,
+        tool_call_id="tc-1",
+        kind="execute",
+        title="Run",
+        denial_source=source,
+    )
+
+    hint = format_denial_fix_hint(event, read_only=True, guardrails_enabled=False)
+
+    assert fragment in hint

@@ -11,13 +11,17 @@ from __future__ import annotations
 import json
 import logging
 import re
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from ..runner.guardrails import GuardrailDecision
 
 logger = logging.getLogger(__name__)
 
 RAW_INPUT_DIAGNOSTIC_MAX_CHARS = 300
+_GH_POLICY_MARKER = "[acp-factory policy]"
 _DENY_OPTION_TOKENS: tuple[str, ...] = ("reject", "deny", "block")
 _DENIED_OUTCOMES: frozenset[str] = frozenset({"denied", "cancelled"})
 _REDACTED = "[REDACTED]"
@@ -60,6 +64,10 @@ class PermissionEvent:
     raw_input: dict[str, Any] = field(default_factory=dict)
     outcome: str = "unknown"
     option_id: str | None = None
+    denial_source: str | None = None
+    denial_reason: str | None = None
+    denial_category: str | None = None
+    is_nudge: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize this permission event to a JSON-compatible dictionary."""
@@ -67,7 +75,7 @@ class PermissionEvent:
         # this client module during package initialization.
         from ..runner.redact import redact_json_value, redact_secrets
 
-        return {
+        data: dict[str, Any] = {
             "request_id": self.request_id,
             "tool_call_id": self.tool_call_id,
             "kind": self.kind,
@@ -77,6 +85,13 @@ class PermissionEvent:
             "outcome": self.outcome,
             "option_id": self.option_id,
         }
+        if self.denial_source is not None:
+            data["denial_source"] = self.denial_source
+            data["denial_reason"] = (
+                redact_secrets(self.denial_reason) if self.denial_reason else None
+            )
+            data["is_nudge"] = self.is_nudge
+        return data
 
 
 @dataclass
@@ -163,7 +178,19 @@ class PermissionDenialObserver:
     next arm, so one observer can serve successive turns.
     """
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        read_only: bool = False,
+        guardrails_enabled: bool = False,
+        guardrail_evaluator: Callable[[PermissionEvent], GuardrailDecision]
+        | None = None,
+        strict_denials: bool = False,
+    ) -> None:
+        self._read_only = read_only
+        self._guardrails_enabled = guardrails_enabled
+        self._guardrail_evaluator = guardrail_evaluator
+        self._strict_denials = strict_denials
         self._pending: dict[Any, tuple[PermissionEvent, dict[str, str]]] = {}
         self._tool_calls: dict[str, _ToolCallMetadata] = {}
         self._callback: Callable[[PermissionEvent], None] | None = None
@@ -243,7 +270,62 @@ class PermissionDenialObserver:
         event, option_kinds = pending
         event.outcome, event.option_id = classify_permission_response(msg, option_kinds)
         if event.outcome in _DENIED_OUTCOMES:
-            self._notify(event)
+            self._classify_denial(event)
+            self._handle_denial(event)
+
+    def _classify_denial(self, event: PermissionEvent) -> None:
+        """Attribute a permission denial to the layer that actually blocked it."""
+        kind = event.kind.strip().lower()
+        if self._read_only and kind != "read":
+            event.denial_source = "acpterm read_only"
+            event.denial_reason = (
+                "read_only = true hard-denies non-read tool kind "
+                f"'{event.kind or 'unknown'}' before permission hooks run"
+            )
+            event.is_nudge = False
+            return
+
+        if not self._guardrails_enabled:
+            event.denial_source = None
+            event.is_nudge = False
+            return
+
+        event.denial_source = "factory-guardrails"
+        decision = (
+            self._evaluate_guardrails(event)
+            if self._guardrail_evaluator is not None
+            else None
+        )
+        if decision is not None and not decision.allowed:
+            event.denial_reason = f"[guardrails] DENIED: {decision.reason}"
+            event.denial_category = decision.category
+            event.is_nudge = decision.is_nudge
+            return
+        event.denial_reason = "[guardrails] DENIED: blocked by factory-guardrails hook"
+        event.denial_category = None
+        event.is_nudge = False
+
+    def _evaluate_guardrails(self, event: PermissionEvent) -> GuardrailDecision | None:
+        """Re-evaluate a denied event in-process, or None if evaluation fails."""
+        evaluator = self._guardrail_evaluator
+        if evaluator is None:
+            return None
+        try:
+            return evaluator(event)
+        except Exception as exc:  # Attribution must never break the stream.
+            logger.debug("In-process guardrail evaluation failed: %s", exc)
+            return None
+
+    def _handle_denial(self, event: PermissionEvent) -> None:
+        """Exempt intentional redirect nudges unless strict denial handling is on."""
+        if event.is_nudge and not self._strict_denials:
+            logger.debug(
+                "Exempting guardrail redirect nudge (%s): %s",
+                event.denial_category or "nudge",
+                event.denial_reason or "no reason",
+            )
+            return
+        self._notify(event)
 
     def _record_session_update(self, params: Any) -> None:
         if not isinstance(params, Mapping):
@@ -271,6 +353,27 @@ class PermissionDenialObserver:
             if path not in cached.locations:
                 cached.locations.append(path)
 
+        # ``rawInput`` is intentionally excluded: command text mentioning the
+        # policy marker is agent-supplied and must not self-trigger a denial.
+        policy_line = _find_policy_line(update.get("content")) or _find_policy_line(
+            update.get("rawOutput")
+        )
+        if policy_line is not None:
+            self._notify(
+                PermissionEvent(
+                    request_id=None,
+                    tool_call_id=tool_call_id,
+                    kind=cached.kind or "execute",
+                    title=cached.title or "gh",
+                    locations=list(cached.locations),
+                    raw_input=dict(cached.raw_input),
+                    outcome="denied",
+                    denial_source="gh read-only shim",
+                    denial_reason=policy_line,
+                    is_nudge=False,
+                )
+            )
+
     def _notify(self, event: PermissionEvent) -> None:
         callback = self._callback
         if callback is None or self._notified:
@@ -280,6 +383,30 @@ class PermissionDenialObserver:
             callback(event)
         except Exception as exc:
             logger.debug("Permission denial callback failed: %s", exc)
+
+
+def _iter_text_values(value: Any) -> Iterator[str]:
+    """Yield every string nested in a JSON-like tool-call payload."""
+    if isinstance(value, str):
+        yield value
+        return
+    if isinstance(value, Mapping):
+        for inner in value.values():
+            yield from _iter_text_values(inner)
+        return
+    if isinstance(value, (list, tuple)):
+        for inner in value:
+            yield from _iter_text_values(inner)
+
+
+def _find_policy_line(value: Any) -> str | None:
+    """Return the ``[acp-factory policy]`` line embedded in *value*, if any."""
+    for text in _iter_text_values(value):
+        for line in text.splitlines():
+            marker_index = line.find(_GH_POLICY_MARKER)
+            if marker_index != -1:
+                return line[marker_index:].strip()
+    return None
 
 
 def _is_sensitive_key(key: Any) -> bool:
@@ -360,6 +487,87 @@ def _format_raw_input(raw_input: Any) -> str:
     return _truncate_json_serialized(serialized, RAW_INPUT_DIAGNOSTIC_MAX_CHARS)
 
 
+def format_denial_fix_hint(
+    event: PermissionEvent,
+    *,
+    read_only: bool,
+    guardrails_enabled: bool,
+    stage: str | None = None,
+) -> str:
+    """Return a concrete configuration fix hint for the blocking layer.
+
+    Args:
+        event: The denied permission round-trip.
+        read_only: Effective read-only flag for the stage.
+        guardrails_enabled: Whether factory guardrails are enabled.
+        stage: Active stage name, when the run is stage-scoped.
+
+    Returns:
+        A single-line, actionable hint tailored to the denial source/category.
+    """
+    source = event.denial_source
+    category = event.denial_category
+
+    if source == "acpterm read_only":
+        return (
+            "Set read_only = false (or --no-read-only) with [guardrails] enabled = true "
+            "so factory-guardrails governs tool calls instead of acpterm's hard "
+            "read-only gate; keep the clean worktree / --deny-writes policy for "
+            "non-editing stages if writes must stay blocked."
+        )
+
+    if source == "factory-guardrails":
+        if category == "outside_workspace":
+            return (
+                "Add the path to [guardrails] allowed_paths (external directories) or "
+                "resource_dirs (read-only skills/prompts/instructions)."
+            )
+        if category == "blocked_path":
+            return (
+                "Remove or narrow the matching entry in [guardrails] blocked_paths "
+                "so the intended path is readable."
+            )
+        if category == "custom_denied":
+            return (
+                "Remove or narrow the matching pattern in [guardrails] "
+                "denied_commands so the intended command is allowed."
+            )
+        if category == "deny_writes":
+            stage_note = f" Stage '{stage}' is read-only." if stage else ""
+            return (
+                f"Run an editing stage (e.g. build) or disable clean-worktree write "
+                f"denial instead of mutating files in a read-only stage.{stage_note}"
+            )
+        if category == "runs_dir":
+            return (
+                "Avoid reading .factory/runs / runs_dir from isolated stages, or run "
+                "under a stage with run-artifact read access (e.g. retro)."
+            )
+        if category in {"lockfile_redirect", "grep_redirect", "find_redirect"}:
+            return (
+                "Omit --strict-denials to let intentional redirect nudges "
+                "self-correct, or follow the redirect to the declared manifest, "
+                "'rg', or 'fd'."
+            )
+        return (
+            "Review the [guardrails] DENIED reason above and adjust [guardrails] "
+            "settings (allowed_paths, blocked_paths, denied_commands) or the agent "
+            "prompt/command."
+        )
+
+    if source == "gh read-only shim":
+        return (
+            "Mutating gh commands are intentionally blocked for agents by the "
+            "read-only gh shim; have the agent report findings and STATUS in its "
+            "final response so the orchestrator or a human applies GitHub updates."
+        )
+
+    return (
+        "Inspect agent permissions and the effective read_only / [guardrails] "
+        "enabled settings for this stage."
+    )
+
+
 def format_permission_denial_diagnostic(
     event: PermissionEvent,
     *,
@@ -405,6 +613,19 @@ def format_permission_denial_diagnostic(
             f"  agent: {agent}",
             f"  read_only: {'true' if read_only else 'false'}",
             f"  guardrails.enabled: {'true' if guardrails_enabled else 'false'}",
+            f"  source: {event.denial_source or 'unknown'}",
         ]
+    )
+    if event.denial_reason:
+        reason = _redact_inline_secrets(redact_secrets(event.denial_reason))
+        lines.append(f"  reason: {reason}")
+    lines.append(
+        "  hint: "
+        + format_denial_fix_hint(
+            event,
+            read_only=read_only,
+            guardrails_enabled=guardrails_enabled,
+            stage=stage,
+        )
     )
     return "\n".join(lines)
