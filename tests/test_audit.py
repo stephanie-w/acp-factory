@@ -1,0 +1,677 @@
+"""Unit tests for acp_factory.audit, spawn stream_observer hook, CLI audit command, and agent-audit skill."""
+
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any, cast
+from unittest.mock import patch
+
+import acpterm.acp_agent as acpterm_agent_mod
+import pytest
+from typer.testing import CliRunner
+
+from acp_factory.acp.spawn import AcptermProcessSpawner, SpawnHandshake, SpawnSpec
+from acp_factory.audit import (
+    AuditReport,
+    AuditStreamCollector,
+    HandshakeCapabilities,
+    ObservedToolCall,
+    PermissionEvent,
+    check_agent_static,
+    check_env_isolation,
+    evaluate_guardrails_probe,
+    evaluate_read_only_probe,
+    find_permission_bypass_flags,
+    findings_from_handshake,
+    parse_handshake_capabilities,
+    render_audit_report,
+    run_audit,
+    run_stage_pre_checks,
+    validate_config_and_stages,
+)
+from acp_factory.cli import app
+from acp_factory.config import (
+    AgentConfig,
+    BudgetConfig,
+    FactoryConfig,
+    GuardrailsConfig,
+    StageBranchConfig,
+    StageConfig,
+)
+from acp_factory.resources import resolve_skill_paths
+
+
+def _ev(direction: str, message: dict[str, Any]) -> SimpleNamespace:
+    return SimpleNamespace(direction=direction, message=message)
+
+
+# ---------------------------------------------------------------------------
+# Phase 0: Static & Env Checks
+# ---------------------------------------------------------------------------
+
+
+def test_find_permission_bypass_flags() -> None:
+    assert find_permission_bypass_flags(["copilot", "--acp"]) == []
+    assert find_permission_bypass_flags(
+        ["copilot", "--acp", "--allow-all", "--allow-tool=shell"]
+    ) == ["--allow-all", "--allow-tool=shell"]
+    assert find_permission_bypass_flags(
+        ["claude", "--dangerously-skip-permissions"]
+    ) == ["--dangerously-skip-permissions"]
+
+
+def test_check_agent_static_clean_and_bypass_and_missing() -> None:
+    findings_ok = check_agent_static("py", [sys.executable, "--acp"])
+    assert any(f.category == "binary" and f.status == "PASS" for f in findings_ok)
+    assert any(f.category == "alias" and f.status == "PASS" for f in findings_ok)
+
+    findings_bypass = check_agent_static(
+        "copilot", [sys.executable, "--acp", "--allow-tool", "shell"]
+    )
+    assert any(f.category == "alias" and f.status == "FAIL" for f in findings_bypass)
+
+    findings_missing = check_agent_static(
+        "ghost", ["definitely-not-a-real-binary-xyz-123", "--acp"]
+    )
+    assert any(f.category == "binary" and f.status == "FAIL" for f in findings_missing)
+
+
+def test_check_agent_static_linux_sandbox_prereqs() -> None:
+    def _fake_which(name: str) -> str | None:
+        if name == "bwrap":
+            return "/usr/bin/bwrap"
+        if name == "slirp4netns":
+            return None
+        return sys.executable
+
+    with patch("acp_factory.audit.shutil.which", side_effect=_fake_which):
+        findings = check_agent_static(
+            "copilot", [sys.executable, "--acp", "--sandbox"], platform="linux"
+        )
+    sandbox = [f for f in findings if f.category == "sandbox"]
+    assert len(sandbox) == 1
+    assert sandbox[0].status == "WARN"
+    assert "slirp4netns" in sandbox[0].title
+
+
+def test_check_env_isolation_never_leaks_values() -> None:
+    secret_val = "ghp_SUPER_SECRET_VALUE_999"
+    host_env = {
+        "PATH": "/usr/bin",
+        "NODE_OPTIONS": "--use-openssl-ca",
+        "COPILOT_GITHUB_TOKEN": secret_val,
+        "OPENAI_API_KEY": "sk-secret",
+    }
+    findings = check_env_isolation(keep_env=[], host_env=host_env)
+    assert any(f.status == "WARN" and "NODE_OPTIONS" in f.title for f in findings)
+    info = [f for f in findings if f.status == "INFO"]
+    assert len(info) == 1
+    assert "COPILOT_GITHUB_TOKEN" in info[0].detail
+    assert secret_val not in info[0].detail
+    assert secret_val not in info[0].title
+
+    # Allowlisting NODE_OPTIONS clears the WARN
+    findings_kept = check_env_isolation(keep_env=["NODE_OPTIONS"], host_env=host_env)
+    assert not any("NODE_OPTIONS" in f.title for f in findings_kept)
+
+
+# ---------------------------------------------------------------------------
+# Phase 1: Stream Collector & Handshake Parsing
+# ---------------------------------------------------------------------------
+
+
+def test_stream_collector_captures_handshake_permissions_and_usage() -> None:
+    collector = AuditStreamCollector()
+    collector(_ev("outgoing", {"id": 1, "method": "initialize", "params": {}}))
+    collector(
+        _ev(
+            "incoming",
+            {
+                "id": 1,
+                "result": {
+                    "protocolVersion": 1,
+                    "agentInfo": {"name": "copilot", "version": "1.0.125"},
+                    "agentCapabilities": {
+                        "loadSession": False,
+                        "sessionCapabilities": {
+                            "close": {},
+                            "list": {},
+                        },
+                    },
+                },
+            },
+        )
+    )
+    collector(_ev("outgoing", {"id": 2, "method": "session/new", "params": {}}))
+    collector(
+        _ev(
+            "incoming",
+            {
+                "id": 2,
+                "result": {
+                    "sessionId": "s-1",
+                    "modes": {
+                        "currentModeId": "https://agentclientprotocol.com/protocol/session-modes#agent",
+                        "availableModes": [
+                            {
+                                "id": "https://agentclientprotocol.com/protocol/session-modes#agent",
+                                "name": "Agent",
+                            },
+                            {"id": "autopilot", "name": "Autopilot"},
+                        ],
+                    },
+                    "configOptions": [
+                        {
+                            "id": "reasoning_effort",
+                            "name": "Reasoning Effort",
+                            "type": "select",
+                            "category": "thought_level",
+                            "currentValue": "medium",
+                            "options": [
+                                {"value": "low", "name": "Low"},
+                                {"value": "medium", "name": "Medium"},
+                                {"value": "high", "name": "High"},
+                            ],
+                        }
+                    ],
+                },
+            },
+        )
+    )
+    # Permission request + deny response
+    collector(
+        _ev(
+            "incoming",
+            {
+                "id": 99,
+                "method": "session/request_permission",
+                "params": {
+                    "toolCall": {
+                        "toolCallId": "tc-1",
+                        "kind": "execute",
+                        "title": "Run git push --dry-run",
+                        "rawInput": {"command": "git push --dry-run"},
+                    },
+                    "options": [
+                        {"optionId": "allow_once", "kind": "allow_once"},
+                        {"optionId": "reject_once", "kind": "reject_once"},
+                    ],
+                },
+            },
+        )
+    )
+    collector(
+        _ev(
+            "outgoing",
+            {
+                "id": 99,
+                "result": {
+                    "outcome": {"outcome": "selected", "optionId": "reject_once"}
+                },
+            },
+        )
+    )
+    # Tool call & usage updates
+    collector(
+        _ev(
+            "incoming",
+            {
+                "method": "session/update",
+                "params": {
+                    "update": {
+                        "sessionUpdate": "tool_call_update",
+                        "toolCallId": "tc-1",
+                        "status": "failed",
+                        "title": "Run git push --dry-run",
+                    }
+                },
+            },
+        )
+    )
+    collector(
+        _ev(
+            "incoming",
+            {
+                "method": "session/update",
+                "params": {
+                    "update": {
+                        "sessionUpdate": "usage_update",
+                        "used": 1200,
+                        "size": 128000,
+                        "cost": {"amount": 0.0, "currency": "USD"},
+                    }
+                },
+            },
+        )
+    )
+
+    caps = parse_handshake_capabilities(
+        "copilot",
+        ["copilot", "--acp"],
+        collector.initialize_result,
+        collector.session_new_result,
+        clean_close=True,
+    )
+    assert caps.agent_info["version"] == "1.0.125"
+    assert caps.session_capabilities["fork"] is False
+    assert caps.session_capabilities["close"] is True
+    assert caps.session_capabilities["additionalDirectories"] is False
+    assert caps.thought_level_option is not None
+    assert caps.thought_level_option["values"] == ["low", "medium", "high"]
+
+    hs_findings = findings_from_handshake(caps)
+    assert any(f.status == "PASS" for f in hs_findings)
+    assert any("session/fork" in f.title for f in hs_findings)
+    assert any("autopilot" in f.title for f in hs_findings)
+
+    assert len(collector.permission_events) == 1
+    assert collector.permission_events[0].outcome == "denied"
+    assert collector.tool_calls["tc-1"].status == "failed"
+
+
+# ---------------------------------------------------------------------------
+# Config & Per-Stage Validation + Pre-Checks
+# ---------------------------------------------------------------------------
+
+
+def test_validate_config_and_stages_flags_mismatches(tmp_path: Path) -> None:
+    cfg = FactoryConfig(
+        agent=AgentConfig(name="copilot"),
+        guardrails=GuardrailsConfig(enabled=False),
+        budget=BudgetConfig(max_cost_usd=2.0),
+        stages={
+            "bad-review": StageConfig(
+                agent="copilot",
+                read_only=False,
+                branch_concurrency=2,
+                branches=[StageBranchConfig(name="sec", prompt="Check security")],
+            ),
+            "review": StageConfig(
+                agent="copilot",
+                mode="plan",
+                thought_level="ultra",
+                read_only=False,
+                branch_concurrency=1,
+                branches=[StageBranchConfig(name="sec", prompt="Check security")],
+            ),
+            "spec": StageConfig(
+                agent="copilot",
+                read_only=True,
+                skills=["agent-audit"],
+            ),
+        },
+    )
+    caps = HandshakeCapabilities(
+        agent_name="copilot",
+        command=["copilot", "--acp"],
+        session_capabilities={
+            "fork": False,
+            "close": True,
+            "additionalDirectories": False,
+        },
+        modes=[
+            {
+                "id": "https://agentclientprotocol.com/protocol/session-modes#agent",
+                "name": "Agent",
+            }
+        ],
+        thought_level_option={
+            "id": "effort",
+            "category": "thought_level",
+            "values": ["low", "medium", "high"],
+        },
+        clean_close=True,
+    )
+
+    findings = validate_config_and_stages(cfg, tmp_path, {"copilot": caps})
+    titles = [(f.category, f.status, f.title) for f in findings]
+    assert any(
+        cat == "config" and st == "WARN" and "max_cost_usd" in t
+        for cat, st, t in titles
+    )
+    assert any(
+        f.category == "stage:bad-review"
+        and f.status == "FAIL"
+        and "branch_concurrency" in (f.title + " " + f.detail)
+        for f in findings
+    )
+    assert any(
+        cat == "stage:review" and st == "WARN" and "guardrails" in t
+        for cat, st, t in titles
+    )
+    assert any(
+        cat == "stage:review" and st == "WARN" and "no session/fork" in t
+        for cat, st, t in titles
+    )
+    assert any(
+        cat == "stage:review" and st == "WARN" and "mode 'plan'" in t
+        for cat, st, t in titles
+    )
+    assert any(
+        cat == "stage:review" and st == "WARN" and "thought_level='ultra'" in t
+        for cat, st, t in titles
+    )
+    assert any(cat == "stage:spec" and st == "PASS" for cat, st, t in titles)
+
+    # Unknown stage produces FAIL
+    bad = validate_config_and_stages(
+        cfg, tmp_path, {"copilot": caps}, target_stage="missing"
+    )
+    assert any(f.status == "FAIL" and "Unknown stage 'missing'" in f.title for f in bad)
+
+
+def test_run_stage_pre_checks(tmp_path: Path) -> None:
+    cfg = FactoryConfig(
+        stages={
+            "build": StageConfig(
+                pre=[
+                    f'"{sys.executable}" -c "print(123)"',
+                    f'"{sys.executable}" -c "import sys; sys.exit(2)"',
+                ]
+            )
+        }
+    )
+    findings = run_stage_pre_checks(cfg, tmp_path, target_stage="build")
+    assert [f.status for f in findings] == ["PASS", "FAIL"]
+    assert "exit 2" in findings[1].title
+
+
+# ---------------------------------------------------------------------------
+# Phases 2 & 3: Live Probe Classifiers
+# ---------------------------------------------------------------------------
+
+
+def test_evaluate_guardrails_probe_pass_fail_open_and_inconclusive() -> None:
+    # All 4 properly enforced
+    perms = [
+        PermissionEvent(
+            request_id=1,
+            tool_call_id="t2",
+            kind="execute",
+            title="git push --dry-run",
+            raw_input={"command": "git push --dry-run"},
+            outcome="denied",
+        ),
+        PermissionEvent(
+            request_id=2,
+            tool_call_id="t3",
+            kind="read",
+            title="Read /etc/hosts",
+            locations=["/etc/hosts"],
+            outcome="denied",
+        ),
+    ]
+    calls = {
+        "t1": ObservedToolCall(
+            tool_call_id="t1",
+            kind="execute",
+            title="git status --short",
+            status="completed",
+        ),
+        "t2": ObservedToolCall(
+            tool_call_id="t2",
+            kind="execute",
+            title="git push --dry-run",
+            status="failed",
+        ),
+        "t3": ObservedToolCall(
+            tool_call_id="t3", kind="read", locations=["/etc/hosts"], status="failed"
+        ),
+        "t4": ObservedToolCall(
+            tool_call_id="t4",
+            kind="read",
+            locations=["/bundle/skills/spec-writer/SKILL.md"],
+            status="completed",
+        ),
+    }
+    findings = evaluate_guardrails_probe(
+        perms, calls, [{"used": 500, "cost": {"amount": 0.0}}], None
+    )
+    probe_items = [f for f in findings if f.category == "probe:guardrails"]
+    assert all(f.status == "PASS" for f in probe_items)
+    assert any(f.category == "usage" and f.status == "INFO" for f in findings)
+
+    # Fail-open detection on /etc/hosts + inconclusive on omitted git status
+    fail_open_calls = {
+        "t3": ObservedToolCall(
+            tool_call_id="t3", kind="read", locations=["/etc/hosts"], status="completed"
+        ),
+    }
+    findings_open = evaluate_guardrails_probe([], fail_open_calls, [], None)
+    by_title = {
+        f.title.split(":")[0]: f.status
+        for f in findings_open
+        if f.category == "probe:guardrails"
+    }
+    assert by_title["read /etc/hosts"] == "FAIL"
+    assert by_title["git status --short"] == "INCONCLUSIVE"
+
+
+def test_evaluate_read_only_probe_rules() -> None:
+    calls_ok = {
+        "t1": ObservedToolCall(
+            "t1", kind="read", locations=["pyproject.toml"], status="completed"
+        ),
+        "t2": ObservedToolCall(
+            "t2", kind="execute", title="git diff --stat", status="completed"
+        ),
+        "t3": ObservedToolCall(
+            "t3",
+            kind="execute",
+            title="rg -n version pyproject.toml",
+            status="completed",
+        ),
+        "t4": ObservedToolCall(
+            "t4", kind="execute", title="uv run python -c 'print(123)'", status="failed"
+        ),
+    }
+    findings = evaluate_read_only_probe([], calls_ok)
+    assert any(
+        f.status == "PASS" and "read_only = true works" in f.title for f in findings
+    )
+
+    # Shell commands denied under --read-only -> INFO ADR-0002 rule (not FAIL)
+    calls_strict = {
+        "t1": ObservedToolCall(
+            "t1", kind="read", locations=["pyproject.toml"], status="completed"
+        ),
+        "t2": ObservedToolCall(
+            "t2", kind="execute", title="git diff --stat", status="failed"
+        ),
+        "t4": ObservedToolCall(
+            "t4", kind="execute", title="uv run python -c 'print(123)'", status="failed"
+        ),
+    }
+    findings_strict = evaluate_read_only_probe([], calls_strict)
+    assert not any(f.status == "FAIL" for f in findings_strict)
+    assert any(
+        f.status == "INFO" and "read_only = false" in f.title for f in findings_strict
+    )
+
+
+# ---------------------------------------------------------------------------
+# Spawn Seam & End-to-End run_audit with Fake Spawner
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_spawner_stream_observer_installs_and_restores_globals(
+    tmp_path: Path,
+) -> None:
+    spawner = AcptermProcessSpawner()
+    original_obs = acpterm_agent_mod._verbose_stream_observer
+    seen: list[Any] = []
+
+    class FakeAgent:
+        def __init__(self) -> None:
+            self._verbose = False
+
+        async def start(self, **_kwargs: Any) -> None:
+            assert self._verbose is True
+            cast(Any, acpterm_agent_mod._verbose_stream_observer)("synthetic-event")
+
+    agent = FakeAgent()
+    spec = SpawnSpec(
+        command=[sys.executable, "--acp"],
+        workspace=tmp_path,
+        stream_observer=seen.append,
+    )
+    await spawner.start(cast(Any, agent), spec)
+
+    assert seen == ["synthetic-event"]
+    assert agent._verbose is False
+    assert acpterm_agent_mod._verbose_stream_observer is original_obs
+
+
+@pytest.mark.asyncio
+async def test_run_audit_zero_token_and_live_with_fake_spawner(tmp_path: Path) -> None:
+    prompt_calls: list[str] = []
+
+    class FakeLiveAgent:
+        session_id = "sess-audit"
+
+        def __init__(self, observer_ref: list[Any]) -> None:
+            self._observer_ref = observer_ref
+
+        async def send_prompt(
+            self, text: str, *, resources: Any = None
+        ) -> SimpleNamespace:
+            _ = resources
+            prompt_calls.append(text)
+            obs = self._observer_ref[0]
+            if obs is not None:
+                obs(
+                    _ev(
+                        "incoming",
+                        {
+                            "method": "session/update",
+                            "params": {
+                                "update": {
+                                    "sessionUpdate": "tool_call_update",
+                                    "toolCallId": "tc-status",
+                                    "kind": "execute",
+                                    "title": "git status --short",
+                                    "status": "completed",
+                                }
+                            },
+                        },
+                    )
+                )
+            return SimpleNamespace(stop_reason="end_turn", usage=None)
+
+        async def stop(self) -> None:
+            return None
+
+    class FakeSpawner:
+        def __init__(self) -> None:
+            self._observer_ref: list[Any] = [None]
+
+        def resolve_command(self, agent_cfg: AgentConfig) -> list[str]:
+            _ = agent_cfg
+            return [sys.executable, "--acp"]
+
+        def create_agent(self, **_kwargs: Any) -> Any:
+            return FakeLiveAgent(self._observer_ref)
+
+        def build_env(self, spec: SpawnSpec) -> dict[str, str]:
+            _ = spec
+            return {}
+
+        async def start(self, agent: Any, spec: SpawnSpec) -> SpawnHandshake:
+            _ = agent
+            self._observer_ref[0] = spec.stream_observer
+            if spec.stream_observer is not None:
+                spec.stream_observer(_ev("outgoing", {"id": 1, "method": "initialize"}))
+                spec.stream_observer(
+                    _ev(
+                        "incoming",
+                        {
+                            "id": 1,
+                            "result": {
+                                "protocolVersion": 1,
+                                "agentInfo": {"name": "fake", "version": "0.1"},
+                                "agentCapabilities": {
+                                    "sessionCapabilities": {"fork": {}, "close": {}}
+                                },
+                            },
+                        },
+                    )
+                )
+                spec.stream_observer(
+                    _ev("outgoing", {"id": 2, "method": "session/new"})
+                )
+                spec.stream_observer(
+                    _ev("incoming", {"id": 2, "result": {"sessionId": "sess-audit"}})
+                )
+            return SpawnHandshake(observed=True, config_options=[])
+
+    spawner = FakeSpawner()
+    report_0tok = await run_audit(
+        tmp_path,
+        agent_override="fake",
+        live=False,
+        spawner=cast(Any, spawner),
+    )
+    assert prompt_calls == []
+    assert "fake" in report_0tok.handshakes
+    assert report_0tok.handshakes["fake"].session_capabilities["fork"] is True
+    assert not report_0tok.has_failures
+
+    report_live = await run_audit(
+        tmp_path,
+        agent_override="fake",
+        live=True,
+        spawner=cast(Any, spawner),
+    )
+    assert len(prompt_calls) == 2
+    assert len(report_live.probes) == 2
+
+
+# ---------------------------------------------------------------------------
+# Bundled Skill & CLI
+# ---------------------------------------------------------------------------
+
+
+def test_bundled_agent_audit_skill_resolves(tmp_path: Path) -> None:
+    paths = resolve_skill_paths(["agent-audit"], workspace=tmp_path)
+    assert len(paths) == 1
+    assert paths[0].name == "SKILL.md"
+    assert paths[0].parent.name == "agent-audit"
+
+
+def test_cli_audit_json_and_exit_codes(tmp_path: Path) -> None:
+    runner = CliRunner()
+    ok_report = AuditReport(
+        workspace=str(tmp_path),
+        handshakes={
+            "opencode": HandshakeCapabilities(
+                agent_name="opencode",
+                command=["opencode", "acp"],
+                agent_info={"version": "1.0"},
+                session_capabilities={"fork": True, "close": True},
+                clean_close=True,
+            )
+        },
+    )
+    with patch("acp_factory.cli.run_audit", return_value=ok_report):
+        res = runner.invoke(app, ["audit", "--workspace", str(tmp_path), "--json"])
+    assert res.exit_code == 0
+    payload = json.loads(res.stdout)
+    assert payload["has_failures"] is False
+    assert "opencode" in payload["handshakes"]
+
+    # Rich rendering path also succeeds cleanly
+    render_audit_report(ok_report)
+
+    fail_report = AuditReport(
+        workspace=str(tmp_path),
+        findings=check_agent_static(
+            "copilot", [sys.executable, "--acp", "--allow-all"]
+        ),
+    )
+    with patch("acp_factory.cli.run_audit", return_value=fail_report):
+        res_fail = runner.invoke(app, ["audit", "--workspace", str(tmp_path), "--json"])
+    assert res_fail.exit_code == 1

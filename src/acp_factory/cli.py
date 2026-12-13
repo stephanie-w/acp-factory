@@ -12,6 +12,7 @@ from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
 
+from .audit import render_audit_report, run_audit
 from .config import FactoryConfig
 from .github import (
     RepoAdmission,
@@ -2067,6 +2068,113 @@ def stats_cmd(
                 c["title"],
             )
         console.print(big_table)
+
+
+@app.command("audit")
+def audit_command(
+    agent: Annotated[
+        str | None,
+        typer.Option(
+            "--agent",
+            "-a",
+            help="ACP agent alias to audit (overrides [agent].name from config).",
+        ),
+    ] = None,
+    agent_cmd: Annotated[
+        str | None,
+        typer.Option(
+            "--agent-cmd",
+            help="Explicit command string to spawn the ACP agent (e.g. 'copilot --acp --sandbox').",
+        ),
+    ] = None,
+    stage: Annotated[
+        str | None,
+        typer.Option(
+            "--stage",
+            "-s",
+            help="Audit a specific stage from .factory/config.toml (and scope --check-pre / --live to it).",
+        ),
+    ] = None,
+    workspace: Annotated[
+        Path,
+        typer.Option(
+            "--workspace",
+            "-w",
+            help="Workspace directory to inspect and run probes in.",
+        ),
+    ] = Path("."),
+    config: Annotated[
+        Path | None,
+        typer.Option(
+            "--config",
+            "-c",
+            help="Path to .factory/config.toml (auto-discovered in workspace if omitted).",
+        ),
+    ] = None,
+    check_pre: Annotated[
+        bool,
+        typer.Option(
+            "--check-pre",
+            help="Execute configured [stages.*].pre commands inside build_workspace_env (0 tokens).",
+        ),
+    ] = False,
+    live: Annotated[
+        bool,
+        typer.Option(
+            "--live",
+            help="Run opt-in single-turn live probes (Phases 2-3 guardrails & read-only matrix).",
+        ),
+    ] = False,
+    timeout: Annotated[
+        int,
+        typer.Option(
+            "--timeout",
+            min=1,
+            help="Per-step timeout in seconds.",
+        ),
+    ] = 60,
+    as_json: Annotated[
+        bool,
+        typer.Option(
+            "--json",
+            help="Emit machine-readable JSON audit report to stdout.",
+        ),
+    ] = False,
+    verbose: Annotated[
+        bool,
+        typer.Option(
+            "--verbose",
+            "-v",
+            help="Stream raw ACP JSON-RPC frames to the terminal.",
+        ),
+    ] = False,
+) -> None:
+    """Audit ACP agent capabilities, config/stage wiring, env isolation, and guardrails."""
+    try:
+        report = asyncio.run(
+            run_audit(
+                workspace=workspace,
+                config_path=config,
+                agent_override=agent,
+                agent_cmd_override=agent_cmd,
+                target_stage=stage,
+                check_pre=check_pre,
+                live=live,
+                timeout=timeout,
+                verbose=verbose,
+            )
+        )
+    except (FileNotFoundError, ValueError) as exc:
+        console.print(f"[bold red]Audit error:[/bold red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    if as_json:
+        typer.echo(json.dumps(report.to_dict(), indent=2))
+    else:
+        render_audit_report(report, out=console)
+
+    if report.has_failures:
+        raise typer.Exit(code=1)
 
 
 def main() -> None:

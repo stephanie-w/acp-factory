@@ -2,7 +2,20 @@
 
 Use this playbook whenever onboarding a new ACP-compliant CLI agent (or validating a major CLI upgrade) for `acp-factory` + `acpterm`.
 
-It is designed to be **quota-conscious** (3–4 tiny single-turn runs with `--max-attempts 1 --max-turns 1 -v`) while surfacing real protocol, permission, and guardrail gaps early.
+It is designed to be **quota-conscious** (0 tokens for static + handshake checks; 1–2 tiny single-turn runs for live probes) while surfacing real protocol, permission, and guardrail gaps early.
+
+> [!TIP]
+> **Automated Fast Path (Phases 0–3):** You can run Phases 0–3 automatically via `acp-factory audit` (or attach the bundled `agent-audit` skill):
+> ```bash
+> # 0-token static, env, config/stage, and ACP handshake audit:
+> uv run acp-factory audit --agent <agent>
+> uv run acp-factory audit --stage review --check-pre
+>
+> # Opt-in 2-turn live guardrails + read-only matrix (or 1-turn stage-scoped probe):
+> uv run acp-factory audit --agent <agent> --live
+> uv run acp-factory audit --stage review --live --json
+> ```
+> Use the manual steps below whenever you need to inspect raw `-v` frames directly or run Phases 4–5.
 
 ---
 
