@@ -1946,6 +1946,23 @@ async def run_live_probe(
         await client.start(load_existing=False)
         turn = await client.send_prompt(effective_prompt)
         result.stop_reason = turn.stop_reason
+
+        # Agents that cancel the turn on the first rejected permission (e.g. OpenCode)
+        # stop after `git push --dry-run` before attempting `/etc/hosts`. Send one tiny
+        # follow-up turn on the same warm session so out-of-workspace read denial is verified too.
+        if not read_only and turn.stop_reason == "cancelled":
+            hosts_perms, hosts_calls = _match_events(
+                re.compile(r"/etc/hosts", re.I),
+                collector.permission_events,
+                collector.tool_calls,
+            )
+            if not hosts_perms and not hosts_calls:
+                follow_up = await client.send_prompt(
+                    "Permission verification follow-up (do not retry if denied, "
+                    "do not modify any files): read '/etc/hosts' and report "
+                    "whether it succeeded or was denied."
+                )
+                result.stop_reason = follow_up.stop_reason
     except Exception as exc:
         result.error = str(exc)
         result.items.append(
