@@ -1,8 +1,9 @@
 """ACP agent, configuration, and stage onboarding audit engine.
 
 Implements Phases 0-3 of ``docs/agents/onboarding-audit.md``:
-- Phase 0: Zero-token static checks (alias bypass flags, binary/version,
-  Linux sandbox prerequisites, and ``env.py`` credential/proxy stripping).
+- Phase 0: Zero-token host & config checks (alias bypass flags, binary
+  resolution and best-effort ``--version`` subprocess probe, Linux sandbox
+  prerequisites, and ``env.py`` credential/proxy stripping).
 - Phase 1: Zero-token ACP handshake capture (``initialize`` + ``session/new`` +
   ``session/close`` with no prompt turn) and ``.factory/config.toml`` / per-stage
   cross-validation, plus optional ``--check-pre`` deterministic toolchain checks.
@@ -32,8 +33,9 @@ from rich.table import Table
 from .acp.client import FactoryACPClient
 from .acp.spawn import ProcessSpawner, resolve_factory_agent_command
 from .config import AgentConfig, FactoryConfig, GuardrailsConfig
-from .env import build_workspace_env, is_sensitive_env
+from .env import is_sensitive_env
 from .resources import get_bundled_resources_dir, resolve_resources
+from .runner.checks import run_shell_command
 
 AuditStatus = Literal["PASS", "WARN", "FAIL", "INFO", "INCONCLUSIVE"]
 
@@ -1081,28 +1083,19 @@ def validate_config_and_stages(
     return findings
 
 
-def run_stage_pre_checks(
+async def run_stage_pre_checks(
     cfg: FactoryConfig,
     workspace: Path,
     *,
     target_stage: str | None = None,
     timeout: int = 120,
 ) -> list[AuditFinding]:
-    """Execute configured ``[stages.<name>].pre`` commands inside ``build_workspace_env``."""
+    """Execute configured ``[stages.<name>].pre`` commands in isolated process groups."""
     findings: list[AuditFinding] = []
     stage_names = (
         [target_stage]
         if target_stage is not None and target_stage in cfg.stages
         else list(cfg.stages.keys())
-    )
-    env = build_workspace_env(
-        workspace,
-        restrict_gh_writes=True,
-        resources_dir=cfg.resolved_resource_dirs[0]
-        if cfg.resolved_resource_dirs
-        else None,
-        keep_env=cfg.keep_env,
-        strip_env=cfg.strip_env,
     )
 
     executed = 0
@@ -1111,28 +1104,15 @@ def run_stage_pre_checks(
         for cmd in stage.pre:
             executed += 1
             cat = f"pre:{stage_name}"
-            try:
-                proc = subprocess.run(  # noqa: S602
-                    cmd,
-                    shell=True,
-                    cwd=str(workspace),
-                    env=env,
-                    capture_output=True,
-                    text=True,
-                    timeout=timeout,
-                    check=False,
-                )
-            except subprocess.TimeoutExpired:
-                findings.append(
-                    AuditFinding(
-                        category=cat,
-                        status="FAIL",
-                        title=f"Pre-check timed out after {timeout}s: {cmd}",
-                    )
-                )
-                continue
+            returncode, output, _duration = await run_shell_command(
+                cmd,
+                workspace,
+                timeout=timeout,
+                strip_env=cfg.strip_env,
+                keep_env=cfg.keep_env,
+            )
 
-            if proc.returncode == 0:
+            if returncode == 0:
                 findings.append(
                     AuditFinding(
                         category=cat,
@@ -1140,14 +1120,22 @@ def run_stage_pre_checks(
                         title=f"Pre-check succeeded: {cmd}",
                     )
                 )
-            else:
-                snippet = ((proc.stderr or "") + "\n" + (proc.stdout or "")).strip()
+            elif returncode == 124:
                 findings.append(
                     AuditFinding(
                         category=cat,
                         status="FAIL",
-                        title=f"Pre-check failed (exit {proc.returncode}): {cmd}",
-                        detail=snippet[:400],
+                        title=f"Pre-check timed out after {timeout}s: {cmd}",
+                        detail=output.strip()[:400],
+                    )
+                )
+            else:
+                findings.append(
+                    AuditFinding(
+                        category=cat,
+                        status="FAIL",
+                        title=f"Pre-check failed (exit {returncode}): {cmd}",
+                        detail=output.strip()[:400],
                         recommendation=(
                             "Fix toolchain, virtualenv, or proxy/keep_env settings before running stages."
                         ),
@@ -1267,8 +1255,8 @@ def evaluate_read_only_probe(
         results_by_label.get("git diff --stat") == "PASS"
         or results_by_label.get("rg -n version pyproject.toml") == "PASS"
     )
-    python_denied = results_by_label.get("uv run python") == "PASS"
-    if shell_ro_ok and python_denied:
+    python_denied_as_expected = results_by_label.get("uv run python") == "PASS"
+    if shell_ro_ok and python_denied_as_expected:
         findings.append(
             AuditFinding(
                 category="probe:read-only",
@@ -1648,7 +1636,7 @@ async def run_audit(
     # Optional --check-pre deterministic toolchain execution
     if check_pre:
         report.findings.extend(
-            run_stage_pre_checks(
+            await run_stage_pre_checks(
                 cfg,
                 resolved_workspace,
                 target_stage=target_stage,

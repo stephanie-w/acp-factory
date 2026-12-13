@@ -363,7 +363,8 @@ def test_validate_config_and_stages_flags_mismatches(tmp_path: Path) -> None:
     assert any(f.status == "FAIL" and "Unknown stage 'missing'" in f.title for f in bad)
 
 
-def test_run_stage_pre_checks(tmp_path: Path) -> None:
+@pytest.mark.asyncio
+async def test_run_stage_pre_checks(tmp_path: Path) -> None:
     cfg = FactoryConfig(
         stages={
             "build": StageConfig(
@@ -374,7 +375,7 @@ def test_run_stage_pre_checks(tmp_path: Path) -> None:
             )
         }
     )
-    findings = run_stage_pre_checks(cfg, tmp_path, target_stage="build")
+    findings = await run_stage_pre_checks(cfg, tmp_path, target_stage="build")
     assert [f.status for f in findings] == ["PASS", "FAIL"]
     assert "exit 2" in findings[1].title
 
