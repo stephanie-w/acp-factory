@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
@@ -19,6 +20,32 @@ logger = logging.getLogger(__name__)
 RAW_INPUT_DIAGNOSTIC_MAX_CHARS = 300
 _DENY_OPTION_TOKENS: tuple[str, ...] = ("reject", "deny", "block")
 _DENIED_OUTCOMES: frozenset[str] = frozenset({"denied", "cancelled"})
+_REDACTED = "[REDACTED]"
+# Diagnostic-only defence in depth: value-denylist redaction cannot catch
+# arbitrary credentials, so also mask secret-shaped keys and inline forms.
+_SENSITIVE_KEY_TOKENS: tuple[str, ...] = (
+    "password",
+    "passwd",
+    "secret",
+    "token",
+    "api_key",
+    "apikey",
+    "access_key",
+    "private_key",
+    "credential",
+    "authorization",
+)
+_USERINFO_SECRET_RE = re.compile(
+    r"(?P<scheme>[A-Za-z][A-Za-z0-9+.-]*://[^/\s:@]+:)[^/\s@]+(?=@)"
+)
+_INLINE_SECRET_RE = re.compile(
+    r"(?i)\b(password|passwd|secret|token|api[_-]?key|access[_-]?key"
+    r"|private[_-]?key|credential)\b(\s*[:=]\s*)([^\s,;&]+)"
+)
+_PASSWORD_FLAG_RE = re.compile(r"(?i)(--password(?:=|\s+))([^\s'\"]+)")
+_MYSQL_PASSWORD_FLAG_RE = re.compile(
+    r"(?i)\b(mysql|mariadb|mysqldump)\b([^\n]*?)\s-p([^\s'\"]+)"
+)
 
 
 @dataclass
@@ -62,7 +89,7 @@ class _ToolCallMetadata:
     raw_input: dict[str, Any] = field(default_factory=dict)
 
 
-def _extract_locations(raw_locations: Any) -> list[str]:
+def extract_locations(raw_locations: Any) -> list[str]:
     """Return non-empty path strings from an ACP ``locations`` array."""
     if not isinstance(raw_locations, list):
         return []
@@ -78,7 +105,7 @@ def _extract_locations(raw_locations: Any) -> list[str]:
     return locations
 
 
-def _extract_option_kinds(raw_options: Any) -> dict[str, str]:
+def extract_option_kinds(raw_options: Any) -> dict[str, str]:
     """Map advertised ``optionId`` values to their ACP option kinds."""
     option_kinds: dict[str, str] = {}
     if not isinstance(raw_options, list):
@@ -93,7 +120,7 @@ def _extract_option_kinds(raw_options: Any) -> dict[str, str]:
     return option_kinds
 
 
-def _classify_permission_response(
+def classify_permission_response(
     msg: Mapping[str, Any], option_kinds: Mapping[str, str]
 ) -> tuple[str, str | None]:
     """Classify a permission response as allowed, denied, cancelled, or unknown."""
@@ -187,7 +214,7 @@ class PermissionDenialObserver:
 
         kind = str(tc.get("kind") or "")
         title = str(tc.get("title") or "")
-        locations = _extract_locations(tc.get("locations"))
+        locations = extract_locations(tc.get("locations"))
         raw_input_raw = tc.get("rawInput")
         raw_input = dict(raw_input_raw) if isinstance(raw_input_raw, Mapping) else {}
         if cached is not None:
@@ -206,7 +233,7 @@ class PermissionDenialObserver:
         )
         self._pending[request_id] = (
             event,
-            _extract_option_kinds(params.get("options")),
+            extract_option_kinds(params.get("options")),
         )
 
     def _record_response(self, request_id: Any, msg: Mapping[str, Any]) -> None:
@@ -214,9 +241,7 @@ class PermissionDenialObserver:
         if pending is None:
             return
         event, option_kinds = pending
-        event.outcome, event.option_id = _classify_permission_response(
-            msg, option_kinds
-        )
+        event.outcome, event.option_id = classify_permission_response(msg, option_kinds)
         if event.outcome in _DENIED_OUTCOMES:
             self._notify(event)
 
@@ -242,7 +267,7 @@ class PermissionDenialObserver:
         raw_input = update.get("rawInput")
         if isinstance(raw_input, Mapping) and raw_input:
             cached.raw_input.update(dict(raw_input))
-        for path in _extract_locations(update.get("locations")):
+        for path in extract_locations(update.get("locations")):
             if path not in cached.locations:
                 cached.locations.append(path)
 
@@ -257,6 +282,66 @@ class PermissionDenialObserver:
             logger.debug("Permission denial callback failed: %s", exc)
 
 
+def _is_sensitive_key(key: Any) -> bool:
+    """Return whether a rawInput key name conventionally holds a secret."""
+    return isinstance(key, str) and any(
+        token in key.lower() for token in _SENSITIVE_KEY_TOKENS
+    )
+
+
+def _redact_inline_secrets(text: str) -> str:
+    """Mask secret-shaped inline values that the token denylist misses."""
+    text = _USERINFO_SECRET_RE.sub(
+        lambda match: f"{match.group('scheme')}{_REDACTED}", text
+    )
+    text = _INLINE_SECRET_RE.sub(
+        lambda match: f"{match.group(1)}{match.group(2)}{_REDACTED}", text
+    )
+    text = _PASSWORD_FLAG_RE.sub(lambda match: f"{match.group(1)}{_REDACTED}", text)
+    return _MYSQL_PASSWORD_FLAG_RE.sub(
+        lambda match: f"{match.group(1)}{match.group(2)} -p{_REDACTED}", text
+    )
+
+
+def _redact_diagnostic_raw_input(value: Any) -> Any:
+    """Redact secret-shaped keys and inline credentials in a JSON-like value."""
+    if isinstance(value, Mapping):
+        return {
+            key: (
+                _REDACTED
+                if _is_sensitive_key(key)
+                else _redact_diagnostic_raw_input(inner)
+            )
+            for key, inner in value.items()
+        }
+    if isinstance(value, list):
+        return [_redact_diagnostic_raw_input(inner) for inner in value]
+    if isinstance(value, tuple):
+        return tuple(_redact_diagnostic_raw_input(inner) for inner in value)
+    if isinstance(value, str):
+        return _redact_inline_secrets(value)
+    return value
+
+
+def _truncate_json_serialized(serialized: str, max_chars: int) -> str:
+    """Truncate serialized JSON without splitting an escape sequence."""
+    if len(serialized) <= max_chars:
+        return serialized
+    limit = max_chars - 3
+    cut = 0
+    index = 0
+    while index < limit:
+        if serialized[index] == "\\":
+            width = 6 if serialized[index + 1 : index + 2] == "u" else 2
+        else:
+            width = 1
+        if index + width > limit:
+            break
+        index += width
+        cut = index
+    return f"{serialized[:cut]}..." if cut else "..."
+
+
 def _format_raw_input(raw_input: Any) -> str:
     """Render redacted ``rawInput`` as compact, truncated JSON."""
     from ..runner.redact import redact_json_value
@@ -264,7 +349,7 @@ def _format_raw_input(raw_input: Any) -> str:
     data = dict(raw_input) if isinstance(raw_input, Mapping) else {}
     try:
         serialized = json.dumps(
-            redact_json_value(data),
+            _redact_diagnostic_raw_input(redact_json_value(data)),
             sort_keys=True,
             separators=(",", ":"),
             default=str,
@@ -272,9 +357,7 @@ def _format_raw_input(raw_input: Any) -> str:
     except (TypeError, ValueError) as exc:
         logger.debug("Could not serialize permission rawInput: %s", exc)
         return "{}"
-    if len(serialized) > RAW_INPUT_DIAGNOSTIC_MAX_CHARS:
-        serialized = serialized[: RAW_INPUT_DIAGNOSTIC_MAX_CHARS - 3] + "..."
-    return serialized
+    return _truncate_json_serialized(serialized, RAW_INPUT_DIAGNOSTIC_MAX_CHARS)
 
 
 def format_permission_denial_diagnostic(

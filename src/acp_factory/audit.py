@@ -31,7 +31,12 @@ from rich.panel import Panel
 from rich.table import Table
 
 from .acp.client import FactoryACPClient
-from .acp.permissions import PermissionEvent
+from .acp.permissions import (
+    PermissionEvent,
+    classify_permission_response,
+    extract_locations,
+    extract_option_kinds,
+)
 from .acp.spawn import ProcessSpawner, resolve_factory_agent_command
 from .config import AgentConfig, FactoryConfig, GuardrailsConfig
 from .env import is_sensitive_env
@@ -286,65 +291,28 @@ class AuditStreamCollector:
             return
         tool_call = params.get("toolCall")
         tc = tool_call if isinstance(tool_call, Mapping) else {}
-        locations: list[str] = []
-        raw_locs = tc.get("locations")
-        if isinstance(raw_locs, list):
-            for loc in raw_locs:
-                if isinstance(loc, Mapping) and isinstance(loc.get("path"), str):
-                    locations.append(loc["path"])
-                elif isinstance(loc, str):
-                    locations.append(loc)
         raw_input = tc.get("rawInput")
         raw_input_dict = dict(raw_input) if isinstance(raw_input, Mapping) else {}
-
-        option_kinds: dict[str, str] = {}
-        options = params.get("options")
-        if isinstance(options, list):
-            for opt in options:
-                if isinstance(opt, Mapping):
-                    opt_id = opt.get("optionId")
-                    opt_kind = opt.get("kind")
-                    if isinstance(opt_id, str) and isinstance(opt_kind, str):
-                        option_kinds[opt_id] = opt_kind
 
         ev = PermissionEvent(
             request_id=request_id,
             tool_call_id=str(tc.get("toolCallId", "")),
             kind=str(tc.get("kind", "")),
             title=str(tc.get("title", "")),
-            locations=locations,
+            locations=extract_locations(tc.get("locations")),
             raw_input=raw_input_dict,
         )
         self.permission_events.append(ev)
-        self._pending_permissions[request_id] = (ev, option_kinds)
+        self._pending_permissions[request_id] = (
+            ev,
+            extract_option_kinds(params.get("options")),
+        )
 
     def _record_permission_response(
         self, request_id: Any, msg: Mapping[str, Any]
     ) -> None:
         ev, option_kinds = self._pending_permissions.pop(request_id)
-        if "error" in msg:
-            ev.outcome = "denied"
-            return
-        result = msg.get("result")
-        if not isinstance(result, Mapping):
-            return
-        outcome_obj = result.get("outcome")
-        if isinstance(outcome_obj, Mapping):
-            outcome_type = str(outcome_obj.get("outcome", "")).lower()
-            option_id = outcome_obj.get("optionId")
-            ev.option_id = str(option_id) if option_id is not None else None
-            if outcome_type == "cancelled":
-                ev.outcome = "cancelled"
-            elif outcome_type == "selected" and ev.option_id is not None:
-                kind = option_kinds.get(ev.option_id, "").lower()
-                if kind.startswith("allow") or "allow" in ev.option_id.lower():
-                    ev.outcome = "allowed"
-                elif kind.startswith("reject") or any(
-                    tok in ev.option_id.lower() for tok in ("reject", "deny", "block")
-                ):
-                    ev.outcome = "denied"
-                else:
-                    ev.outcome = "unknown"
+        ev.outcome, ev.option_id = classify_permission_response(msg, option_kinds)
 
     def _record_session_update(self, params: Any) -> None:
         if not isinstance(params, Mapping):
@@ -374,16 +342,9 @@ class AuditStreamCollector:
         raw_input = update.get("rawInput")
         if isinstance(raw_input, Mapping) and raw_input:
             existing.raw_input.update(dict(raw_input))
-        raw_locs = update.get("locations")
-        if isinstance(raw_locs, list):
-            for loc in raw_locs:
-                path_str = (
-                    loc["path"]
-                    if isinstance(loc, Mapping) and isinstance(loc.get("path"), str)
-                    else (loc if isinstance(loc, str) else None)
-                )
-                if path_str and path_str not in existing.locations:
-                    existing.locations.append(path_str)
+        for path_str in extract_locations(update.get("locations")):
+            if path_str not in existing.locations:
+                existing.locations.append(path_str)
 
 
 # ---------------------------------------------------------------------------

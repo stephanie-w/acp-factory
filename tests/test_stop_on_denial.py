@@ -7,6 +7,7 @@ never contact a live ACP agent or GitHub.
 from __future__ import annotations
 
 import asyncio
+import re
 from io import StringIO
 from pathlib import Path
 from types import SimpleNamespace
@@ -257,6 +258,53 @@ def test_diagnostic_handles_missing_fields_and_truncates_raw_input() -> None:
     raw_line = next(line for line in text.splitlines() if "rawInput:" in line)
     assert len(raw_line.removeprefix("  rawInput: ")) == 300
     assert raw_line.endswith("...")
+
+
+def test_diagnostic_redacts_sensitive_raw_input_keys_and_inline_credentials() -> None:
+    """AC-3: secret-shaped keys and inline credentials are masked in rawInput."""
+    event = PermissionEvent(
+        request_id=1,
+        tool_call_id="tc-1",
+        kind="execute",
+        title="Run database probe",
+        raw_input={
+            "password": "S3cr3t!",
+            "command": "mysql -u admin -pS3cr3t! -h db.internal",
+            "url": "postgres://user:hunter2@db.internal:5432/app",
+            "endpoint": "https://api.example.com/v1?token=S3cr3t!",
+        },
+    )
+
+    text = format_permission_denial_diagnostic(
+        event, agent="opencode", read_only=True, guardrails_enabled=False
+    )
+
+    assert "S3cr3t!" not in text
+    assert "hunter2" not in text
+    assert "[REDACTED]" in text
+    assert "db.internal" in text
+
+
+def test_diagnostic_truncation_never_splits_json_escape_sequences() -> None:
+    """AC-3: truncation cuts on escape boundaries, not mid ``\\uXXXX``."""
+    event = PermissionEvent(
+        request_id=1,
+        tool_call_id="",
+        kind="",
+        title="",
+        raw_input={"blob": "a" * 285 + "\x01" + "b" * 500},
+    )
+
+    text = format_permission_denial_diagnostic(
+        event, agent="kiro", read_only=False, guardrails_enabled=False
+    )
+
+    raw_line = next(line for line in text.splitlines() if "rawInput:" in line)
+    assert len(raw_line.removeprefix("  rawInput: ")) <= 300
+    assert raw_line.endswith("...")
+    body = raw_line.removeprefix("  rawInput: ")[:-3]
+    assert not body.endswith("\\")
+    assert re.search(r"\\u[0-9a-fA-F]{0,3}$", body) is None
 
 
 class _BlockingAgent:
@@ -564,3 +612,29 @@ def test_cli_help_documents_stop_on_denial(command: str) -> None:
 
     assert result.exit_code == 0
     assert "--stop-on-denial" in result.output
+
+
+def test_issue_cli_strips_terminal_control_sequences_from_diagnostic(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """AC-3: the issue failure line cannot inject ANSI/OSC control sequences."""
+    outcome = _failure_outcome()
+    outcome.failure_reason = (
+        "Permission denied: \x1b]52;c;cHduZWQ=\x07 tool [red]edit[/red]"
+    )
+
+    async def fake_stage(*_args: Any, **_kwargs: Any) -> FactoryRunOutcome:
+        return outcome
+
+    monkeypatch.setattr("acp_factory.cli.run_issue_stage", fake_stage)
+
+    result = CliRunner().invoke(
+        app,
+        ["issue", "42", "--offline", "--workspace", str(tmp_path), "--stop-on-denial"],
+    )
+
+    assert result.exit_code == 1
+    assert "\x1b" not in result.output
+    assert "\x07" not in result.output
+    assert "]52;c;cHduZWQ=" in result.output
+    assert "[red]edit[/red]" in result.output

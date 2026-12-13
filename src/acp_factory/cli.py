@@ -10,7 +10,6 @@ from pathlib import Path
 from typing import Annotated, Any
 
 import typer
-from rich.markup import escape as escape_markup
 from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
@@ -53,7 +52,7 @@ from .task import (
     extract_repo_slug,
     format_blocker_ref,
 )
-from .ui.display import FactoryDisplay, console
+from .ui.display import FactoryDisplay, _safe_markup, console
 
 app = typer.Typer(
     name="acp-factory",
@@ -560,7 +559,7 @@ def issue_cmd(
     elif outcome.failure_reason:
         console.print(
             f"[bold red]Issue #{issue_number} stage failed:[/bold red] "
-            f"{escape_markup(outcome.failure_reason)}"
+            f"{_safe_markup(outcome.failure_reason)}"
         )
     if outcome.report_path:
         console.print(f"[bold cyan]Review Report:[/bold cyan] {outcome.report_path}")
