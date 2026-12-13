@@ -1102,6 +1102,7 @@ async def test_branched_stage_two_branch_forks_and_accumulates_usage(
             prompt="Audit security boundaries.",
             checks=[CheckConfig(name="security-auditor-check", cmd="true")],
         ),
+        agent=AgentConfig(read_only=True),
     )
     spawner = FakeACPSpawner(
         lambda _prompt: (
