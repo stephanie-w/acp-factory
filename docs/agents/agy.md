@@ -31,7 +31,10 @@ No separate read-only alias is required.
 
 ## 3. `acp-factory` Configuration (`.factory/config.toml`)
 
-`agy` supports `mode` (`"plan"` / `"build"`) and ACP `thought_level` via `session/set_config_option` (e.g. `"low"`, `"medium"`, `"high"`).
+`agy` supports `mode` (`"default"`, `"accept-edits"`, `"auto"`, `"plan"`) and ACP `thought_level` via `session/set_config_option` (`"low"`, `"medium"`, `"high"`, `"xhigh"`).
+
+> [!WARNING]
+> **ACP `session/request_permission` limitation (verified on `agy 1.5.28`):** `agy acp` currently executes shell commands and file reads internally without sending ACP `session/request_permission` (even in `mode = "plan"` or with `--sandbox`). As a result, `factory-guardrails` and `acpterm`'s `read_only = true` permission hook are **not** enforced on `agy` stages (`acp-factory audit --agent agy --live` reports fail-open on `git push --dry-run`, `/etc/hosts`, and `uv run python`). Prefer `agy` for trusted planning stages (`spec`, `refactor-plan` with `mode = "plan"`) and pair it with an agent that enforces ACP permissions (`opencode` or `copilot`) for `build` / `review`.
 
 ### A. Architectural Planning Stages in a Multi-Agent Setup (Common Pattern)
 
@@ -95,7 +98,7 @@ checks = ["validate-spec"]
 
 [stages.build]
 agent = "agy"
-mode = "build"
+mode = "default"
 thought_level = "low"
 read_only = false
 pre = ["uv sync --frozen", "uv run --frozen ruff check", "uv run --frozen ty check"]
@@ -131,7 +134,8 @@ checks = []
 
 | Capability | `agy` Behavior | Notes |
 | :--- | :--- | :--- |
-| **`thought_level`** | Supported via `session/set_config_option` | Tune per stage: `"low"` for `triage`/`build`, `"medium"` for `spec`, `"high"` for `review`. |
-| **`mode` (`session/set_mode`)** | Supported (`plan`, `build`) | Pair `mode = "plan"` with `read_only = true`. |
+| **`thought_level`** | Supported via `session/set_config_option` | Tune per stage: `"low"` for `triage`/`build`, `"medium"` for `spec`, `"high"`/`"xhigh"` for `review`. |
+| **`mode` (`session/set_mode`)** | Supported (`default`, `accept-edits`, `auto`, `plan`) | Use `mode = "plan"` for read-only/planning stages and `mode = "default"` for mutating stages (do not use `mode = "auto"`). |
+| **`session/request_permission`** | Not emitted on `1.5.28` | `factory-guardrails` and `acpterm` `read_only` hooks do not intercept `agy` tool calls; keep `agy` on trusted planning stages. |
 | **`session/fork`** | Falls back to fresh session if unadvertised | Prefer unbranched `[stages.review]` + `[checks.security]` unless your `agy` build advertises `session/fork`. |
 | **`usage_update`** | Supported | Feeds `[budget]` caps and `acp-factory stats`. |

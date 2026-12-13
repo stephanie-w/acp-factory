@@ -28,7 +28,7 @@
 No separate read-only alias is required: OpenCode runs read-only inspection commands (`git diff`, `git log`, `rg`, `fd`) without tripping `acpterm`'s `read_only = true` shell gate, while `acpterm` still disables `fs/write_text_file` at the ACP handshake.
 
 > [!IMPORTANT]
-> **Routing tool permissions through `factory-guardrails`:** When no `~/.config/opencode/opencode.json` exists, OpenCode's built-in defaults auto-allow `bash` and `read` locally without sending ACP `session/request_permission`, which bypasses `factory-guardrails` and `read_only = true` shell checks. Create `~/.config/opencode/opencode.json` with `"ask"` permissions so OpenCode delegates permission checks over ACP:
+> **Routing tool permissions through `factory-guardrails`:** When no OpenCode config exists, OpenCode's built-in defaults auto-allow `bash` and `read` locally without sending ACP `session/request_permission`, which bypasses `factory-guardrails` and `read_only = true` shell checks. To enforce ACP permissions **only** for `acp-factory` without affecting your interactive `opencode` CLI sessions, save a dedicated `~/.config/opencode/factory.json`:
 > ```json
 > {
 >   "$schema": "https://opencode.ai/config.json",
@@ -46,7 +46,15 @@ No separate read-only alias is required: OpenCode runs read-only inspection comm
 >   }
 > }
 > ```
-> Verify enforcement with `acp-factory audit --agent opencode --live`.
+> and point your `~/.acpterm/config.json` alias at it via `OPENCODE_CONFIG`:
+> ```json
+> {
+>   "agents": {
+>     "opencode": "env OPENCODE_CONFIG=/path/to/.config/opencode/factory.json opencode acp"
+>   }
+> }
+> ```
+> *(Or pass `OPENCODE_CONFIG_CONTENT='...'` if you also want it to override any repo-local `./opencode.json`.)* Verify enforcement with `acp-factory audit --agent opencode --live`.
 
 ---
 
