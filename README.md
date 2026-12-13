@@ -261,6 +261,15 @@ acp-factory run "Triage this change" --thought-level low --read-only
 
 `--thought-level` controls the ACP agent's actual reasoning depth via `session/set_config_option`; it is distinct from `thought_max_chars`, which only controls how thoughts are recorded in transcripts.
 
+Diagnose permission denials without burning retries:
+
+```bash
+acp-factory run "Create probe.txt" --read-only --stop-on-denial
+acp-factory issue 42 --stop-on-denial
+```
+
+With `--stop-on-denial`, the first observed `session/request_permission` denial (or cancellation) cancels the in-flight turn immediately, skips validation and remaining attempts, prints a redacted pinpoint diagnostic (tool kind, title, paths, `rawInput`, plus the effective `agent`, `read_only`, and `guardrails.enabled` settings), and exits non-zero. The default (`False`) leaves retry behavior unchanged.
+
 ---
 
 ## Execution Budget Guardrails

@@ -34,6 +34,7 @@ from ..resources import (
     resolve_skill_paths as resolve_skill_paths,
 )
 from .events import TurnEventTracker, TurnSummary, extract_usage_metrics
+from .permissions import PermissionDenialObserver, PermissionEvent
 from .spawn import (
     AcptermProcessSpawner,
     ForkUnsupportedError,
@@ -57,6 +58,7 @@ class TurnResult:
     stop_reason: str
     summary: TurnSummary
     budget_breach: str | None = None
+    permission_denial: PermissionEvent | None = None
 
 
 class FactoryACPClient:
@@ -92,6 +94,7 @@ class FactoryACPClient:
         fork_from: str | None = None,
         spawner: ProcessSpawner | None = None,
         stream_observer: Callable[[Any], None] | None = None,
+        stop_on_denial: bool = False,
     ) -> None:
         self.workspace = workspace.resolve()
         self.config_dir = config_dir.resolve() if config_dir else self.workspace
@@ -125,6 +128,8 @@ class FactoryACPClient:
         self.forked: bool = False
         self.spawner = spawner or AcptermProcessSpawner()
         self.stream_observer = stream_observer
+        self.stop_on_denial = stop_on_denial
+        self._denial_observer: PermissionDenialObserver | None = None
         self.applied_thought_level: str | None = None
 
         effective_discover = (
@@ -231,6 +236,7 @@ class FactoryACPClient:
         """Spawn the ACP agent process in the target workspace and initialize a session."""
         effective_fork_from = fork_from if fork_from is not None else self.fork_from
         self.forked = False
+        self._denial_observer = None
 
         hooks: list[Any] = []
         if self.guardrails and self.guardrails.enabled:
@@ -287,7 +293,7 @@ class FactoryACPClient:
             model_override=self.agent_config.model,
             mode_override=self.agent_config.mode,
             timeout=self.agent_config.timeout,
-            stream_observer=self.stream_observer,
+            stream_observer=self._compose_stream_observer(),
         )
 
         try:
@@ -314,6 +320,26 @@ class FactoryACPClient:
         except BaseException:
             await self.stop()
             raise
+
+    def _compose_stream_observer(self) -> Callable[[Any], None] | None:
+        """Compose the denial observer with any caller-supplied stream observer.
+
+        With ``stop_on_denial`` disabled the caller's observer (possibly None)
+        is passed through untouched, preserving zero-overhead default behavior.
+        """
+        if not self.stop_on_denial:
+            return self.stream_observer
+        observer = PermissionDenialObserver()
+        self._denial_observer = observer
+        caller_observer = self.stream_observer
+        if caller_observer is None:
+            return observer
+
+        def composed(event: Any) -> None:
+            observer(event)
+            caller_observer(event)
+
+        return composed
 
     @staticmethod
     def _option_field(option: Any, key: str, default: Any = None) -> Any:
@@ -577,6 +603,19 @@ class FactoryACPClient:
 
         breach_reason: str | None = None
         breach_event: asyncio.Event | None = None
+        denied_event: PermissionEvent | None = None
+        denial_event: asyncio.Event | None = None
+        denial_observer = self._denial_observer if self.stop_on_denial else None
+        if denial_observer is not None:
+            denial_event = asyncio.Event()
+
+            def _on_denial(observed: PermissionEvent) -> None:
+                nonlocal denied_event
+                if denied_event is None:
+                    denied_event = observed
+                    denial_event.set()
+
+            denial_observer.set_denial_callback(_on_denial)
 
         def _on_usage(usage: dict[str, Any]) -> None:
             nonlocal breach_reason
@@ -607,6 +646,13 @@ class FactoryACPClient:
         waiters = {prompt_task}
         if breach_task is not None:
             waiters.add(breach_task)
+        denial_task = (
+            asyncio.create_task(denial_event.wait())
+            if denial_event is not None
+            else None
+        )
+        if denial_task is not None:
+            waiters.add(denial_task)
 
         try:
             try:
@@ -617,6 +663,7 @@ class FactoryACPClient:
                 )
             except asyncio.CancelledError:
                 await self._cancel_waiter(breach_task)
+                await self._cancel_waiter(denial_task)
                 if not prompt_task.done():
                     prompt_task.cancel()
                     with contextlib.suppress(asyncio.CancelledError, Exception):
@@ -625,15 +672,30 @@ class FactoryACPClient:
 
             if prompt_task in done:
                 await self._cancel_waiter(breach_task)
+                await self._cancel_waiter(denial_task)
                 stop_reason = prompt_task.result()
                 summary = self.tracker.end_turn(stop_reason or "end_turn")
                 return TurnResult(
                     stop_reason=stop_reason or "end_turn",
                     summary=summary,
                     budget_breach=breach_reason,
+                    permission_denial=denied_event,
                 )
 
             await self._cancel_waiter(breach_task)
+            await self._cancel_waiter(denial_task)
+
+            if denied_event is not None:
+                stop_reason = await self._cancel_in_flight(
+                    prompt_task, grace_seconds=cancel_grace_seconds
+                )
+                summary = self.tracker.end_turn(stop_reason or "cancelled")
+                return TurnResult(
+                    stop_reason=stop_reason or "cancelled",
+                    summary=summary,
+                    budget_breach=breach_reason,
+                    permission_denial=denied_event,
+                )
 
             if breach_reason is not None:
                 stop_reason = await self._cancel_in_flight(
@@ -653,6 +715,8 @@ class FactoryACPClient:
             raise TimeoutError(f"Timed out after {effective_timeout}s")
         finally:
             self.tracker.set_usage_callback(None)
+            if denial_observer is not None:
+                denial_observer.set_denial_callback(None)
 
     @staticmethod
     async def _cancel_waiter(task: asyncio.Task[Any] | None) -> None:

@@ -17,6 +17,7 @@ from typing import Any
 
 from ..acp.client import FactoryACPClient
 from ..acp.events import UsageTotals
+from ..acp.permissions import PermissionEvent, format_permission_denial_diagnostic
 from ..acp.spawn import ProcessSpawner
 from ..config import (
     AgentConfig,
@@ -80,6 +81,7 @@ class FactoryRunOutcome:
     report_path: Path | None = None
     build_notes_path: Path | None = None
     branch_outcomes: list[BranchRunOutcome] = field(default_factory=list)
+    permission_denial: PermissionEvent | None = None
 
 
 @dataclass
@@ -102,6 +104,7 @@ class _SessionLoopOutcome:
     discovered_skills: list[str] = field(default_factory=list)
     used_skills: list[str] = field(default_factory=list)
     forked: bool = False
+    permission_denial: PermissionEvent | None = None
 
 
 def _context_tag(issue_number: int | None, stage: str | None) -> str:
@@ -317,6 +320,7 @@ async def _run_session_loop(
     budget_coordinator: _RunBudgetCoordinator | None = None,
     base_branch: str | None = None,
     base_ref: str | None = None,
+    stop_on_denial: bool = False,
 ) -> _SessionLoopOutcome:
     """Run one ACP session through its isolated attempt/check loop.
 
@@ -375,6 +379,7 @@ async def _run_session_loop(
                     fork_from=fork_from,
                     read_only=effective_read_only,
                     spawner=spawner,
+                    stop_on_denial=stop_on_denial,
                 )
             )
             outcome.session_id = _clean_session_id(
@@ -512,6 +517,23 @@ async def _run_session_loop(
                         ) or check_usage_cap(
                             run_usage.tokens, run_usage.cost_usd, config.budget
                         )
+
+                    denied_event = getattr(turn_res, "permission_denial", None)
+                    if denied_event is not None:
+                        # A denial is a hard diagnostic stop: skip validation and
+                        # every remaining retry attempt so quota is not burned on
+                        # alternative commands the agent cannot run.
+                        outcome.permission_denial = denied_event
+                        outcome.failure_reason = format_permission_denial_diagnostic(
+                            denied_event,
+                            agent=agent_config.name,
+                            read_only=effective_read_only,
+                            guardrails_enabled=config.guardrails.enabled,
+                            stage=config.active_stage,
+                        )
+                        outcome.succeeded = False
+                        break
+
                     if usage_breach is not None:
                         outcome.failure_reason = usage_breach
                         outcome.budget_breached = True
@@ -698,6 +720,7 @@ class _BranchExecutionResult:
     outcome: BranchRunOutcome
     turns_used: int
     budget_breached: bool
+    permission_denial: PermissionEvent | None = None
 
 
 async def _execute_branch(
@@ -719,6 +742,7 @@ async def _execute_branch(
     budget_coordinator: _RunBudgetCoordinator | None = None,
     base_branch: str | None = None,
     base_ref: str | None = None,
+    stop_on_denial: bool = False,
 ) -> _BranchExecutionResult:
     """Execute one configured branch session and project its run outcome.
 
@@ -765,6 +789,7 @@ async def _execute_branch(
         budget_coordinator=budget_coordinator,
         base_branch=base_branch,
         base_ref=base_ref,
+        stop_on_denial=stop_on_denial,
     )
     outcome = BranchRunOutcome(
         name=branch.name,
@@ -789,6 +814,7 @@ async def _execute_branch(
         outcome=outcome,
         turns_used=branch_session.turns_used,
         budget_breached=branch_session.budget_breached,
+        permission_denial=branch_session.permission_denial,
     )
 
 
@@ -854,6 +880,7 @@ async def run_factory(
     initial_usage: UsageTotals | None = None,
     spawner: ProcessSpawner | None = None,
     require_clean_worktree_after: bool = False,
+    stop_on_denial: bool = False,
 ) -> FactoryRunOutcome:
     """Execute the full acp-factory workflow asynchronously."""
     ui = display or FactoryDisplay()
@@ -905,6 +932,8 @@ async def run_factory(
     session_id: str | None = None
     session_title: str | None = None
     head_sha: str | None = None
+    permission_denial: PermissionEvent | None = None
+    denial_diagnostic: str | None = None
 
     active_cwd = await wt_manager.create(base_ref=base_ref)
     effective_base_ref = await resolve_base_ref(active_cwd, effective_base_branch)
@@ -1008,6 +1037,7 @@ async def run_factory(
                 require_clean_worktree_after=require_clean_worktree_after,
                 base_branch=effective_base_branch,
                 base_ref=effective_base_ref,
+                stop_on_denial=stop_on_denial,
             )
             run_turns_used = session.turns_used
             succeeded = session.succeeded
@@ -1016,6 +1046,9 @@ async def run_factory(
             check_history = session.check_history
             failure_reason = session.failure_reason
             budget_breached = session.budget_breached
+            permission_denial = session.permission_denial
+            if permission_denial is not None:
+                denial_diagnostic = session.failure_reason
             session_id = session.session_id
             session_title = session.session_title
             turn_transcripts = session.turn_transcripts
@@ -1056,10 +1089,14 @@ async def run_factory(
                         require_clean_worktree_after=require_clean_worktree_after,
                         base_branch=effective_base_branch,
                         base_ref=effective_base_ref,
+                        stop_on_denial=stop_on_denial,
                     )
                     run_turns_used = prime.turns_used
                     prime_response_text = prime.last_response_text
                     prime_failure_reason = prime.failure_reason
+                    permission_denial = prime.permission_denial
+                    if permission_denial is not None:
+                        denial_diagnostic = prime.failure_reason
                     session_id = _clean_session_id(prime.session_id)
                     base_session_id = session_id
                     session_title = prime.session_title
@@ -1124,6 +1161,7 @@ async def run_factory(
                                 budget_coordinator=coordinator,
                                 base_branch=effective_base_branch,
                                 base_ref=effective_base_ref,
+                                stop_on_denial=stop_on_denial,
                             )
                             branch_slots[branch_index] = branch_result.outcome
                             run_turns_used = coordinator.turns_reserved
@@ -1134,6 +1172,10 @@ async def run_factory(
                                     or coordinator.breach_reason
                                 )
                                 budget_breached = True
+                                break
+                            if branch_result.permission_denial is not None:
+                                permission_denial = branch_result.permission_denial
+                                denial_diagnostic = branch_result.outcome.failure_reason
                                 break
                     else:
                         branch_ui_cm = (
@@ -1150,6 +1192,7 @@ async def run_factory(
                             async def _run_one(
                                 branch_index: int, stage_branch: StageBranchConfig
                             ) -> None:
+                                nonlocal permission_denial, denial_diagnostic
                                 # Check before and after waiting so a breach tripped by
                                 # a sibling suppresses this branch while it is queued.
                                 if coordinator.breach_reason is not None:
@@ -1182,10 +1225,21 @@ async def run_factory(
                                         budget_coordinator=coordinator,
                                         base_branch=effective_base_branch,
                                         base_ref=effective_base_ref,
+                                        stop_on_denial=stop_on_denial,
                                     )
                                     branch_slots[branch_index] = branch_result.outcome
                                     if branch_ui is not None:
                                         branch_ui.mark_completed(branch_result.outcome)
+                                    if (
+                                        branch_result.permission_denial is not None
+                                        and permission_denial is None
+                                    ):
+                                        permission_denial = (
+                                            branch_result.permission_denial
+                                        )
+                                        denial_diagnostic = (
+                                            branch_result.outcome.failure_reason
+                                        )
                                     if branch_result.budget_breached:
                                         coordinator.trip_breach(
                                             branch_result.outcome.failure_reason
@@ -1225,6 +1279,11 @@ async def run_factory(
             )
             if budget_breached:
                 succeeded = False
+            if permission_denial is not None:
+                # Surface the redacted denial diagnostic directly instead of the
+                # generic "Prime turn failed"/"Branch 'x' failed" wrapper.
+                succeeded = False
+                failure_reason = denial_diagnostic or failure_reason
             attempts_used = max(
                 (branch_outcome.attempts_used for branch_outcome in branch_outcomes),
                 default=0,
@@ -1335,4 +1394,5 @@ async def run_factory(
         report_path=report_path,
         build_notes_path=build_notes_path,
         branch_outcomes=branch_outcomes,
+        permission_denial=permission_denial,
     )

@@ -307,7 +307,7 @@ class FactoryDisplay:
         grid.add_row("Attempts:", f"{attempts_used} / {max_attempts}")
         grid.add_row("Total Time:", f"{total_duration:.2f}s")
         if failure_reason:
-            grid.add_row("Reason:", f"[red]{failure_reason}[/red]")
+            grid.add_row("Reason:", f"[red]{_safe_markup(failure_reason)}[/red]")
         if kept_worktree_path:
             grid.add_row("Worktree Saved:", f"[yellow]{kept_worktree_path}[/yellow]")
         if report_path:

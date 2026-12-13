@@ -31,12 +31,13 @@ from rich.panel import Panel
 from rich.table import Table
 
 from .acp.client import FactoryACPClient
+from .acp.permissions import PermissionEvent
 from .acp.spawn import ProcessSpawner, resolve_factory_agent_command
 from .config import AgentConfig, FactoryConfig, GuardrailsConfig
 from .env import is_sensitive_env
 from .resources import get_bundled_resources_dir, resolve_resources
 from .runner.checks import run_shell_command
-from .runner.redact import redact_json_value, redact_secrets
+from .runner.redact import redact_secrets
 from .runner.worktree import resolve_base_branch, resolve_base_ref
 
 AuditStatus = Literal["PASS", "WARN", "FAIL", "INFO", "INCONCLUSIVE"]
@@ -133,33 +134,6 @@ class HandshakeCapabilities:
             "thought_level_option": self.thought_level_option,
             "clean_close": self.clean_close,
             "error": redact_secrets(self.error) if self.error else None,
-        }
-
-
-@dataclass
-class PermissionEvent:
-    """One observed ``session/request_permission`` round-trip."""
-
-    request_id: Any
-    tool_call_id: str
-    kind: str
-    title: str
-    locations: list[str] = field(default_factory=list)
-    raw_input: dict[str, Any] = field(default_factory=dict)
-    outcome: str = "unknown"
-    option_id: str | None = None
-
-    def to_dict(self) -> dict[str, Any]:
-        """Serialize this permission event to a JSON-compatible dictionary."""
-        return {
-            "request_id": self.request_id,
-            "tool_call_id": self.tool_call_id,
-            "kind": self.kind,
-            "title": redact_secrets(self.title),
-            "locations": [redact_secrets(loc) for loc in self.locations],
-            "raw_input": redact_json_value(dict(self.raw_input)),
-            "outcome": self.outcome,
-            "option_id": self.option_id,
         }
 
 
