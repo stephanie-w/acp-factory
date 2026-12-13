@@ -270,6 +270,14 @@ acp-factory issue 42 --stop-on-denial
 
 With `--stop-on-denial`, the first observed `session/request_permission` denial (or cancellation) cancels the in-flight turn immediately, skips validation and remaining attempts, prints a redacted pinpoint diagnostic (tool kind, title, paths, `rawInput`, plus the effective `agent`, `read_only`, and `guardrails.enabled` settings), and exits non-zero. The default (`False`) leaves retry behavior unchanged.
 
+Each denial is attributed to the layer that blocked it (`source:` in the diagnostic):
+
+- `acpterm read_only` — a non-read tool call is hard-denied before permission hooks run because `read_only = true`.
+- `factory-guardrails` — the `[guardrails]` policy denied the path or command; the diagnostic includes the redacted `[guardrails] DENIED: <reason>` and a category-tailored hint (for example `[guardrails] allowed_paths`, `resource_dirs`, `blocked_paths`, or `denied_commands`).
+- `gh read-only shim` — a mutating `gh` command exited with a `[acp-factory policy]` message inside the tool subprocess; the agent must report findings so the orchestrator or a human applies GitHub changes.
+
+The diagnostic also prints a `hint:` line with the concrete configuration change that unblocks the call. Intentional guardrail redirect nudges (`uv.lock` → `pyproject.toml`, recursive `grep` → `rg`, broad `find` → `fd`) are exempt by default so the agent can self-correct; any subsequent hard denial still aborts. Pass `--strict-denials` (which implies `--stop-on-denial` on both `run` and `issue`) to abort on every denial, including those redirects.
+
 ---
 
 ## Execution Budget Guardrails

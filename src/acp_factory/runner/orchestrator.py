@@ -321,6 +321,7 @@ async def _run_session_loop(
     base_branch: str | None = None,
     base_ref: str | None = None,
     stop_on_denial: bool = False,
+    strict_denials: bool = False,
 ) -> _SessionLoopOutcome:
     """Run one ACP session through its isolated attempt/check loop.
 
@@ -387,6 +388,7 @@ async def _run_session_loop(
                     read_only=effective_read_only,
                     spawner=spawner,
                     stop_on_denial=stop_on_denial,
+                    strict_denials=strict_denials,
                 )
             )
             outcome.session_id = _clean_session_id(
@@ -745,6 +747,7 @@ async def _execute_branch(
     base_branch: str | None = None,
     base_ref: str | None = None,
     stop_on_denial: bool = False,
+    strict_denials: bool = False,
 ) -> _BranchExecutionResult:
     """Execute one configured branch session and project its run outcome.
 
@@ -792,6 +795,7 @@ async def _execute_branch(
         base_branch=base_branch,
         base_ref=base_ref,
         stop_on_denial=stop_on_denial,
+        strict_denials=strict_denials,
     )
     outcome = BranchRunOutcome(
         name=branch.name,
@@ -889,6 +893,7 @@ async def run_factory(
     spawner: ProcessSpawner | None = None,
     require_clean_worktree_after: bool = False,
     stop_on_denial: bool = False,
+    strict_denials: bool = False,
 ) -> FactoryRunOutcome:
     """Execute the full acp-factory workflow asynchronously."""
     ui = display or FactoryDisplay()
@@ -1046,6 +1051,7 @@ async def run_factory(
                 base_branch=effective_base_branch,
                 base_ref=effective_base_ref,
                 stop_on_denial=stop_on_denial,
+                strict_denials=strict_denials,
             )
             run_turns_used = session.turns_used
             succeeded = session.succeeded
@@ -1098,6 +1104,7 @@ async def run_factory(
                         base_branch=effective_base_branch,
                         base_ref=effective_base_ref,
                         stop_on_denial=stop_on_denial,
+                        strict_denials=strict_denials,
                     )
                     run_turns_used = prime.turns_used
                     prime_response_text = prime.last_response_text
@@ -1170,6 +1177,7 @@ async def run_factory(
                                 base_branch=effective_base_branch,
                                 base_ref=effective_base_ref,
                                 stop_on_denial=stop_on_denial,
+                                strict_denials=strict_denials,
                             )
                             branch_slots[branch_index] = branch_result.outcome
                             run_turns_used = coordinator.turns_reserved
@@ -1234,6 +1242,7 @@ async def run_factory(
                                         base_branch=effective_base_branch,
                                         base_ref=effective_base_ref,
                                         stop_on_denial=stop_on_denial,
+                                        strict_denials=strict_denials,
                                     )
                                     branch_slots[branch_index] = branch_result.outcome
                                     if branch_ui is not None:

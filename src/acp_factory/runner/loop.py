@@ -172,6 +172,7 @@ async def run_issue_stage(
     offline: bool = False,
     github: IssueGitHubAdapter | None = None,
     stop_on_denial: bool = False,
+    strict_denials: bool = False,
 ) -> FactoryRunOutcome:
     """Execute the active GitHub label stage for a specific issue and transition its label.
 
@@ -403,6 +404,7 @@ async def run_issue_stage(
         initial_usage=initial_usage,
         require_clean_worktree_after=caps.worktree and not caps.require_clean_worktree,
         stop_on_denial=stop_on_denial,
+        strict_denials=strict_denials,
     )
 
     return await apply_stage_outcome(
