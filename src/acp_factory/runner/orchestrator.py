@@ -118,6 +118,45 @@ def _context_tag(issue_number: int | None, stage: str | None) -> str:
     return ""
 
 
+def _format_session_title(
+    *,
+    issue_number: int | None = None,
+    stage: str | None = None,
+    branch: str | None = None,
+    stage_branch: str | None = None,
+) -> str | None:
+    """Build a concise, human-readable ACP session title.
+
+    Issue context wins over branch context so titles stay stable when a
+    worktree branch mirrors the issue. Configured stage branches append their
+    name in parentheses to distinguish sibling sessions.
+    """
+    stage_text = stage.strip() if stage and stage.strip() else None
+    branch_text = branch.strip() if branch and branch.strip() else None
+    stage_branch_text = (
+        stage_branch.strip() if stage_branch and stage_branch.strip() else None
+    )
+
+    if issue_number is not None and stage_text:
+        base: str | None = f"issue-#{issue_number}: {stage_text}"
+    elif issue_number is not None:
+        base = f"issue-#{issue_number}"
+    elif branch_text and stage_text:
+        base = f"{stage_text}: {branch_text}"
+    elif branch_text:
+        base = branch_text
+    elif stage_text:
+        base = stage_text
+    else:
+        base = None
+
+    if stage_branch_text is None:
+        return base
+    if base is None:
+        return stage_branch_text
+    return f"{base} ({stage_branch_text})"
+
+
 def _clean_session_id(value: str | None) -> str | None:
     """Return a usable session ID, treating blank IDs as absent."""
     if value is None:
@@ -307,6 +346,7 @@ async def _run_session_loop(
     cumulative_usage: UsageTotals,
     turns_used: int,
     context_tag: str,
+    session_title: str | None = None,
     verbose: bool = False,
     max_attempts: int | None = None,
     fork_from: str | None = None,
@@ -374,6 +414,7 @@ async def _run_session_loop(
                     instructions=merged_instructions,
                     discover_apm_resources=effective_discover,
                     guardrails=config.guardrails,
+                    session_title=session_title,
                     runs_dir=config.resolve_runs_dir(active_cwd),
                     deny_runs=bool(config.active_stage and not is_retro),
                     allow_runs=is_retro,
@@ -743,6 +784,7 @@ async def _execute_branch(
     spill_dir: Path | None,
     spawner: ProcessSpawner | None,
     require_clean_worktree_after: bool,
+    session_title: str | None = None,
     budget_coordinator: _RunBudgetCoordinator | None = None,
     base_branch: str | None = None,
     base_ref: str | None = None,
@@ -784,6 +826,7 @@ async def _execute_branch(
         cumulative_usage=cumulative_usage,
         turns_used=turns_used,
         context_tag=branch_context,
+        session_title=session_title,
         verbose=verbose,
         fork_from=requested_fork_from,
         read_only=branch_agent.read_only,
@@ -1029,6 +1072,11 @@ async def run_factory(
 
         # 2. Agent Worker & Check Feedback Loop
         context_tag = _context_tag(issue_number, config.active_stage)
+        requested_session_title = _format_session_title(
+            issue_number=issue_number,
+            stage=config.active_stage,
+            branch=branch,
+        )
 
         if not config.branches:
             session = await _run_session_loop(
@@ -1043,6 +1091,7 @@ async def run_factory(
                 cumulative_usage=cumulative_usage,
                 turns_used=run_turns_used,
                 context_tag=context_tag,
+                session_title=requested_session_title,
                 verbose=verbose,
                 spill_dir=spill_dir,
                 spawner=spawner,
@@ -1094,6 +1143,7 @@ async def run_factory(
                         cumulative_usage=cumulative_usage,
                         turns_used=run_turns_used,
                         context_tag=context_tag,
+                        session_title=requested_session_title,
                         verbose=verbose,
                         max_attempts=1,
                         read_only=prime_agent.read_only,
@@ -1169,6 +1219,12 @@ async def run_factory(
                                 turns_used=coordinator.turns_reserved,
                                 context_tag=context_tag,
                                 base_session_id=base_session_id,
+                                session_title=_format_session_title(
+                                    issue_number=issue_number,
+                                    stage=config.active_stage,
+                                    branch=branch,
+                                    stage_branch=stage_branch.name,
+                                ),
                                 verbose=verbose,
                                 spill_dir=spill_dir,
                                 spawner=spawner,
@@ -1232,6 +1288,12 @@ async def run_factory(
                                         turns_used=coordinator.turns_reserved,
                                         context_tag=context_tag,
                                         base_session_id=base_session_id,
+                                        session_title=_format_session_title(
+                                            issue_number=issue_number,
+                                            stage=config.active_stage,
+                                            branch=branch,
+                                            stage_branch=stage_branch.name,
+                                        ),
                                         verbose=verbose,
                                         spill_dir=spill_dir,
                                         spawner=spawner,
