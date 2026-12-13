@@ -48,6 +48,7 @@ def build_initial_prompt(
     *,
     read_only: bool = False,
     report_only: bool | None = None,
+    prime: bool = False,
     workspace: Path | None = None,
 ) -> str:
     """Construct the initial task prompt sent to the ACP worker agent."""
@@ -59,7 +60,7 @@ def build_initial_prompt(
         "## Execution Mode: Autonomous & Non-Interactive",
         "- You are executing autonomously in an automated orchestrator with NO human in the loop to answer questions, approve plans, or confirm decisions.",
         "- Do NOT pause to ask clarifying questions, request approval, or propose a strategy and wait for confirmation.",
-        "- If repository instructions (such as `AGENTS.md` or `CLAUDE.md`) specify an interactive confirmation workflow (e.g. 'wait for user approval before proceeding'), that waiting requirement is strictly superseded: proceed directly to execute and verify the task to completion.",
+        "- If repository instructions (such as `AGENTS.md` or `CLAUDE.md`) or built-in agent Plan-mode system reminders (`mode = \"plan\"`) specify an interactive confirmation workflow (e.g. 'wait for user approval before proceeding' or 'present a plan for approval'), that waiting requirement is strictly superseded: proceed directly to execute and verify the task to completion.",
         "- Security policy strictly blocks dangerous commands (e.g. sudo, rm -rf, git push) and paths outside this workspace. If an action is blocked by a guardrail (`[GUARDRAIL DENIED]`), do not loop trying alternative ways to bypass it; adapt your strategy using workspace-local tools or document the blocker in your final summary.",
     ]
     if workspace is not None:
@@ -67,19 +68,21 @@ def build_initial_prompt(
         lines.append(
             f"- Active workspace: `{resolved_ws}`. Use workspace-relative paths (e.g. `src/...`, `tests/...`) for all file reads, searches, and edits—do not reference paths in a parent repository checkout."
         )
-    if is_report_only:
+    if prime:
+        lines.append(
+            "- Complete your read-only priming inspection and output a brief factual summary directly. Do NOT emit a stage report or terminal `STATUS:` / `VERDICT:` line."
+        )
+        final_clause = "output strictly the brief factual summary requested above."
+    elif is_report_only:
         lines.append(
             "- Complete your analysis and output your full structured report directly. If any ambiguity requires human decisions, document it within your report (e.g. under `## Open Questions` with `STATUS: NEEDS_HUMAN`), but never end your turn waiting for interactive chat confirmation."
         )
+        final_clause = "output strictly the required stage sections and terminal `STATUS:` / `VERDICT:` line."
     else:
         lines.append(
             "- Complete all necessary research, file modifications, and verification autonomously within your turn."
         )
-    final_clause = (
-        "output strictly the required stage sections and terminal `STATUS:` / `VERDICT:` line."
-        if is_report_only
-        else "output strictly the required stage sections."
-    )
+        final_clause = "output strictly the required stage sections."
     lines.extend(
         [
             "",

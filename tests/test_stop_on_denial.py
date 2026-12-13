@@ -881,6 +881,7 @@ _GH_TOOL_CALL: dict[str, Any] = {
     "toolCallId": "gh-1",
     "kind": "execute",
     "title": "gh pr create",
+    "status": "failed",
     "rawInput": {"command": "gh pr create --title probe --body body"},
 }
 _GH_POLICY_LINE = "[acp-factory policy] Mutating 'gh' commands are disabled for agents."
@@ -1172,3 +1173,174 @@ async def test_client_cancels_turn_on_gh_shim_policy_output(tmp_path: Path) -> N
     assert result.permission_denial.denial_source == "gh read-only shim"
     assert result.stop_reason == "cancelled"
     assert agent.cancel_calls == 1
+
+
+def test_gh_shim_policy_output_accepts_nonzero_exit_code_when_completed() -> None:
+    """A gh call reporting status=completed with non-zero exitCode still triggers."""
+    observer = PermissionDenialObserver()
+    observed: list[PermissionEvent] = []
+    observer.set_denial_callback(observed.append)
+
+    observer(
+        _session_update(
+            "tool_call_update",
+            {
+                **_GH_TOOL_CALL,
+                "status": "completed",
+                "rawOutput": {
+                    "exitCode": 1,
+                    "stderr": f"\x1b[31m{_GH_POLICY_LINE}\x1b[0m",
+                },
+            },
+        )
+    )
+
+    assert len(observed) == 1
+    assert observed[0].denial_source == "gh read-only shim"
+    assert observed[0].denial_reason == _GH_POLICY_LINE
+
+
+@pytest.mark.parametrize(
+    "tool_call",
+    [
+        pytest.param(
+            {
+                "toolCallId": "gh-view-1",
+                "kind": "execute",
+                "title": "gh issue view 118",
+                "status": "completed",
+                "rawInput": {"command": "gh issue view 118"},
+                "content": [
+                    {
+                        "type": "content",
+                        "content": {
+                            "type": "text",
+                            "text": f"Issue body quoting:\n{_GH_POLICY_LINE}\n",
+                        },
+                    }
+                ],
+                "rawOutput": {"exitCode": 0},
+            },
+            id="successful-gh-issue-view",
+        ),
+        pytest.param(
+            {
+                "toolCallId": "gh-view-2",
+                "kind": "execute",
+                "title": "gh pr view 199",
+                "status": "completed",
+                "rawInput": {"command": "gh pr view 199"},
+                "content": [
+                    {
+                        "type": "content",
+                        "content": {
+                            "type": "text",
+                            "text": "Review notes mention [acp-factory policy] marker.",
+                        },
+                    }
+                ],
+            },
+            id="completed-gh-pr-view-no-exit-code",
+        ),
+        pytest.param(
+            {
+                **_GH_TOOL_CALL,
+                "content": [
+                    {
+                        "type": "content",
+                        "content": {
+                            "type": "text",
+                            "text": "Mid-line mention of [acp-factory policy] in output.",
+                        },
+                    }
+                ],
+            },
+            id="failed-gh-midline-mention",
+        ),
+    ],
+)
+def test_gh_shim_policy_output_ignores_successful_or_inline_marker(
+    tool_call: dict[str, Any],
+) -> None:
+    """Successful gh reads or mid-line marker mentions must not abort the turn."""
+    observer = PermissionDenialObserver()
+    observed: list[PermissionEvent] = []
+    observer.set_denial_callback(observed.append)
+
+    observer(_session_update("tool_call_update", tool_call))
+
+    assert observed == []
+
+
+def test_format_permission_denial_diagnostic_strips_control_chars() -> None:
+    """Source-level sanitization strips ANSI/OSC escapes and C0/C1 control chars."""
+    event = PermissionEvent(
+        request_id="req-esc",
+        tool_call_id="tc-esc",
+        kind="\x1b[31mexecute\x1b[0m\x07",
+        title="\x1b]0;pwn\x07Run\x1b[32m cmd\x1b[0m\r\n",
+        locations=["\x1b[33m/tmp/foo\x9bbar\x00.txt\x1b[0m"],
+        raw_input={"command": "echo ok"},
+        outcome="denied",
+        denial_source="factory-guardrails",
+        denial_reason="\x1b[31m[guardrails] DENIED: bad\x1b[0m\x07",
+    )
+
+    text = format_permission_denial_diagnostic(
+        event, agent="opencode", read_only=False, guardrails_enabled=True
+    )
+
+    assert "\x1b" not in text
+    assert "\x07" not in text
+    assert "\x00" not in text
+    assert "\x9b" not in text
+    assert "tool: execute (Run cmd)" in text
+    assert "locations: /tmp/foobar.txt" in text
+    assert "reason: [guardrails] DENIED: bad" in text
+
+
+async def test_run_factory_branched_denial_surfaces_unwrapped_diagnostic(
+    tmp_path: Path,
+) -> None:
+    """Branched --stop-on-denial must surface denial_diagnostic unwrapped."""
+    from acp_factory.config import StageBranchConfig
+
+    prime_agent = _BlockingAgent([], block=False)
+    branch_agent = _BlockingAgent(_denial_frames(), block=True)
+    agents = iter([prime_agent, branch_agent])
+
+    class _SequenceSpawner(_ObservingSpawner):
+        def __init__(self) -> None:
+            super().__init__(prime_agent)
+
+        def create_agent(self, **kwargs: Any) -> _BlockingAgent:
+            current = next(agents)
+            current.recorder = kwargs["transcript_recorder"]
+            return current
+
+    cfg = FactoryConfig(
+        task="Prime inspection",
+        agent=AgentConfig(name="opencode", read_only=False, timeout=5),
+        branches=[
+            StageBranchConfig(
+                name="review",
+                title="Code Review",
+                checks=[],
+            )
+        ],
+    )
+
+    outcome = await run_factory(
+        cfg,
+        tmp_path,
+        spawner=cast(ProcessSpawner, _SequenceSpawner()),
+        stop_on_denial=True,
+    )
+
+    assert outcome.succeeded is False
+    assert outcome.permission_denial is not None
+    assert outcome.failure_reason is not None
+    assert outcome.failure_reason.startswith(
+        "Permission denied during agent turn (--stop-on-denial):"
+    )
+    assert not outcome.failure_reason.startswith("Branch 'review' failed:")

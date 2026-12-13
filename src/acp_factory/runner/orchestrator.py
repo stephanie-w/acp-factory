@@ -362,6 +362,7 @@ async def _run_session_loop(
     base_ref: str | None = None,
     stop_on_denial: bool = False,
     strict_denials: bool = False,
+    prime: bool = False,
 ) -> _SessionLoopOutcome:
     """Run one ACP session through its isolated attempt/check loop.
 
@@ -450,6 +451,7 @@ async def _run_session_loop(
                 checks,
                 read_only=effective_read_only,
                 report_only=report_only,
+                prime=prime,
                 workspace=active_cwd,
             )
 
@@ -1155,6 +1157,7 @@ async def run_factory(
                         base_ref=effective_base_ref,
                         stop_on_denial=stop_on_denial,
                         strict_denials=strict_denials,
+                        prime=True,
                     )
                     run_turns_used = prime.turns_used
                     prime_response_text = prime.last_response_text
@@ -1200,6 +1203,39 @@ async def run_factory(
                     is_concurrent_ui = (
                         effective_concurrency > 1 and len(config.branches) > 1
                     )
+
+                    async def _dispatch_branch(
+                        stage_branch: StageBranchConfig,
+                        display: FactoryDisplay,
+                    ) -> _BranchExecutionResult:
+                        return await _execute_branch(
+                            config=config,
+                            branch=stage_branch,
+                            active_cwd=active_cwd,
+                            ui=display,
+                            run_id=run_id,
+                            run_usage=run_usage,
+                            cumulative_usage=cumulative_usage,
+                            turns_used=coordinator.turns_reserved,
+                            context_tag=context_tag,
+                            base_session_id=base_session_id,
+                            session_title=_format_session_title(
+                                issue_number=issue_number,
+                                stage=config.active_stage,
+                                branch=branch,
+                                stage_branch=stage_branch.name,
+                            ),
+                            verbose=verbose,
+                            spill_dir=spill_dir,
+                            spawner=spawner,
+                            require_clean_worktree_after=require_clean_worktree_after,
+                            budget_coordinator=coordinator,
+                            base_branch=effective_base_branch,
+                            base_ref=effective_base_ref,
+                            stop_on_denial=stop_on_denial,
+                            strict_denials=strict_denials,
+                        )
+
                     if effective_concurrency == 1:
                         for branch_index, stage_branch in enumerate(config.branches):
                             branch_breach = coordinator.check_turn_breach()
@@ -1208,33 +1244,7 @@ async def run_factory(
                                 budget_breached = True
                                 break
 
-                            branch_result = await _execute_branch(
-                                config=config,
-                                branch=stage_branch,
-                                active_cwd=active_cwd,
-                                ui=ui,
-                                run_id=run_id,
-                                run_usage=run_usage,
-                                cumulative_usage=cumulative_usage,
-                                turns_used=coordinator.turns_reserved,
-                                context_tag=context_tag,
-                                base_session_id=base_session_id,
-                                session_title=_format_session_title(
-                                    issue_number=issue_number,
-                                    stage=config.active_stage,
-                                    branch=branch,
-                                    stage_branch=stage_branch.name,
-                                ),
-                                verbose=verbose,
-                                spill_dir=spill_dir,
-                                spawner=spawner,
-                                require_clean_worktree_after=require_clean_worktree_after,
-                                budget_coordinator=coordinator,
-                                base_branch=effective_base_branch,
-                                base_ref=effective_base_ref,
-                                stop_on_denial=stop_on_denial,
-                                strict_denials=strict_denials,
-                            )
+                            branch_result = await _dispatch_branch(stage_branch, ui)
                             branch_slots[branch_index] = branch_result.outcome
                             run_turns_used = coordinator.turns_reserved
 
@@ -1277,34 +1287,8 @@ async def run_factory(
                                         if branch_ui is not None
                                         else ui
                                     )
-                                    branch_result = await _execute_branch(
-                                        config=config,
-                                        branch=stage_branch,
-                                        active_cwd=active_cwd,
-                                        ui=branch_display,
-                                        run_id=run_id,
-                                        run_usage=run_usage,
-                                        cumulative_usage=cumulative_usage,
-                                        turns_used=coordinator.turns_reserved,
-                                        context_tag=context_tag,
-                                        base_session_id=base_session_id,
-                                        session_title=_format_session_title(
-                                            issue_number=issue_number,
-                                            stage=config.active_stage,
-                                            branch=branch,
-                                            stage_branch=stage_branch.name,
-                                        ),
-                                        verbose=verbose,
-                                        spill_dir=spill_dir,
-                                        spawner=spawner,
-                                        require_clean_worktree_after=(
-                                            require_clean_worktree_after
-                                        ),
-                                        budget_coordinator=coordinator,
-                                        base_branch=effective_base_branch,
-                                        base_ref=effective_base_ref,
-                                        stop_on_denial=stop_on_denial,
-                                        strict_denials=strict_denials,
+                                    branch_result = await _dispatch_branch(
+                                        stage_branch, branch_display
                                     )
                                     branch_slots[branch_index] = branch_result.outcome
                                     if branch_ui is not None:
@@ -1391,7 +1375,7 @@ async def run_factory(
                         failure_reason
                         or "Budget cap breached before all branches completed"
                     )
-                elif failed_branches:
+                elif permission_denial is None and failed_branches:
                     failure_reason = "; ".join(
                         f"Branch '{branch_outcome.name}' failed: "
                         f"{branch_outcome.failure_reason}"

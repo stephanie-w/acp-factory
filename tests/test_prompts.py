@@ -64,3 +64,24 @@ def test_build_initial_prompt_report_only_overrides_writable_read_only_flag() ->
     )
     assert "file modifications" in writable_prompt
     assert "$FACTORY_RESPONSE_FILE" not in writable_prompt
+
+
+def test_build_initial_prompt_prime_omits_report_and_verdict_boilerplate() -> None:
+    """Prime turns must not contradict review-prime.md with report/verdict boilerplate."""
+    prime_prompt = prompts.build_initial_prompt(
+        "Perform a short, read-only priming turn.",
+        [],
+        read_only=True,
+        report_only=True,
+        prime=True,
+    )
+    assert "output your full structured report directly" not in prime_prompt
+    assert (
+        "required stage sections and terminal `STATUS:` / `VERDICT:` line"
+        not in prime_prompt
+    )
+    assert (
+        "Do NOT emit a stage report or terminal `STATUS:` / `VERDICT:` line"
+        in prime_prompt
+    )
+    assert 'Plan-mode system reminders (`mode = "plan"`)' in prime_prompt

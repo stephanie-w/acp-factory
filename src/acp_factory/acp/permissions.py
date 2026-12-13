@@ -362,9 +362,10 @@ class PermissionDenialObserver:
 
         # ``rawInput`` is intentionally excluded: command text mentioning the
         # policy marker is agent-supplied and must not self-trigger a denial.
-        # Restrict detection to ``gh`` tool calls so ordinary file content that
-        # happens to contain the marker cannot abort the turn.
-        if not _is_gh_tool_call(cached):
+        # Restrict detection to failed ``gh`` tool calls so ordinary file
+        # content or successful ``gh issue view`` / ``gh pr view`` bodies
+        # mentioning the marker cannot abort the turn.
+        if not _is_gh_tool_call(cached) or not _is_failed_tool_call_update(update):
             return
         policy_line = _find_policy_line(update.get("content")) or _find_policy_line(
             update.get("rawOutput")
@@ -424,13 +425,48 @@ def _strip_terminal_escapes(text: str) -> str:
     return _CONTROL_CHARS_RE.sub("", _TERMINAL_ESCAPE_RE.sub("", text))
 
 
+_EXIT_CODE_KEYS: tuple[str, ...] = (
+    "exitCode",
+    "exit_code",
+    "returnCode",
+    "return_code",
+    "returncode",
+)
+
+
+def _extract_exit_code(payload: Any) -> int | None:
+    """Return an integer exit code from a ``rawOutput`` mapping, if present."""
+    if not isinstance(payload, Mapping):
+        return None
+    for key in _EXIT_CODE_KEYS:
+        val = payload.get(key)
+        if isinstance(val, int) and not isinstance(val, bool):
+            return val
+    metadata = payload.get("metadata")
+    if isinstance(metadata, Mapping):
+        for key in _EXIT_CODE_KEYS:
+            val = metadata.get(key)
+            if isinstance(val, int) and not isinstance(val, bool):
+                return val
+    return None
+
+
+def _is_failed_tool_call_update(update: Mapping[str, Any]) -> bool:
+    """Return whether a ``tool_call`` / ``tool_call_update`` indicates failure."""
+    status = update.get("status")
+    if isinstance(status, str) and status.strip().lower() == "failed":
+        return True
+    exit_code = _extract_exit_code(update.get("rawOutput"))
+    return exit_code is not None and exit_code != 0
+
+
 def _find_policy_line(value: Any) -> str | None:
-    """Return the ``[acp-factory policy]`` line embedded in *value*, if any."""
+    """Return a line starting with ``[acp-factory policy]`` in *value*, if any."""
     for text in _iter_text_values(value):
         for line in text.splitlines():
-            marker_index = line.find(_GH_POLICY_MARKER)
-            if marker_index != -1:
-                return _strip_terminal_escapes(line[marker_index:]).strip()
+            cleaned = _strip_terminal_escapes(line).strip()
+            if cleaned.startswith(_GH_POLICY_MARKER):
+                return cleaned
     return None
 
 
@@ -615,19 +651,25 @@ def format_permission_denial_diagnostic(
     """
     from ..runner.redact import redact_secrets
 
+    kind = (
+        _strip_terminal_escapes(event.kind).strip()
+        if isinstance(event.kind, str) and event.kind
+        else ""
+    ) or "unknown"
     title = (
-        redact_secrets(event.title)
+        _strip_terminal_escapes(redact_secrets(event.title)).strip()
         if isinstance(event.title, str) and event.title
-        else "unknown"
-    )
+        else ""
+    ) or "unknown"
     locations = [
-        redact_secrets(location)
+        cleaned
         for location in event.locations
-        if isinstance(location, str) and location.strip()
+        if isinstance(location, str)
+        and (cleaned := _strip_terminal_escapes(redact_secrets(location)).strip())
     ]
     lines = [
         "Permission denied during agent turn (--stop-on-denial):",
-        f"  tool: {event.kind or 'unknown'} ({title})",
+        f"  tool: {kind} ({title})",
         f"  locations: {', '.join(locations) if locations else 'none'}",
         f"  rawInput: {_format_raw_input(event.raw_input)}",
     ]
@@ -642,8 +684,11 @@ def format_permission_denial_diagnostic(
         ]
     )
     if event.denial_reason:
-        reason = _redact_inline_secrets(redact_secrets(event.denial_reason))
-        lines.append(f"  reason: {reason}")
+        reason = _strip_terminal_escapes(
+            _redact_inline_secrets(redact_secrets(event.denial_reason))
+        ).strip()
+        if reason:
+            lines.append(f"  reason: {reason}")
     lines.append(
         "  hint: "
         + format_denial_fix_hint(
