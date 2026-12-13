@@ -1179,8 +1179,18 @@ async def check_workspace_readiness(
                 )
             )
         else:
-            base_branch = await resolve_base_branch(workspace, cfg.base_branch)
-            base_ref = await resolve_base_ref(workspace, base_branch)
+            try:
+                base_branch = await asyncio.wait_for(
+                    resolve_base_branch(workspace, cfg.base_branch),
+                    timeout=5,
+                )
+                base_ref = await asyncio.wait_for(
+                    resolve_base_ref(workspace, base_branch),
+                    timeout=5,
+                )
+            except (TimeoutError, OSError, ValueError):
+                base_branch = cfg.base_branch or "main"
+                base_ref = base_branch
             try:
                 verify_proc = subprocess.run(  # noqa: S603
                     [git_bin, "rev-parse", "--verify", "--quiet", base_ref],
@@ -1281,6 +1291,45 @@ async def check_workspace_readiness(
     return findings
 
 
+def _collect_stage_shell_checks(
+    cfg: FactoryConfig,
+    workspace: Path,
+    *,
+    target_stage: str | None = None,
+) -> list[tuple[str, str]]:
+    """Collect deduplicated ``(check_name, cmd)`` pairs from target stages (or top-level checks)."""
+    stage_names = (
+        [target_stage]
+        if target_stage is not None and target_stage in cfg.stages
+        else list(cfg.stages.keys())
+    )
+    collected: list[tuple[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    for stage_name in stage_names:
+        resolved: FactoryConfig | None = None
+        with contextlib.suppress(Exception):
+            resolved = cfg.resolve_stage(stage_name, workspace=workspace)
+        if resolved is None:
+            continue
+        for chk in resolved.checks:
+            if not chk.cmd:
+                continue
+            key = (chk.name, chk.cmd)
+            if key not in seen:
+                seen.add(key)
+                collected.append(key)
+
+    if not collected and not cfg.stages:
+        for chk in cfg.checks:
+            if not chk.cmd:
+                continue
+            key = (chk.name, chk.cmd)
+            if key not in seen:
+                seen.add(key)
+                collected.append(key)
+    return collected
+
+
 def check_repo_compatibility(
     cfg: FactoryConfig,
     workspace: Path,
@@ -1299,29 +1348,20 @@ def check_repo_compatibility(
     commands: list[tuple[str, str]] = []
     for cmd in cfg.setup:
         commands.append(("setup", cmd))
-    for chk in cfg.checks:
-        if chk.cmd:
-            commands.append((f"check:{chk.name}", chk.cmd))
 
-    seen_stage_cmds: set[tuple[str, str]] = set()
+    seen_pre: set[tuple[str, str]] = set()
     for stage_name in stage_names:
         stage = cfg.stages[stage_name]
         for cmd in stage.pre:
             key = (f"pre:{stage_name}", cmd)
-            if key not in seen_stage_cmds:
-                seen_stage_cmds.add(key)
+            if key not in seen_pre:
+                seen_pre.add(key)
                 commands.append(key)
-        resolved_stage: FactoryConfig | None = None
-        with contextlib.suppress(Exception):
-            resolved_stage = cfg.resolve_stage(stage_name, workspace=workspace)
-        if resolved_stage is None:
-            continue
-        for chk in resolved_stage.checks:
-            if chk.cmd:
-                key = (f"check:{chk.name}", chk.cmd)
-                if key not in seen_stage_cmds:
-                    seen_stage_cmds.add(key)
-                    commands.append(key)
+
+    for check_name, cmd in _collect_stage_shell_checks(
+        cfg, workspace, target_stage=target_stage
+    ):
+        commands.append((f"check:{check_name}", cmd))
 
     if not commands:
         return findings
@@ -1449,36 +1489,13 @@ async def run_stage_shell_checks(
 ) -> list[AuditFinding]:
     """Execute deterministic shell ``[checks.*]`` (excluding ``$FACTORY_RESPONSE_FILE`` validators)."""
     findings: list[AuditFinding] = []
-    stage_names = (
-        [target_stage]
-        if target_stage is not None and target_stage in cfg.stages
-        else list(cfg.stages.keys())
-    )
-
-    checks_to_run: list[tuple[str, str]] = []
-    seen: set[tuple[str, str]] = set()
-    for stage_name in stage_names:
-        resolved: FactoryConfig | None = None
-        with contextlib.suppress(Exception):
-            resolved = cfg.resolve_stage(stage_name, workspace=workspace)
-        if resolved is None:
-            continue
-        for chk in resolved.checks:
-            if not chk.cmd or "FACTORY_RESPONSE_FILE" in chk.cmd:
-                continue
-            key = (chk.name, chk.cmd)
-            if key not in seen:
-                seen.add(key)
-                checks_to_run.append(key)
-
-    if not checks_to_run and not cfg.stages:
-        for chk in cfg.checks:
-            if not chk.cmd or "FACTORY_RESPONSE_FILE" in chk.cmd:
-                continue
-            key = (chk.name, chk.cmd)
-            if key not in seen:
-                seen.add(key)
-                checks_to_run.append(key)
+    checks_to_run = [
+        (name, cmd)
+        for name, cmd in _collect_stage_shell_checks(
+            cfg, workspace, target_stage=target_stage
+        )
+        if "FACTORY_RESPONSE_FILE" not in cmd
+    ]
 
     if not checks_to_run:
         findings.append(
