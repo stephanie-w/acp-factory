@@ -914,13 +914,24 @@ def validate_config_and_stages(
                 )
             )
 
-        if stage.branch_concurrency > 1 and not resolved_cfg.agent.read_only:
+        stage_caps = cfg.stage_capabilities(stage_name)
+        if (
+            stage.branch_concurrency > 1
+            and not resolved_cfg.agent.read_only
+            and not stage_caps.require_clean_worktree
+        ):
             findings.append(
                 AuditFinding(
                     category=cat,
                     status="FAIL",
-                    title=f"Stage '{stage_name}' sets branch_concurrency={stage.branch_concurrency} with read_only=false",
-                    recommendation="Set read_only = true or branch_concurrency = 1.",
+                    title=(
+                        f"Stage '{stage_name}' sets branch_concurrency={stage.branch_concurrency} "
+                        "with read_only=false and require_clean_worktree=false"
+                    ),
+                    recommendation=(
+                        "Set read_only = true, require_clean_worktree = true, "
+                        "or branch_concurrency = 1."
+                    ),
                 )
             )
 

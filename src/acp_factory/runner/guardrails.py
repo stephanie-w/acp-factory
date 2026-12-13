@@ -154,6 +154,7 @@ _GREP_LONG_OPTIONS_WITH_VALUE: frozenset[str] = frozenset(
 
 
 _FILE_OPERATION_KINDS = frozenset({"read", "view", "edit", "write", "delete", "move"})
+_WRITE_OPERATION_KINDS = frozenset({"edit", "write", "delete", "move"})
 _COMMAND_OPERATION_KINDS = frozenset({"execute", "command", "bash"})
 _UNTYPED_PERMISSION_KINDS = frozenset({"", "unknown"})
 _RAW_INPUT_PATH_KEYS = (
@@ -1345,9 +1346,21 @@ def main(argv: list[str] | None = None) -> None:
         default=False,
         help="Allow read-only access to --runs-dir (used by retro stage)",
     )
+    parser.add_argument(
+        "--deny-writes",
+        action="store_true",
+        default=False,
+        help="Block mutating file operation kinds (edit/write/delete/move) in clean-worktree stages",
+    )
     args = parser.parse_args(argv)
 
     kind = os.environ.get("ACPTERM_PERMISSION_KIND", "").strip().lower()
+    if args.deny_writes and kind in _WRITE_OPERATION_KINDS:
+        print(
+            f"[guardrails] DENIED: Write operation '{kind}' is blocked in clean-worktree mode (--deny-writes)",
+            file=sys.stderr,
+        )
+        sys.exit(1)
     title = os.environ.get("ACPTERM_PERMISSION_TITLE", "").strip()
     path = os.environ.get("ACPTERM_PERMISSION_PATH", "").strip()
     command = os.environ.get("ACPTERM_PERMISSION_COMMAND", "").strip()

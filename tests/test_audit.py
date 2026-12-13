@@ -299,7 +299,7 @@ def test_validate_config_and_stages_flags_mismatches(tmp_path: Path) -> None:
                 mode="plan",
                 thought_level="ultra",
                 read_only=False,
-                branch_concurrency=1,
+                branch_concurrency=2,
                 branches=[StageBranchConfig(name="sec", prompt="Check security")],
             ),
             "spec": StageConfig(
@@ -340,6 +340,11 @@ def test_validate_config_and_stages_flags_mismatches(tmp_path: Path) -> None:
     assert any(
         f.category == "stage:bad-review"
         and f.status == "FAIL"
+        and "branch_concurrency" in (f.title + " " + f.detail)
+        for f in findings
+    )
+    assert not any(
+        f.category == "stage:review"
         and "branch_concurrency" in (f.title + " " + f.detail)
         for f in findings
     )

@@ -402,7 +402,9 @@ async def test_branch_concurrency_read_only_guard_falls_back_to_sequential(
         for index in range(1, 4)
     ]
     cfg = _concurrent_branch_config(*branches, concurrency=2)
-    # Simulate a validation bypass (mutation/model_construct) after construction.
+    # Simulate a validation bypass (mutation/model_construct) on a writable stage
+    # without clean-worktree enforcement.
+    cfg.active_stage = "build"
     cfg.agent = cfg.agent.model_copy(update={"read_only": False})
     active = 0
     max_active = 0
@@ -426,6 +428,46 @@ async def test_branch_concurrency_read_only_guard_falls_back_to_sequential(
     assert outcome.succeeded is True
     assert max_active == 1
     assert "falling back to sequential execution" in caplog.text
+
+
+async def test_branch_concurrency_allows_clean_worktree_stage_with_read_only_false(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Clean-worktree stages (e.g. review) run branches concurrently even with read_only=False."""
+    branches = [
+        StageBranchConfig(name=f"branch-{index}", prompt=f"Review {index}.")
+        for index in range(1, 3)
+    ]
+    cfg = FactoryConfig(
+        agent=AgentConfig(read_only=False),
+        active_stage="review",
+        branch_concurrency=2,
+        branches=branches,
+        task="Prime.",
+    )
+    active = 0
+    max_active = 0
+    gate = asyncio.Event()
+
+    async def handler(name: str, kwargs: dict[str, Any]) -> _SessionLoopOutcome:
+        nonlocal active, max_active
+        active += 1
+        max_active = max(max_active, active)
+        if active == 2:
+            gate.set()
+        try:
+            await asyncio.wait_for(gate.wait(), timeout=2.0)
+            return _branch_session_outcome(name)
+        finally:
+            active -= 1
+
+    _install_branch_session_loop(monkeypatch, handler)
+
+    outcome = await run_factory(cfg, tmp_path)
+
+    assert outcome.succeeded is True
+    assert max_active == 2
 
 
 def _fake_loop_client(
@@ -606,6 +648,7 @@ async def test_sequential_display_unchanged(
         concurrency=concurrency,
     )
     if mode == "writable-fallback":
+        cfg.active_stage = "build"
         cfg.agent = cfg.agent.model_copy(update={"read_only": False})
 
     captured: list[FactoryDisplay] = []

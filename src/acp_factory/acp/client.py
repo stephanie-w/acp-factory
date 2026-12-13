@@ -90,6 +90,7 @@ class FactoryACPClient:
         deny_runs: bool = False,
         runs_dir: Path | None = None,
         allow_runs: bool = False,
+        deny_writes: bool = False,
         thought_max_chars: int | None = None,
         fork_from: str | None = None,
         spawner: ProcessSpawner | None = None,
@@ -123,6 +124,7 @@ class FactoryACPClient:
         self.deny_runs = deny_runs
         self.runs_dir = runs_dir.resolve() if runs_dir is not None else None
         self.allow_runs = allow_runs
+        self.deny_writes = deny_writes
         self.thought_max_chars = thought_max_chars
         self.fork_from: str | None = fork_from
         self.forked: bool = False
@@ -258,6 +260,8 @@ class FactoryACPClient:
             elif self.allow_runs and self.runs_dir is not None:
                 # Read-only run artifact access (retro); writes stay denied.
                 hook_cmd += f' --allow-runs --runs-dir "{self.runs_dir}"'
+            if self.deny_writes:
+                hook_cmd += " --deny-writes"
 
             hooks.append(
                 HookDefinition(
