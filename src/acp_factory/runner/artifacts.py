@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from ..acp.events import UsageTotals
-from ..config import FactoryConfig
+from ..config import CheckConfig, FactoryConfig
 from ..verdict import _clean_markdown_stage_body, _find_terminal_status_or_verdict
 from .checks import CheckResult
 from .redact import redact_json_value, redact_secrets
@@ -180,6 +180,55 @@ def _usage_dict(usage: UsageTotals) -> dict[str, Any]:
     }
 
 
+def _add_usage(left: UsageTotals, right: UsageTotals) -> UsageTotals:
+    """Return the sum of two usage totals without mutating either input."""
+    return UsageTotals(
+        tokens=left.tokens + right.tokens,
+        cost_usd=left.cost_usd + right.cost_usd,
+        turns=left.turns + right.turns,
+    )
+
+
+def _sum_check_usage(checks: Sequence[CheckResult]) -> UsageTotals:
+    """Sum non-null per-check usage into a fresh ``UsageTotals``."""
+    total = UsageTotals()
+    for check in checks:
+        if check.usage is not None:
+            total = _add_usage(total, check.usage)
+    return total
+
+
+def _has_prompt_check_transcript(check: CheckResult) -> bool:
+    """Return True when a prompt check carries any persistable session transcript."""
+    return check.check_type == "prompt" and any(
+        value is not None
+        for value in (
+            check.transcript_markdown,
+            check.turn_summary,
+            check.turn_condensed,
+        )
+    )
+
+
+def _configured_prompt_check_skills(
+    config: FactoryConfig, *, branched: bool
+) -> list[str]:
+    """Return skills configured on prompt checks in active flat or branch checks."""
+    prompt_checks: list[CheckConfig] = []
+    if branched:
+        for branch in config.branches:
+            for item in branch.checks:
+                if isinstance(item, CheckConfig):
+                    prompt_checks.append(item)
+                else:
+                    named = config.named_checks.get(item)
+                    if named is not None:
+                        prompt_checks.append(named)
+    else:
+        prompt_checks.extend(config.checks)
+    return [skill for check in prompt_checks if check.prompt for skill in check.skills]
+
+
 def _write_session_attempts(
     session_dir: Path,
     *,
@@ -215,6 +264,24 @@ def _write_session_attempts(
             slug = _slugify(chk_res.name)
             log_file = attempt_dir / f"check-{chk_idx}-{slug}.log"
             log_file.write_text(redact_secrets(chk_res.raw_output), encoding="utf-8")
+            if not _has_prompt_check_transcript(chk_res):
+                continue
+            check_dir = attempt_dir / f"check-{chk_idx}-{slug}"
+            check_dir.mkdir(parents=True, exist_ok=True)
+            if chk_res.transcript_markdown is not None:
+                (check_dir / "transcript.md").write_text(
+                    redact_secrets(chk_res.transcript_markdown), encoding="utf-8"
+                )
+            if chk_res.turn_summary is not None:
+                (check_dir / "transcript.json").write_text(
+                    json.dumps(redact_json_value(chk_res.turn_summary), indent=2),
+                    encoding="utf-8",
+                )
+            if chk_res.turn_condensed is not None:
+                (check_dir / "transcript.summary.json").write_text(
+                    json.dumps(redact_json_value(chk_res.turn_condensed), indent=2),
+                    encoding="utf-8",
+                )
 
 
 def _build_review_report(response_text: str) -> str:
@@ -460,7 +527,19 @@ class RunArtifactStore:
                 aggregated.cost_usd += session.usage.cost_usd
                 aggregated.turns += session.usage.turns
             usage = aggregated
-        effective_usage = usage or UsageTotals()
+        if branched:
+            authoritative_checks = [
+                check
+                for branch in branch_list
+                for attempt_checks in branch.check_history
+                for check in attempt_checks
+            ]
+        else:
+            authoritative_checks = [
+                check for attempt_checks in check_history for check in attempt_checks
+            ]
+        check_usage = _sum_check_usage(authoritative_checks)
+        effective_usage = _add_usage(usage or UsageTotals(), check_usage)
 
         discovered_skills = set(meta.discovered_skills)
         used_skills = set(meta.used_skills)
@@ -470,7 +549,18 @@ class RunArtifactStore:
         for branch in branch_list:
             discovered_skills.update(branch.discovered_skills)
             used_skills.update(branch.used_skills)
+        for check in authoritative_checks:
+            discovered_skills.update(check.discovered_skills)
+            used_skills.update(check.used_skills)
 
+        configured_skills = list(
+            dict.fromkeys(
+                [
+                    *config.agent.skills,
+                    *_configured_prompt_check_skills(config, branched=branched),
+                ]
+            )
+        )
         run_meta: dict[str, Any] = {
             "run_id": run_id,
             "timestamp": datetime.now(UTC).isoformat(),
@@ -481,7 +571,7 @@ class RunArtifactStore:
             "thought_level": config.agent.thought_level,
             "read_only": config.agent.read_only,
             "persona": config.agent.persona,
-            "skills": config.agent.skills,
+            "skills": configured_skills,
             "discovered_skills": sorted(discovered_skills),
             "used_skills": sorted(used_skills),
             "issue_number": meta.issue_number,
@@ -530,10 +620,23 @@ class RunArtifactStore:
                     "succeeded": branch.succeeded,
                     "attempts_used": branch.attempts_used,
                     "failure_reason": branch.failure_reason,
-                    "usage": _usage_dict(branch.usage),
+                    "usage": _usage_dict(
+                        _add_usage(
+                            branch.usage,
+                            _sum_check_usage(
+                                [
+                                    check
+                                    for attempt_checks in branch.check_history
+                                    for check in attempt_checks
+                                ]
+                            ),
+                        )
+                    ),
                 }
                 for branch, slug in branch_dirs
             ]
+        if check_usage.tokens > 0 or check_usage.cost_usd > 0 or check_usage.turns > 0:
+            run_meta["check_usage"] = _usage_dict(check_usage)
         if meta.flow is not None:
             run_meta["flow"] = meta.flow
         (run_dir / "run.json").write_text(
@@ -551,6 +654,9 @@ class RunArtifactStore:
                 or branch.turn_summaries
                 or branch.turn_condensed
             )
+        has_transcripts = has_transcripts or any(
+            _has_prompt_check_transcript(check) for check in authoritative_checks
+        )
         if not config.dry_run and has_transcripts:
             _update_latest_run_symlink(runs_dir, run_id)
 
