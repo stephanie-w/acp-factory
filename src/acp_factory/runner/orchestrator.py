@@ -36,6 +36,7 @@ from .artifacts import (
     PrimeArtifacts,
     RunArtifactStore,
     RunMetadata,
+    _sum_check_usage,
     detect_used_skills,
 )
 from .checks import CheckResult, run_checks_sequential, run_shell_command
@@ -1421,6 +1422,13 @@ async def run_factory(
             used_skills=tuple(used_skills),
         ),
     )
+    check_usage = _sum_check_usage(
+        [check for attempt_checks in check_history for check in attempt_checks]
+    )
+    for totals in (run_usage, cumulative_usage):
+        totals.tokens += check_usage.tokens
+        totals.cost_usd += check_usage.cost_usd
+        totals.turns += check_usage.turns
     report_path = (
         run_dir / "report.md"
         if run_dir is not None and (run_dir / "report.md").is_file()
