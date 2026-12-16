@@ -487,6 +487,21 @@ def _probe_binary_version(binary_path: str) -> str:
 _COMMAND_ENV_ASSIGNMENT_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)=(.*)$", re.DOTALL)
 _ENV_FLAGS_WITH_VALUE: tuple[str, ...] = ("-u", "--unset", "-C", "--chdir")
 _MAX_OPENCODE_CONFIG_BYTES = 1024 * 1024
+_MAX_COPILOT_PERMISSIONS_CONFIG_BYTES = 1024 * 1024
+_COPILOT_BINARIES = frozenset({"copilot", "copilot.exe", "copilot.cmd", "copilot.bat"})
+_COPILOT_PERMISSIONS_REMEDIATION = (
+    "Remove the workspace's saved write/commands entries from "
+    "$COPILOT_HOME/permissions-config.json (e.g. via Copilot's /reset-allowed-tools), "
+    "or isolate factory runs with a dedicated COPILOT_HOME "
+    "(e.g. `env COPILOT_HOME=~/.copilot-factory copilot --acp` in "
+    "`~/.acpterm/config.json`) so interactive approvals never leak into autonomous runs."
+)
+_COPILOT_INSPECTION_REMEDIATION = (
+    "Inspect or remove the unreadable/malformed $COPILOT_HOME/permissions-config.json, "
+    "or isolate factory runs with a dedicated COPILOT_HOME "
+    "(e.g. `env COPILOT_HOME=~/.copilot-factory copilot --acp` in "
+    "`~/.acpterm/config.json`) so interactive approvals never leak into autonomous runs."
+)
 _READ_ONLY_STAGE_REMEDIATION = (
     "Set read_only = false and [guardrails] enabled = true for the listed stages "
     "(ADR-0002 / #204), plus require_clean_worktree = true for stages with "
@@ -500,10 +515,14 @@ def _redacted_path_display(path: Path) -> str:
     return f"[REDACTED]/{name}"
 
 
-def _parse_command_env_assignments(command: Sequence[str]) -> dict[str, str]:
-    """Extract leading ``KEY=VALUE`` env assignments from a resolved agent command."""
+def _split_command_env_prefix(
+    command: Sequence[str],
+) -> tuple[dict[str, str], set[str], bool, list[str]]:
+    """Split a command into env assignments, env flags, and remaining tokens."""
     tokens = list(command)
     index = 0
+    unset_vars: set[str] = set()
+    ignore_host_env = False
     if tokens and Path(tokens[0]).name == "env":
         index = 1
         while index < len(tokens):
@@ -511,6 +530,21 @@ def _parse_command_env_assignments(command: Sequence[str]) -> dict[str, str]:
             if arg == "--":
                 index += 1
                 break
+            if arg in ("-", "-i", "--ignore-environment"):
+                ignore_host_env = True
+                index += 1
+                continue
+            if arg in ("-u", "--unset"):
+                if index + 1 < len(tokens) and tokens[index + 1]:
+                    unset_vars.add(tokens[index + 1])
+                index += 2
+                continue
+            if arg.startswith("--unset="):
+                value = arg.split("=", 1)[1]
+                if value:
+                    unset_vars.add(value)
+                index += 1
+                continue
             if not arg.startswith("-") or arg == "-":
                 break
             index += 2 if arg in _ENV_FLAGS_WITH_VALUE else 1
@@ -522,7 +556,12 @@ def _parse_command_env_assignments(command: Sequence[str]) -> dict[str, str]:
             break
         assignments[match.group(1)] = match.group(2)
         index += 1
-    return assignments
+    return assignments, unset_vars, ignore_host_env, tokens[index:]
+
+
+def _parse_command_env_assignments(command: Sequence[str]) -> dict[str, str]:
+    """Extract leading ``KEY=VALUE`` env assignments from a resolved agent command."""
+    return _split_command_env_prefix(command)[0]
 
 
 def _opencode_bash_ask_rule(data: Mapping[str, Any]) -> str | None:
@@ -628,6 +667,275 @@ def check_opencode_read_only_config(
             ),
             detail=f"{source_label} ({source_display}): {rule}",
             recommendation=_READ_ONLY_STAGE_REMEDIATION,
+        )
+    ]
+
+
+def _expand_home_path(raw: str, home_dir: Path | None) -> Path:
+    """Expand a leading ``~`` using an explicit home directory when provided."""
+    if home_dir is not None:
+        if raw == "~":
+            return home_dir
+        if raw.startswith("~/"):
+            return home_dir / raw[2:]
+    return Path(raw).expanduser()
+
+
+def _copilot_risky_categories(entry: Mapping[str, Any]) -> set[str]:
+    """Return the risky approval categories (``write``/``commands``) in an entry."""
+    categories: set[str] = set()
+    approvals = entry.get("tool_approvals")
+    if isinstance(approvals, list):
+        for item in approvals:
+            if isinstance(item, Mapping):
+                kind = item.get("kind")
+                if isinstance(kind, str):
+                    normalized = kind.strip().lower()
+                    if normalized == "write":
+                        categories.add("write")
+                    elif normalized == "commands":
+                        identifiers = item.get("commandIdentifiers")
+                        if identifiers is None:
+                            categories.add("commands")
+                        elif isinstance(identifiers, list) and any(
+                            isinstance(identifier, str) and identifier.strip()
+                            for identifier in identifiers
+                        ):
+                            categories.add("commands")
+            elif isinstance(item, str):
+                normalized = item.strip().lower()
+                if normalized in {"write", "commands"}:
+                    categories.add(normalized)
+    if entry.get("write") is True:
+        categories.add("write")
+    commands = entry.get("commands")
+    if commands is True:
+        categories.add("commands")
+    elif isinstance(commands, list) and any(
+        isinstance(identifier, str) and identifier.strip() for identifier in commands
+    ):
+        categories.add("commands")
+    return categories
+
+
+def _resolve_copilot_home(
+    remaining_tokens: Sequence[str],
+    assignments: Mapping[str, str],
+    unset_vars: set[str],
+    ignore_host_env: bool,
+    *,
+    workspace: Path,
+    host_env: Mapping[str, str] | None,
+    strip_env: Sequence[str],
+    home_dir: Path | None,
+) -> tuple[Path, str, bool]:
+    """Resolve Copilot's config directory and its non-sensitive source label."""
+    config_dir: str | None = None
+    args = remaining_tokens[1:]
+    index = 0
+    while index < len(args):
+        arg = args[index]
+        if arg == "--config-dir":
+            if index + 1 < len(args):
+                value = args[index + 1]
+                if value:
+                    config_dir = value
+                index += 2
+                continue
+            index += 1
+            continue
+        if arg.startswith("--config-dir="):
+            value = arg.split("=", 1)[1]
+            if value:
+                config_dir = value
+        index += 1
+
+    if config_dir is not None:
+        raw, source_label, is_default = config_dir, "--config-dir", False
+    else:
+        inline_home = assignments.get("COPILOT_HOME")
+        if inline_home:
+            raw, source_label, is_default = (
+                inline_home,
+                "COPILOT_HOME (command)",
+                False,
+            )
+        else:
+            env = os.environ if host_env is None else host_env
+            host_copilot_home = env.get("COPILOT_HOME")
+            if (
+                not ignore_host_env
+                and "COPILOT_HOME" not in unset_vars
+                and "COPILOT_HOME" not in set(strip_env)
+                and host_copilot_home
+            ):
+                raw, source_label, is_default = (
+                    host_copilot_home,
+                    "COPILOT_HOME (env)",
+                    False,
+                )
+            else:
+                home = home_dir if home_dir is not None else Path.home()
+                return home / ".copilot", "default", True
+
+    expanded = _expand_home_path(raw, home_dir)
+    if not expanded.is_absolute():
+        expanded = workspace / expanded
+    return expanded.resolve(), source_label, is_default
+
+
+def check_copilot_permissions_config(
+    agent_name: str,
+    command: Sequence[str],
+    *,
+    workspace: Path,
+    host_env: Mapping[str, str] | None = None,
+    strip_env: Sequence[str] = (),
+    home_dir: Path | None = None,
+) -> list[AuditFinding]:
+    """Warn when saved Copilot approvals bypass ACP permission requests."""
+    assignments, unset_vars, ignore_host_env, remaining = _split_command_env_prefix(
+        command
+    )
+    if not remaining or Path(remaining[0]).name.lower() not in _COPILOT_BINARIES:
+        return []
+
+    copilot_home, source_label, is_default = _resolve_copilot_home(
+        remaining,
+        assignments,
+        unset_vars,
+        ignore_host_env,
+        workspace=workspace,
+        host_env=host_env,
+        strip_env=strip_env,
+        home_dir=home_dir,
+    )
+    config_path = copilot_home / "permissions-config.json"
+    display = (
+        "~/.copilot/permissions-config.json"
+        if is_default
+        else f"{source_label} ({_redacted_path_display(config_path)})"
+    )
+
+    def _pass_finding() -> list[AuditFinding]:
+        return [
+            AuditFinding(
+                category="alias",
+                status="PASS",
+                title=(
+                    f"No saved Copilot write/commands approvals for workspace "
+                    f"(agent '{agent_name}')"
+                ),
+                detail=(
+                    f"{display}: no saved Copilot write/commands approvals found "
+                    "for workspace."
+                ),
+            )
+        ]
+
+    def _inspection_warning(error: str) -> list[AuditFinding]:
+        return [
+            AuditFinding(
+                category="alias",
+                status="WARN",
+                title=(
+                    f"Could not verify saved Copilot permissions for agent "
+                    f"'{agent_name}'"
+                ),
+                detail=f"{display}: {error}",
+                recommendation=_COPILOT_INSPECTION_REMEDIATION,
+            )
+        ]
+
+    if not config_path.exists():
+        return _pass_finding()
+    try:
+        size = config_path.stat().st_size
+    except FileNotFoundError:
+        return _pass_finding()
+    except OSError as exc:
+        return _inspection_warning(
+            f"unreadable file ({exc.strerror})" if exc.strerror else "unreadable file"
+        )
+    if size > _MAX_COPILOT_PERMISSIONS_CONFIG_BYTES:
+        return _inspection_warning(
+            f"file exceeds the {_MAX_COPILOT_PERMISSIONS_CONFIG_BYTES}-byte "
+            "inspection limit"
+        )
+    try:
+        raw_text = config_path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return _pass_finding()
+    except OSError as exc:
+        return _inspection_warning(
+            f"unreadable file ({exc.strerror})" if exc.strerror else "unreadable file"
+        )
+    except UnicodeDecodeError:
+        return _inspection_warning("invalid UTF-8 encoding")
+    try:
+        data = json.loads(raw_text)
+    except json.JSONDecodeError:
+        return _inspection_warning("invalid JSON")
+    if not isinstance(data, Mapping):
+        return _inspection_warning("JSON root is not an object")
+
+    resolved_workspace = workspace.resolve()
+    matched_categories: set[str] = set()
+    matched_scopes: set[str] = set()
+
+    def _record(entry: Mapping[str, Any], scope: str) -> None:
+        categories = _copilot_risky_categories(entry)
+        if categories:
+            matched_categories.update(categories)
+            matched_scopes.add(scope)
+
+    locations = data.get("locations")
+    if isinstance(locations, Mapping):
+        for raw_key, entry in locations.items():
+            if not isinstance(raw_key, str) or not isinstance(entry, Mapping):
+                continue
+            key = raw_key.strip()
+            if not key:
+                continue
+            if key.lower() in {"*", "global"}:
+                scope = "global"
+            else:
+                location = _expand_home_path(key, home_dir)
+                if not location.is_absolute():
+                    continue
+                location_path = location.resolve()
+                if resolved_workspace == location_path:
+                    scope = "workspace"
+                elif resolved_workspace.is_relative_to(location_path):
+                    scope = "ancestor directory"
+                else:
+                    continue
+            _record(entry, scope)
+
+    _record(data, "global")
+    global_section = data.get("global")
+    if isinstance(global_section, Mapping):
+        _record(global_section, "global")
+
+    if not matched_categories:
+        return _pass_finding()
+
+    categories_text = ", ".join(sorted(matched_categories))
+    scope_order = ("workspace", "ancestor directory", "global")
+    scopes_text = ", ".join(scope for scope in scope_order if scope in matched_scopes)
+    return [
+        AuditFinding(
+            category="alias",
+            status="WARN",
+            title=(
+                f"Saved Copilot {categories_text} approvals bypass guardrails "
+                f"for agent '{agent_name}'"
+            ),
+            detail=(
+                f"{display}: saved {categories_text} approval(s) matched "
+                f"scope(s): {scopes_text}"
+            ),
+            recommendation=_COPILOT_PERMISSIONS_REMEDIATION,
         )
     ]
 
@@ -2279,6 +2587,14 @@ async def run_audit(
                 cmd,
                 read_only_stages_by_agent.get(agent_name, ()),
                 workspace=resolved_workspace,
+            )
+        )
+        report.findings.extend(
+            check_copilot_permissions_config(
+                agent_name,
+                cmd,
+                workspace=resolved_workspace,
+                strip_env=cfg.strip_env,
             )
         )
         binary_missing = any(
