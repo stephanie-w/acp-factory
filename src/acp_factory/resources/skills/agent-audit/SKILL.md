@@ -42,6 +42,7 @@ Never debug agent or config issues by running full multi-turn issue workflows fi
 | Finding | Root Cause | Action |
 | :--- | :--- | :--- |
 | **`FAIL` Permission-bypass flag in alias** | `--allow-tool` / `--allow-all` in `~/.acpterm/config.json` skips ACP `session/request_permission` | Replace with plain command (e.g. `copilot --acp`) so `factory-guardrails` runs on every permissioned call. |
+| **Saved interactive Copilot approvals** | Workspace `write`/`commands` entries in `$COPILOT_HOME/permissions-config.json` skip `session/request_permission` | Remove saved workspace approvals or isolate factory runs with a dedicated `COPILOT_HOME` (see `docs/agents/copilot.md`). |
 | **`WARN` `NODE_OPTIONS` stripped** | Corporate proxy/TLS cert flag set on host but stripped by `env.py` | Add `keep_env = ["NODE_OPTIONS"]` in `.factory/config.toml`. |
 | **`INFO` Sensitive env var stripped** | Agent auth token (`COPILOT_GITHUB_TOKEN`, `GH_TOKEN`, etc.) stripped in headless/CI mode | Allowlist only the required token name in `keep_env` (never log values). |
 | **`INFO` No `session/fork`** | Agent does not advertise ACP `sessionCapabilities.fork` | Configure unbranched `[stages.review]` (omit `[[stages.review.branches]]` and add `security` to `checks`). |

@@ -45,7 +45,7 @@ Run these before spending any model quota:
    - Required auth method (interactive login vs. env token vs. BYOK).
    - Whether any auth token env var matches `env.py`'s sensitive patterns (`*TOKEN*`, `*API_KEY*`, `*SECRET*`) and therefore needs `keep_env` in headless/CI runs.
    - OS sandbox prerequisites (e.g. Linux `bwrap`, `slirp4netns`).
-3. **Register a plain alias in `~/.acpterm/config.json`** — **never** add `--allow-tool` / `--allow-all` flags that bypass ACP `session/request_permission`:
+3. **Register a plain alias in `~/.acpterm/config.json`** — **never** add `--allow-tool` / `--allow-all` flags that bypass ACP `session/request_permission`, and isolate agent-persisted approval state where applicable (for example, use a dedicated `COPILOT_HOME` for Copilot CLI so interactive `$COPILOT_HOME/permissions-config.json` approvals do not carry into factory runs):
    ```json
    {
      "agents": {

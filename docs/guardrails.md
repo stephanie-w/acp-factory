@@ -113,7 +113,7 @@ agent = "copilot"
 read_only = false
 ```
 
-In this mode, every path and shell command passes through `factory-guardrails` (blocking `git push`, `rm -rf`, `.env`, env dumps, and out-of-workspace writes), `review` still enforces its pre-publish clean-worktree and `HEAD` SHA integrity check, and reviewers can run `pytest`/`python` verification probes. Layer Copilot's OS-level `--sandbox` on top when supported by the host. *(If you specifically require `read_only = true` with Copilot without `--sandbox`, a narrow `copilot-ro` `--allow-tool` alias remains a legacy fallback, keeping in mind that `--allow-tool` bypasses `factory-guardrails`.)*
+In this mode, every path and shell command passes through `factory-guardrails` (blocking `git push`, `rm -rf`, `.env`, env dumps, and out-of-workspace writes), `review` still enforces its pre-publish clean-worktree and `HEAD` SHA integrity check, and reviewers can run `pytest`/`python` verification probes. Layer Copilot's OS-level `--sandbox` on top when supported by the host. If you also use Copilot CLI interactively on the same machine, isolate factory sessions with a dedicated `COPILOT_HOME` (see [`docs/agents/copilot.md`](agents/copilot.md#2-acpterm-configuration-acptermconfigjson)) so saved interactive approvals in `$COPILOT_HOME/permissions-config.json` do not silently bypass `factory-guardrails`. *(If you specifically require `read_only = true` with Copilot without `--sandbox`, a narrow `copilot-ro` `--allow-tool` alias remains a legacy fallback, keeping in mind that `--allow-tool` bypasses `factory-guardrails`.)*
 
 ---
 
