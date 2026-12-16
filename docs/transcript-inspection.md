@@ -27,8 +27,8 @@ to default to `prime` when present (inspect) or aggregate every branch (stats).
 
 `run.json` records skill adoption with three top-level keys: `skills` (stage
 skills configured explicitly), `discovered_skills` (APM/workspace skills offered
-on the first turn), and `used_skills` (offered skills whose `SKILL.md`,
-directory, or scripts appeared in a tool call's input). Both skill lists are
+on the first turn), and `used_skills` (offered skills whose `SKILL.md` appeared
+in a tool call's input). Both skill lists are
 sorted and deduplicated, and branched runs union them across `prime` and all
 branches.
 

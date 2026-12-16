@@ -89,13 +89,13 @@ def _iter_leaf_strings(value: object) -> list[str]:
     return []
 
 
-def _skill_dir_pattern(skill_dir: str, *, allow_dot_slash: bool) -> re.Pattern[str]:
-    """Compile a path-boundary pattern so sibling/prefix paths cannot false-match."""
-    escaped = re.escape(skill_dir)
+def _skill_file_pattern(skill_file: str, *, allow_dot_slash: bool) -> re.Pattern[str]:
+    """Compile a path-boundary pattern for a concrete ``SKILL.md`` path."""
+    escaped = re.escape(skill_file)
     leading = r"(?:^|(?<=[\s'\"=:(\[]))"
     if allow_dot_slash:
         leading = r"(?:^|(?<=[\s'\"=:(\[])|(?<=\./))"
-    trailing = r"(?=$|[/\s'\",);\]])"
+    trailing = r"(?=$|[\s'\",);\]#:])"
     return re.compile(f"{leading}{escaped}{trailing}")
 
 
@@ -105,9 +105,11 @@ def detect_used_skills(
     *,
     workspace: Path,
 ) -> list[str]:
-    """Return sorted, deduplicated names of offered skills referenced by tool calls.
+    """Return sorted, deduplicated names of offered skills whose ``SKILL.md`` was referenced.
 
-    Only tool-call titles and ``raw_input`` values are inspected. Outputs
+    Only tool-call titles and ``raw_input`` values are inspected, and only the
+    concrete ``SKILL.md`` file path matches (not sibling ``templates/``,
+    ``scripts/``, or bare skill directory paths). Outputs
     (``content``/``raw_output``) are excluded because merely listing or searching
     a skill's files must not count as using it.
     """
@@ -133,14 +135,16 @@ def detect_used_skills(
         name = skill_path.parent.name
         if not name or name in matched:
             continue
-        skill_dir = skill_path.resolve().parent
-        patterns = [_skill_dir_pattern(skill_dir.as_posix(), allow_dot_slash=False)]
+        resolved_skill = skill_path.resolve()
+        patterns = [
+            _skill_file_pattern(resolved_skill.as_posix(), allow_dot_slash=False)
+        ]
         try:
-            relative = skill_dir.relative_to(ws).as_posix()
+            relative = resolved_skill.relative_to(ws).as_posix()
         except ValueError:
             relative = None
         if relative:
-            patterns.append(_skill_dir_pattern(relative, allow_dot_slash=True))
+            patterns.append(_skill_file_pattern(relative, allow_dot_slash=True))
         if any(
             pattern.search(candidate)
             for pattern in patterns

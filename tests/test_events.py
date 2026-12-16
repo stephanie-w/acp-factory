@@ -2027,10 +2027,11 @@ def _skill_file(workspace: Path, name: str) -> Path:
 
 
 def test_detect_used_skills_matches_offered_paths_only(tmp_path: Path) -> None:
-    """AC-2: detect used skills from tool-call inputs without substring collisions."""
+    """AC-2: detect used skills from SKILL.md tool-call inputs without false positives."""
     workspace = tmp_path
     html2md = _skill_file(workspace, "html2md")
     spec_writer = _skill_file(workspace, "spec-writer")
+    tdd_builder = _skill_file(workspace, "tdd-builder")
     summaries = [
         {
             "tool_calls": [
@@ -2040,11 +2041,12 @@ def test_detect_used_skills_matches_offered_paths_only(tmp_path: Path) -> None:
                         "path": ".agents/skills/html2md/scripts/html2md.py",
                         "nested": [
                             "./.agents/skills/spec-writer/templates/notes.md",
+                            "./.agents/skills/tdd-builder/SKILL.md",
                             {"unrelated": "src/html2md.py"},
                         ],
                     },
-                    "content": str(html2md),
-                    "raw_output": str(html2md),
+                    "content": str(spec_writer),
+                    "raw_output": str(spec_writer),
                 },
                 {
                     "title": "Search unrelated paths",
@@ -2060,8 +2062,8 @@ def test_detect_used_skills_matches_offered_paths_only(tmp_path: Path) -> None:
     ]
 
     assert detect_used_skills(
-        [html2md, spec_writer], summaries, workspace=workspace
-    ) == ["html2md", "spec-writer"]
+        [html2md, spec_writer, tdd_builder], summaries, workspace=workspace
+    ) == ["html2md", "tdd-builder"]
 
     # Content/raw_output are outputs, never evidence the agent used a skill.
     output_only = [
@@ -2083,10 +2085,13 @@ def test_detect_used_skills_matches_offered_paths_only(tmp_path: Path) -> None:
     ("raw_input", "expected"),
     [
         ({"path": "{abs}/SKILL.md"}, ["html2md"]),
-        ({"path": "{abs}/scripts/html2md.py"}, ["html2md"]),
+        ({"path": "{abs}/SKILL.md:1-80"}, ["html2md"]),
         ({"path": "{rel}/SKILL.md"}, ["html2md"]),
-        ({"path": "{rel}/templates/notes.md"}, ["html2md"]),
-        ({"path": "./{rel}"}, ["html2md"]),
+        ({"path": "./{rel}/SKILL.md"}, ["html2md"]),
+        ({"path": "{abs}/scripts/html2md.py"}, []),
+        ({"path": "{rel}/templates/notes.md"}, []),
+        ({"path": "./{rel}"}, []),
+        ({"path": "{rel}/SKILL.md.bak"}, []),
         ({"path": "{rel}-v2/SKILL.md"}, []),
         ({"path": "src/html2md.py"}, []),
         ({"path": "my{rel}/SKILL.md"}, []),
@@ -2095,7 +2100,7 @@ def test_detect_used_skills_matches_offered_paths_only(tmp_path: Path) -> None:
 def test_detect_used_skills_boundaries(
     tmp_path: Path, raw_input: dict[str, Any], expected: list[str]
 ) -> None:
-    """AC-2: absolute/relative boundaries match, while unrelated paths are rejected."""
+    """AC-2: only concrete SKILL.md paths match; templates, scripts, and bare dirs do not."""
     workspace = tmp_path
     skill = _skill_file(workspace, "html2md")
     rendered = {
