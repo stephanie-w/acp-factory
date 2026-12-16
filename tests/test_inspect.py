@@ -14,9 +14,11 @@ from typer.testing import CliRunner
 
 from acp_factory.cli import app
 from acp_factory.inspect import (
+    compute_attempt_stats,
     compute_branched_run_stats,
     compute_runs_stats,
     compute_transcript_stats,
+    discover_attempt_checks,
     discover_run_branches,
     extract_tool_exit_code,
     filter_tool_calls,
@@ -1479,3 +1481,595 @@ def test_iter_run_transcripts_falls_through_empty_flat_attempt(tmp_path: Path) -
     entries = _iter_run_transcripts(run_dir)
     branches = [branch for branch, _, _ in entries]
     assert branches == ["prime", "security-auditor", "code-reviewer"]
+
+
+def _write_check_transcript(
+    attempt_dir: Path,
+    *,
+    index: int,
+    slug: str,
+    tool_calls: list[dict[str, Any]] | None = None,
+    thought_text: str = "check thought",
+    response_text: str = "VERDICT: PASS",
+    duration_seconds: float = 2.0,
+    tokens: int = 0,
+    cost_usd: float = 0.0,
+) -> Path:
+    """Write a persisted prompt-check transcript under `check-<index>-<slug>/`."""
+    check_dir = attempt_dir / f"check-{index}-{slug}"
+    check_dir.mkdir(parents=True, exist_ok=True)
+    data: dict[str, Any] = {
+        "thought_text": thought_text,
+        "response_text": response_text,
+        "duration_seconds": duration_seconds,
+        "tool_calls": tool_calls or [],
+    }
+    if tokens or cost_usd:
+        data["usage"] = {
+            "total_tokens": tokens,
+            "cost": {"amount": cost_usd},
+        }
+    path = check_dir / "transcript.json"
+    path.write_text(json.dumps(data), encoding="utf-8")
+    return path
+
+
+def _write_check_run(workspace: Path, run_id: str = "20261115-120000-checks") -> Path:
+    """Write a flat run with one main transcript and one prompt-check transcript."""
+    run_dir = workspace / ".factory" / "runs" / run_id
+    attempt_dir = run_dir / "attempt-1"
+    attempt_dir.mkdir(parents=True, exist_ok=True)
+    (run_dir / "run.json").write_text(
+        json.dumps(
+            {
+                "run_id": run_id,
+                "timestamp": "2026-11-15T12:00:00+00:00",
+                "stage": "build",
+                "succeeded": True,
+                "attempts_used": 1,
+                "duration_seconds": 3.0,
+                "skills": ["code-review-skill"],
+                "used_skills": ["code-review-skill"],
+            }
+        ),
+        encoding="utf-8",
+    )
+    main_data = {
+        "thought_text": "main thought",
+        "response_text": "main ok",
+        "duration_seconds": 1.0,
+        "usage": {"total_tokens": 100, "cost": {"amount": 0.01}},
+        "tool_calls": [
+            {
+                "id": "m0",
+                "title": "Main call",
+                "kind": "execute",
+                "status": "completed",
+                "content": "m" * 8,
+                "duration_seconds": 1.0,
+                "raw_output": {"metadata": {"exit": 0}},
+            }
+        ],
+    }
+    main_path = attempt_dir / "transcript.json"
+    main_path.write_text(json.dumps(main_data), encoding="utf-8")
+    _write_check_transcript(
+        attempt_dir,
+        index=2,
+        slug="code-review",
+        tool_calls=[
+            {
+                "id": "c0",
+                "title": "Read src/app.py",
+                "kind": "read",
+                "status": "completed",
+                "content": "hello",
+                "duration_seconds": 0.4,
+                "raw_output": {"metadata": {"exit": 0}},
+            },
+            {
+                "id": "c1",
+                "title": "Run check",
+                "kind": "execute",
+                "status": "failed",
+                "content": "bad",
+                "duration_seconds": 3.5,
+                "raw_output": {"metadata": {"exit": 1}},
+            },
+        ],
+        thought_text="check thought",
+        response_text="VERDICT: PASS",
+        duration_seconds=2.0,
+        tokens=50,
+        cost_usd=0.005,
+    )
+    return run_dir
+
+
+def test_discover_attempt_checks_sorted_and_filters_non_transcripts(
+    tmp_path: Path,
+) -> None:
+    """Discovery ignores logs/empty dirs and sorts by numeric index then name."""
+    attempt_dir = tmp_path / "attempt-1"
+    (attempt_dir / "check-10-security").mkdir(parents=True)
+    (attempt_dir / "check-10-security" / "transcript.summary.json").write_text(
+        "{}", encoding="utf-8"
+    )
+    preferred = _write_check_transcript(attempt_dir, index=2, slug="review")
+    _write_check_transcript(attempt_dir, index=2, slug="another")
+    (attempt_dir / "check-3-empty").mkdir()
+    (attempt_dir / "check-1-log.log").write_text("log", encoding="utf-8")
+
+    entries = discover_attempt_checks(attempt_dir)
+
+    assert [entry.dir_name for entry in entries] == [
+        "check-2-another",
+        "check-2-review",
+        "check-10-security",
+    ]
+    assert entries[1].transcript_path == preferred
+    assert entries[2].transcript_path.name == "transcript.summary.json"
+
+
+@pytest.mark.parametrize("selector", ["code-review", "2", "check-2-code-review"])
+def test_resolve_transcript_path_check_flat_selectors(
+    tmp_path: Path, selector: str
+) -> None:
+    """AC-1: flat runs resolve checks by slug, 1-based index, and dir name."""
+    run_dir = _write_check_run(tmp_path)
+    expected = run_dir / "attempt-1" / "check-2-code-review" / "transcript.json"
+    assert (
+        resolve_transcript_path(run_dir.name, workspace=tmp_path, check=selector)
+        == expected
+    )
+    assert (
+        resolve_transcript_path(str(run_dir), workspace=tmp_path, check=selector)
+        == expected
+    )
+    assert (
+        resolve_transcript_path(
+            str(run_dir / "attempt-1"), workspace=tmp_path, check=selector
+        )
+        == expected
+    )
+
+
+def test_resolve_transcript_path_check_branched(tmp_path: Path) -> None:
+    """AC-1: `--check` works with `--branch` and defaults to prime."""
+    run_dir = _write_branched_run(tmp_path)
+    prime_path = _write_check_transcript(
+        run_dir / "prime" / "attempt-1", index=1, slug="prime-check"
+    )
+    reviewer_path = _write_check_transcript(
+        run_dir / "code-reviewer" / "attempt-1", index=1, slug="code-check"
+    )
+
+    assert (
+        resolve_transcript_path(run_dir.name, workspace=tmp_path, check="prime-check")
+        == prime_path
+    )
+    assert (
+        resolve_transcript_path(
+            run_dir.name,
+            workspace=tmp_path,
+            branch="code-reviewer",
+            check="code-check",
+        )
+        == reviewer_path
+    )
+    assert (
+        resolve_transcript_path(
+            str(run_dir), workspace=tmp_path, branch="code-reviewer", check="1"
+        )
+        == reviewer_path
+    )
+
+
+@pytest.mark.parametrize(
+    "bad_check",
+    ["", " ", " code-review", "code-review ", ".", "..", "../x", "a/b", "a\\b"],
+)
+def test_resolve_transcript_path_rejects_unsafe_check(
+    tmp_path: Path, bad_check: str
+) -> None:
+    """AC-2: empty, padded, and path-like check selectors are rejected."""
+    _write_check_run(tmp_path)
+    with pytest.raises(ValueError, match="Invalid check selector"):
+        resolve_transcript_path(
+            "20261115-120000-checks", workspace=tmp_path, check=bad_check
+        )
+
+
+def test_resolve_transcript_path_unknown_check_lists_available(
+    tmp_path: Path,
+) -> None:
+    """AC-2: missing selector lists available prompt check directories."""
+    _write_check_run(tmp_path)
+    with pytest.raises(FileNotFoundError) as exc_info:
+        resolve_transcript_path(
+            "20261115-120000-checks", workspace=tmp_path, check="missing"
+        )
+    message = str(exc_info.value)
+    assert "missing" in message
+    assert "check-2-code-review" in message
+
+
+def test_resolve_transcript_path_check_when_none_persisted(tmp_path: Path) -> None:
+    """AC-2: selecting a check on a run with none states none exist."""
+    _write_sample_run(tmp_path)
+    with pytest.raises(FileNotFoundError, match="persisted prompt-check transcripts"):
+        resolve_transcript_path(
+            "20261115-120000-abcdef", workspace=tmp_path, check="code-review"
+        )
+
+
+def test_resolve_transcript_path_ambiguous_check_slug(tmp_path: Path) -> None:
+    """AC-2: duplicate slugs in one attempt report an explicit ambiguity error."""
+    run_dir = _write_check_run(tmp_path)
+    attempt_dir = run_dir / "attempt-1"
+    _write_check_transcript(attempt_dir, index=3, slug="code-review")
+    with pytest.raises(FileNotFoundError) as exc_info:
+        resolve_transcript_path(run_dir.name, workspace=tmp_path, check="code-review")
+    message = str(exc_info.value)
+    assert "check-2-code-review" in message
+    assert "check-3-code-review" in message
+
+
+def test_resolve_transcript_path_check_with_explicit_file_errors(
+    tmp_path: Path,
+) -> None:
+    """AC-2: `--check` cannot be combined with an explicit transcript file."""
+    main_path = _write_sample_run(tmp_path)
+    with pytest.raises(FileNotFoundError, match="Cannot use --check"):
+        resolve_transcript_path(str(main_path), workspace=tmp_path, check="code-review")
+
+
+def test_cli_inspect_check_views_and_errors(tmp_path: Path) -> None:
+    """AC-1/AC-2: CLI renders selected prompt check views and exits 1 on errors."""
+    run_dir = _write_check_run(tmp_path)
+    runner = CliRunner()
+
+    res_response = runner.invoke(
+        app,
+        [
+            "inspect",
+            run_dir.name,
+            "--workspace",
+            str(tmp_path),
+            "--check",
+            "code-review",
+            "--response",
+            "--raw",
+        ],
+    )
+    assert res_response.exit_code == 0, res_response.output
+    assert res_response.stdout.strip() == "VERDICT: PASS"
+
+    res_thoughts = runner.invoke(
+        app,
+        [
+            "inspect",
+            run_dir.name,
+            "--workspace",
+            str(tmp_path),
+            "--check",
+            "2",
+            "--thoughts",
+            "--raw",
+        ],
+    )
+    assert res_thoughts.exit_code == 0, res_thoughts.output
+    assert res_thoughts.stdout.strip() == "check thought"
+
+    output = _invoke_inspect(
+        run_dir.name,
+        "--workspace",
+        str(tmp_path),
+        "--check",
+        "check-2-code-review",
+        "--calls",
+    )
+    assert "Read src/app.py" in output
+    assert "Run check" in output
+
+    res_missing = runner.invoke(
+        app,
+        ["inspect", run_dir.name, "--workspace", str(tmp_path), "--check", "missing"],
+    )
+    assert res_missing.exit_code == 1
+    assert "check-2-code-review" in res_missing.output
+
+    res_bad = runner.invoke(
+        app,
+        ["inspect", run_dir.name, "--workspace", str(tmp_path), "--check", "a/b"],
+    )
+    assert res_bad.exit_code == 1
+    assert "Invalid check selector" in res_bad.output
+
+
+def test_cli_inspect_check_branched(tmp_path: Path) -> None:
+    """AC-1: CLI inspects a prompt check in a selected branch."""
+    run_dir = _write_branched_run(tmp_path)
+    _write_check_transcript(
+        run_dir / "code-reviewer" / "attempt-1",
+        index=1,
+        slug="code-check",
+        response_text="branch check response",
+    )
+    res = CliRunner().invoke(
+        app,
+        [
+            "inspect",
+            run_dir.name,
+            "--workspace",
+            str(tmp_path),
+            "--branch",
+            "code-reviewer",
+            "--check",
+            "code-check",
+            "--response",
+            "--raw",
+        ],
+    )
+    assert res.exit_code == 0, res.output
+    assert res.stdout.strip() == "branch check response"
+
+
+def test_compute_attempt_stats_aggregates_prompt_checks(tmp_path: Path) -> None:
+    """AC-3: single-attempt stats fold check transcripts and tag rows."""
+    run_dir = _write_check_run(tmp_path)
+    main_path = run_dir / "attempt-1" / "transcript.json"
+
+    stats = compute_attempt_stats(main_path)
+
+    assert stats["duration_seconds"] == 3.0
+    assert stats["tokens"] == 150
+    assert stats["cost_usd"] == 0.015
+    assert stats["estimated_tokens"] == 14
+    assert stats["estimated_tokens_breakdown"] == {
+        "prompt": 0,
+        "thought": 6,
+        "response": 4,
+        "tool_output": 4,
+    }
+    assert stats["tool_call_count"] == 3
+    assert stats["failed_count"] == 1
+    assert stats["total_output_chars"] == 16
+    assert stats["check_transcripts"] == ["check-2-code-review/transcript.json"]
+    check_rows = [row for row in stats["slowest_calls"] if "check" in row]
+    assert {row["check"] for row in check_rows} == {"check-2-code-review"}
+    assert any(
+        row.get("check") == "check-2-code-review" for row in stats["largest_calls"]
+    )
+    by_kind = {row["kind"]: row for row in stats["by_kind"]}
+    assert by_kind["read"]["count"] == 1
+    assert by_kind["execute"]["count"] == 2
+    assert by_kind["execute"]["failed"] == 1
+
+
+def test_compute_attempt_stats_skips_unreadable_check(tmp_path: Path) -> None:
+    """AC-3: malformed prompt-check transcripts are skipped without failing."""
+    run_dir = _write_check_run(tmp_path)
+    bad_dir = run_dir / "attempt-1" / "check-3-broken"
+    bad_dir.mkdir()
+    (bad_dir / "transcript.json").write_text("{not json", encoding="utf-8")
+
+    stats = compute_attempt_stats(run_dir / "attempt-1" / "transcript.json")
+
+    assert stats["check_transcripts"] == ["check-2-code-review/transcript.json"]
+    assert stats["tool_call_count"] == 3
+
+
+def test_compute_attempt_stats_without_checks_matches_direct_stats(
+    tmp_path: Path,
+) -> None:
+    """AC-3: no persisted checks preserves the exact single-transcript result."""
+    main_path = _write_sample_run(tmp_path)
+    data = json.loads(main_path.read_text(encoding="utf-8"))
+
+    assert compute_attempt_stats(main_path) == compute_transcript_stats(data)
+
+
+def test_cli_stats_single_run_includes_prompt_checks(tmp_path: Path) -> None:
+    """AC-3: `stats <run-id>` aggregates checks and notes the count in the header."""
+    run_dir = _write_check_run(tmp_path)
+    runner = CliRunner()
+
+    res_json = runner.invoke(
+        app,
+        [
+            "stats",
+            run_dir.name,
+            "--workspace",
+            str(tmp_path),
+            "--json",
+        ],
+    )
+    assert res_json.exit_code == 0, res_json.output
+    payload = json.loads(res_json.stdout)
+    assert payload["transcript"].endswith("attempt-1/transcript.json")
+    assert payload["duration_seconds"] == 3.0
+    assert payload["tool_call_count"] == 3
+    assert payload["tokens"] == 150
+    assert payload["cost_usd"] == 0.015
+    assert payload["check_transcripts"] == ["check-2-code-review/transcript.json"]
+
+    res_table = runner.invoke(
+        app, ["stats", run_dir.name, "--workspace", str(tmp_path)]
+    )
+    assert res_table.exit_code == 0, res_table.output
+    assert "(+1 prompt check(s))" in " ".join(res_table.stdout.split())
+
+
+@pytest.mark.parametrize(
+    "explicit_rel",
+    ["attempt-1/transcript.json", "attempt-1/check-2-code-review/transcript.json"],
+)
+def test_cli_stats_explicit_file_does_not_scan_siblings(
+    tmp_path: Path, explicit_rel: str
+) -> None:
+    """AC-3: an explicit transcript file is reported in isolation."""
+    run_dir = _write_check_run(tmp_path)
+    res = CliRunner().invoke(
+        app,
+        [
+            "stats",
+            str(run_dir / explicit_rel),
+            "--workspace",
+            str(tmp_path),
+            "--json",
+        ],
+    )
+    assert res.exit_code == 0, res.output
+    payload = json.loads(res.stdout)
+    assert "check_transcripts" not in payload
+    expected_calls = 1 if explicit_rel == "attempt-1/transcript.json" else 2
+    assert payload["tool_call_count"] == expected_calls
+
+
+def test_cli_stats_branch_and_branched_aggregate_include_checks(
+    tmp_path: Path,
+) -> None:
+    """AC-3: branched single-branch and aggregate stats include prompt checks."""
+    run_dir = _write_branched_run(tmp_path)
+    check_path = _write_check_transcript(
+        run_dir / "code-reviewer" / "attempt-1",
+        index=1,
+        slug="lint-check",
+        tool_calls=[
+            {
+                "id": "k0",
+                "title": "Lint repo",
+                "kind": "execute",
+                "status": "completed",
+                "content": "x" * 40,
+                "duration_seconds": 5.0,
+                "raw_output": {"metadata": {"exit": 0}},
+            }
+        ],
+        response_text="check ok",
+        duration_seconds=4.0,
+        tokens=50,
+        cost_usd=0.005,
+    )
+    runner = CliRunner()
+
+    res_branch = runner.invoke(
+        app,
+        [
+            "stats",
+            run_dir.name,
+            "--workspace",
+            str(tmp_path),
+            "--branch",
+            "code-reviewer",
+            "--json",
+        ],
+    )
+    assert res_branch.exit_code == 0, res_branch.output
+    branch_payload = json.loads(res_branch.stdout)
+    assert branch_payload["tokens"] == 250
+    assert branch_payload["tool_call_count"] == 3
+    assert branch_payload["check_transcripts"] == ["check-1-lint-check/transcript.json"]
+
+    res_agg = runner.invoke(
+        app,
+        ["stats", run_dir.name, "--workspace", str(tmp_path), "--json"],
+    )
+    assert res_agg.exit_code == 0, res_agg.output
+    agg = json.loads(res_agg.stdout)
+    assert agg["tokens"] == 650
+    assert agg["cost_usd"] == 0.065
+    assert agg["tool_call_count"] == 5
+    assert agg["total_output_chars"] == 210
+    assert str(check_path) in agg["transcripts"]
+    reviewer_row = next(
+        row for row in agg["branches"] if row["branch"] == "code-reviewer"
+    )
+    assert reviewer_row["attempts"] == ["attempt-1"]
+    assert reviewer_row["tokens"] == 250
+    assert reviewer_row["tool_call_count"] == 3
+    check_slow = [
+        row
+        for row in agg["slowest_calls"]
+        if row.get("attempt") == "attempt-1/check-1-lint-check"
+    ]
+    assert check_slow
+    assert check_slow[0]["branch"] == "code-reviewer"
+
+    res_table = runner.invoke(
+        app,
+        [
+            "stats",
+            run_dir.name,
+            "--workspace",
+            str(tmp_path),
+            "--branch",
+            "code-reviewer",
+        ],
+    )
+    assert res_table.exit_code == 0, res_table.output
+    assert "(+1 prompt check(s))" in " ".join(res_table.stdout.split())
+
+
+def test_compute_runs_stats_includes_prompt_checks_and_rolled_up_skills(
+    tmp_path: Path,
+) -> None:
+    """AC-3: multi-run stats include check tokens/calls and run.json skills."""
+    run_dir = _write_check_run(tmp_path)
+    _write_branched_run(tmp_path)
+    _write_check_transcript(
+        tmp_path
+        / ".factory"
+        / "runs"
+        / "20261206-120000-review"
+        / "code-reviewer"
+        / "attempt-1",
+        index=1,
+        slug="branch-check",
+        tool_calls=[
+            {
+                "id": "b0",
+                "title": "Branch check call",
+                "kind": "read",
+                "status": "completed",
+                "content": "z" * 20,
+                "duration_seconds": 4.5,
+            }
+        ],
+        response_text="branch check",
+        duration_seconds=1.0,
+    )
+
+    agg = compute_runs_stats(tmp_path, limit=20)
+
+    assert agg["total_runs"] == 2
+    flat_row = next(
+        row for row in agg["slowest_calls"] if row["run_id"] == run_dir.name
+    )
+    assert flat_row["attempt"] == "attempt-1/check-2-code-review"
+    assert flat_row["duration_seconds"] == 3.5
+    branch_check_row = next(
+        row
+        for row in agg["slowest_calls"]
+        if row["run_id"] == "20261206-120000-review"
+        and row["attempt"] == "code-reviewer/attempt-1/check-1-branch-check"
+    )
+    assert branch_check_row["branch"] == "code-reviewer"
+    skills = {row["skill"]: row for row in agg["skills"]}
+    assert skills["code-review-skill"] == {
+        "skill": "code-review-skill",
+        "offered_runs": 1,
+        "used_runs": 1,
+        "usage_rate": 1.0,
+    }
+    by_stage = {row["stage"]: row for row in agg["by_stage"]}
+    assert by_stage["build"]["total_estimated_tokens"] == 14
+    assert by_stage["review"]["total_estimated_tokens"] > 56
+
+
+def test_cli_help_documents_check_flag() -> None:
+    """AC-4: `inspect --help` documents `--check`."""
+    res = CliRunner().invoke(app, ["inspect", "--help"])
+    assert res.exit_code == 0, res.output
+    assert "--check" in res.stdout

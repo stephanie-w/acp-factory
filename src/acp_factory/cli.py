@@ -24,6 +24,7 @@ from .github import (
 )
 from .history import list_fleet_run_history, list_run_history
 from .inspect import (
+    compute_attempt_stats,
     compute_branched_run_stats,
     compute_runs_stats,
     compute_transcript_stats,
@@ -1560,6 +1561,13 @@ def inspect_cmd(
             help="Branch slug to inspect in a branched run (e.g. prime).",
         ),
     ] = None,
+    check: Annotated[
+        str | None,
+        typer.Option(
+            "--check",
+            help="Prompt check slug, 1-based index, or directory name to inspect.",
+        ),
+    ] = None,
     thoughts: Annotated[
         bool,
         typer.Option("--thoughts", "-t", help="Show agent thought text."),
@@ -1626,6 +1634,7 @@ def inspect_cmd(
             workspace=resolved_workspace,
             attempt=attempt,
             branch=branch,
+            check=check,
             runs_dir=runs_dir,
         )
         data = load_transcript(transcript_path)
@@ -1870,12 +1879,15 @@ def stats_cmd(
                 branch=branch,
                 runs_dir=runs_dir,
             )
-            data = load_transcript(transcript_path)
+            if Path(target).expanduser().is_file():
+                stats = compute_transcript_stats(
+                    load_transcript(transcript_path), top=top
+                )
+            else:
+                stats = compute_attempt_stats(transcript_path, top=top)
         except Exception as exc:
             console.print(f"[bold red]Stats Error:[/bold red] {exc}")
             raise typer.Exit(code=1) from exc
-
-        stats = compute_transcript_stats(data, top=top)
         if json_output:
             typer.echo(
                 json.dumps({"transcript": str(transcript_path), **stats}, indent=2)
@@ -1885,8 +1897,10 @@ def stats_cmd(
         dur = stats.get("duration_seconds")
         dur_str = f"{dur:.2f}s" if isinstance(dur, (int, float)) else "-"
         bd = stats["estimated_tokens_breakdown"]
+        check_count = len(stats.get("check_transcripts", []))
+        check_note = f" (+{check_count} prompt check(s))" if check_count else ""
         console.print(
-            f"[dim]Transcript:[/dim] {transcript_path}\n"
+            f"[dim]Transcript:[/dim] {transcript_path}{check_note}\n"
             f"[bold]Turn Duration:[/bold] {dur_str} | "
             f"[bold]Tool Calls:[/bold] {stats['tool_call_count']} "
             f"([red]{stats['failed_count']} failed[/red]) | "

@@ -32,6 +32,23 @@ in a tool call's input). Both skill lists are
 sorted and deduplicated, and branched runs union them across `prime` and all
 branches.
 
+## Prompt-Check Transcript Layout
+
+Prompt checks persist their own session transcripts under the attempt directory:
+
+```text
+<runs-dir>/<run-id>/attempt-1/check-2-code-review/transcript.summary.json
+<runs-dir>/<run-id>/prime/attempt-1/check-1-prime-check/transcript.summary.json
+```
+
+Each `check-<k>-<slug>/` directory mirrors the attempt transcript files
+(`transcript.json`, `transcript.summary.json`, `transcript.md`). `inspect`
+accepts `--check <slug-or-index>` (a slug, 1-based index, or full directory name
+such as `check-2-code-review`) to select one prompt check for the chosen attempt
+and branch. `stats` folds readable prompt-check transcripts into single-attempt
+and multi-run aggregates (`--check` is not a `stats` flag); explicit transcript
+file targets are reported in isolation.
+
 ## Pick a File
 
 Set a shell variable to the summary you want to inspect (for example, the newest run's first attempt):
@@ -287,7 +304,10 @@ done
 When the target is a branched run, `acp-factory stats <run-id>` aggregates
 `prime` and every declared branch, adds a `Stats by Branch` table, and tags
 slowest/largest call rows with their branch. Use `--branch <slug>` for a single
-branch and `--attempt <n>` to restrict the aggregate to one attempt.
+branch and `--attempt <n>` to restrict the aggregate to one attempt. Persisted
+prompt-check transcripts under `attempt-<N>/check-<k>-<slug>/` are folded into
+single-attempt and branched/multi-run stats; single-run output notes the count
+with `(+N prompt check(s))`.
 
 Across multiple runs (`acp-factory stats --limit N`), `used_skills` and
 `discovered_skills` drive a `Skill Usage` table showing `Used / Offered` and a
@@ -362,6 +382,17 @@ uv run acp-factory inspect <BRANCHED_RUN_ID> --branch security-auditor
 
 # Defaults to prime/attempt-1
 uv run acp-factory inspect <BRANCHED_RUN_ID>
+```
+
+To drill into a persisted prompt check within the selected attempt, add
+`--check <slug-or-index>` (slug, 1-based index, or full `check-<k>-<slug>`
+directory name). Invalid or missing selectors exit `1` and list the available
+prompt checks; `--check` cannot be combined with an explicit transcript file.
+
+```bash
+# Inspect a prompt check by slug or 1-based index
+uv run acp-factory inspect <RUN_ID> --check code-review --response
+uv run acp-factory inspect <BRANCHED_RUN_ID> --branch security-auditor --check 1 --calls
 ```
 
 Add `--raw` to print the exact selected text to stdout with no `Transcript:` header
