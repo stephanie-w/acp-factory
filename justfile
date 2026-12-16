@@ -77,7 +77,7 @@ pre-commit-run-all:
 
 # [Test] Run tests with pytest
 test:
-    {{ uv_run }} pytest -v
+    {{ uv_run }} pytest -n auto -v
 
 # Run all tests (including coverage)
 test-all: test-cov
@@ -89,7 +89,7 @@ test-cov:
 
 # Run fast tests only (skips slow markers)
 test-fast:
-    {{ uv_run }} pytest -v -m "not slow"
+    {{ uv_run }} pytest -n auto -v -m "not slow"
 
 # ========== SECURITY ==========
 

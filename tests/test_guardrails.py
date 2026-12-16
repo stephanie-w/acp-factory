@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import shlex
 import sys
@@ -1684,9 +1685,6 @@ async def test_tool_call_update_permission_guardrails(tmp_path: Path) -> None:
         locations=[ToolCallLocation(path="/etc/hosts")],
         rawInput={"path": "/etc/hosts"},
     )
-    denied = await client.request_permission("session", copilot_read, options)
-    assert denied.outcome.outcome == "cancelled"
-
     workspace_read = ToolCallUpdate(
         toolCallId="call-workspace-read",
         title="Read workspace notes",
@@ -1694,49 +1692,51 @@ async def test_tool_call_update_permission_guardrails(tmp_path: Path) -> None:
         locations=[ToolCallLocation(path=str(inside))],
         rawInput={"path": str(inside)},
     )
-    approved = await client.request_permission("session", workspace_read, options)
-    assert approved.outcome.outcome == "selected"
-
     dangerous_execute = ToolCallUpdate(
         toolCallId="call-dangerous-execute",
         title="Run shell command",
         kind="execute",
         rawInput={"command": "git push origin main"},
     )
-    denied_execute = await client.request_permission(
-        "session", dangerous_execute, options
-    )
-    assert denied_execute.outcome.outcome == "cancelled"
-
     locations_only_outside = ToolCallUpdate(
         toolCallId="call-loc-outside",
         title="Read outside via locations only",
         kind="read",
         locations=[ToolCallLocation(path="/etc/hosts")],
     )
-    assert (
-        await client.request_permission("session", locations_only_outside, options)
-    ).outcome.outcome == "cancelled"
-
     locations_only_inside = ToolCallUpdate(
         toolCallId="call-loc-inside",
         title="Read inside via locations only",
         kind="read",
         locations=[ToolCallLocation(path=str(inside))],
     )
-    assert (
-        await client.request_permission("session", locations_only_inside, options)
-    ).outcome.outcome == "selected"
-
     raw_input_only_outside = ToolCallUpdate(
         toolCallId="call-raw-outside",
         title="Read outside via rawInput only",
         kind="read",
         rawInput={"path": "/etc/hosts"},
     )
-    assert (
-        await client.request_permission("session", raw_input_only_outside, options)
-    ).outcome.outcome == "cancelled"
+    results = await asyncio.gather(
+        *(
+            client.request_permission("session", call, options)
+            for call in (
+                copilot_read,
+                workspace_read,
+                dangerous_execute,
+                locations_only_outside,
+                locations_only_inside,
+                raw_input_only_outside,
+            )
+        )
+    )
+    assert [res.outcome.outcome for res in results] == [
+        "cancelled",
+        "selected",
+        "cancelled",
+        "cancelled",
+        "selected",
+        "cancelled",
+    ]
 
 
 async def test_tool_call_update_permission_guardrails_deny_writes_and_resources(
@@ -1775,19 +1775,16 @@ async def test_tool_call_update_permission_guardrails_deny_writes_and_resources(
         ],
         project_root=ws,
     )
-    for mutating_kind in ("edit", "delete", "move"):
-        mutating_call = ToolCallUpdate(
+    mutating_calls = [
+        ToolCallUpdate(
             toolCallId=f"call-{mutating_kind}",
             title=f"{mutating_kind} app.py",
             kind=mutating_kind,
             locations=[ToolCallLocation(path=str(inside))],
             rawInput={"path": str(inside)},
         )
-        res = await deny_writes_client.request_permission(
-            "session", mutating_call, options
-        )
-        assert res.outcome.outcome == "cancelled"
-
+        for mutating_kind in ("edit", "delete", "move")
+    ]
     read_call = ToolCallUpdate(
         toolCallId="call-read-inside",
         title="Read app.py",
@@ -1795,19 +1792,12 @@ async def test_tool_call_update_permission_guardrails_deny_writes_and_resources(
         locations=[ToolCallLocation(path=str(inside))],
         rawInput={"path": str(inside)},
     )
-    assert (
-        await deny_writes_client.request_permission("session", read_call, options)
-    ).outcome.outcome == "selected"
-
     safe_exec = ToolCallUpdate(
         toolCallId="call-safe-exec",
         title="git diff --stat",
         kind="execute",
         rawInput={"command": "git diff --stat"},
     )
-    assert (
-        await deny_writes_client.request_permission("session", safe_exec, options)
-    ).outcome.outcome == "selected"
 
     resources_client = AgentClient(
         silent=True,
@@ -1830,10 +1820,6 @@ async def test_tool_call_update_permission_guardrails_deny_writes_and_resources(
         locations=[ToolCallLocation(path=str(res_file))],
         rawInput={"path": str(res_file)},
     )
-    assert (
-        await resources_client.request_permission("session", res_read, options)
-    ).outcome.outcome == "selected"
-
     res_edit = ToolCallUpdate(
         toolCallId="call-res-edit",
         title="Edit resource guide",
@@ -1841,9 +1827,24 @@ async def test_tool_call_update_permission_guardrails_deny_writes_and_resources(
         locations=[ToolCallLocation(path=str(res_file))],
         rawInput={"path": str(res_file)},
     )
-    assert (
-        await resources_client.request_permission("session", res_edit, options)
-    ).outcome.outcome == "cancelled"
+
+    results = await asyncio.gather(
+        *(
+            deny_writes_client.request_permission("session", call, options)
+            for call in (*mutating_calls, read_call, safe_exec)
+        ),
+        resources_client.request_permission("session", res_read, options),
+        resources_client.request_permission("session", res_edit, options),
+    )
+    assert [res.outcome.outcome for res in results] == [
+        "cancelled",
+        "cancelled",
+        "cancelled",
+        "selected",
+        "selected",
+        "selected",
+        "cancelled",
+    ]
 
 
 @pytest.mark.parametrize("kind", ["edit", "write", "delete", "move"])
