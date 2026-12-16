@@ -19,7 +19,7 @@ from acp.schema import (
     SessionConfigSelectOption,
 )
 
-from acp_factory.acp.client import FactoryACPClient
+from acp_factory.acp.client import MAX_INLINE_SKILL_CHARS, FactoryACPClient
 from acp_factory.acp.events import TurnSummary
 from acp_factory.acp.spawn import ForkUnsupportedError, SpawnHandshake, SpawnSpec
 from acp_factory.config import (
@@ -179,15 +179,18 @@ def test_review_prime_prompt_is_read_only_diff_primer() -> None:
 
 
 def test_review_prompt_owns_code_reviewer_only() -> None:
-    """AC-2: review.md drops the duplicated security report and skill instructions."""
+    """AC-4: review.md invokes code-reviewer without duplicating templates or security content."""
     text = load_bundled_text("prompts/review.md")
 
     assert "code-reviewer" in text
-    assert "skills/code-reviewer/templates/review-report.md" in text
+    assert "templates/" not in text
+    assert "STATUS:" not in text
     assert "Security Audit Summary" not in text
     assert "Security Findings" not in text
     assert "security-auditor" not in text
-    assert "STATUS:" in text
+    assert "Do not modify any files" in text
+    assert 'git diff "$FACTORY_BASE_REF"...HEAD' in text
+    assert "Base Ref" in text
 
 
 def test_layered_resource_dirs_precedence(tmp_path: Path) -> None:
@@ -281,7 +284,7 @@ def test_apm_workspace_auto_discovery_and_opt_out(tmp_path: Path) -> None:
 
 
 def test_client_lazy_loads_frontmatter_summaries_and_resources(tmp_path: Path) -> None:
-    """FactoryACPClient injects paths + YAML frontmatter summaries without inlining full bodies."""
+    """AC-1: explicit active skill bodies are inlined; discovered skills and instructions stay lazy."""
     ws = tmp_path / "repo"
     (ws / ".agents" / "skills" / "domain-sec").mkdir(parents=True)
     skill_file = ws / ".agents" / "skills" / "domain-sec" / "SKILL.md"
@@ -314,6 +317,10 @@ def test_client_lazy_loads_frontmatter_summaries_and_resources(tmp_path: Path) -
     assert "# Domain & Policy Instructions" in decorated
     assert "# Active Skills" in decorated
     assert "# Available Workspace Skills" in decorated
+    # Explicit active skill body is inlined without its YAML frontmatter block.
+    assert "# TDD Builder & Implementation Quality Skill" in decorated
+    assert "description: Implement approved specifications" not in decorated
+    assert client.inlined_skill_paths == client.explicit_skill_paths
     # Frontmatter-derived values are injected (without coupling to entry format).
     assert "src/api/**" in decorated
     assert "API conventions" in decorated
@@ -383,7 +390,8 @@ async def test_send_prompt_turn_resources_omits_discovered_skills_and_templates(
     _, second_resources = calls[1]
 
     assert caller_resource in first_resources
-    assert explicit_skill in first_resources
+    assert explicit_skill not in first_resources
+    assert explicit_skill in client.inlined_skill_paths
     assert set(client.instruction_paths) <= set(first_resources)
     assert discovered_skill not in first_resources
     assert not [
@@ -392,11 +400,172 @@ async def test_send_prompt_turn_resources_omits_discovered_skills_and_templates(
 
     assert "# Active Skills" in first_prompt
     assert "# Available Workspace Skills" in first_prompt
+    assert "# TDD Builder & Implementation Quality Skill" in first_prompt
+    assert str(explicit_skill) in first_prompt
     assert str(explicit_template) in first_prompt
     assert str(explicit_script) in first_prompt
     assert str(discovered_template.resolve()) in first_prompt
+    assert "SECRET_BODY_DO_NOT_INLINE" not in first_prompt
 
     assert second_resources == []
+
+
+def _recording_agent(calls: list[tuple[str, list[Path]]], session_id: str) -> MagicMock:
+    """Build a fake ACP agent that records the prompt and resources per send."""
+
+    async def _fake_send(prompt: str, **kwargs: object) -> str:
+        passed = kwargs.get("resources")
+        calls.append((prompt, list(passed) if isinstance(passed, list) else []))
+        return "end_turn"
+
+    mock_agent = MagicMock()
+    mock_agent.session_id = session_id
+    mock_agent.start = AsyncMock()
+    mock_agent.stop = AsyncMock()
+    mock_agent.send_prompt = AsyncMock(side_effect=_fake_send)
+    return mock_agent
+
+
+async def test_send_prompt_inlines_skill_at_size_cap_and_falls_back_above_it(
+    tmp_path: Path,
+) -> None:
+    """AC-2: skills at the inline cap are inlined; oversized skills stay attached as resources."""
+    ws = tmp_path / "repo"
+    skill_file = ws / "skills" / "bounded-skill" / "SKILL.md"
+    skill_file.parent.mkdir(parents=True)
+    body = "B" * MAX_INLINE_SKILL_CHARS
+    skill_file.write_text(
+        f"---\nname: bounded-skill\ndescription: At cap\n---\n{body}",
+        encoding="utf-8",
+    )
+
+    calls: list[tuple[str, list[Path]]] = []
+    client = FactoryACPClient(
+        workspace=ws,
+        agent_config=AgentConfig(skills=["bounded-skill"]),
+        resource_dirs=[],
+        discover_apm_resources=False,
+        spawner=_FakeSpawner(_recording_agent(calls, "sess-cap")),
+    )
+    resolved_skill = skill_file.resolve()
+    await client.start()
+    await client.send_prompt("first turn")
+
+    first_prompt, first_resources = calls[0]
+    assert body in first_prompt
+    assert resolved_skill not in first_resources
+    assert client.inlined_skill_paths == [resolved_skill]
+
+    oversized_ws = tmp_path / "oversized-repo"
+    oversized_skill = oversized_ws / "skills" / "huge-skill" / "SKILL.md"
+    oversized_skill.parent.mkdir(parents=True)
+    oversized_body = "C" * (MAX_INLINE_SKILL_CHARS + 1)
+    oversized_skill.write_text(
+        f"---\nname: huge-skill\ndescription: Over cap\n---\n{oversized_body}",
+        encoding="utf-8",
+    )
+    oversized_calls: list[tuple[str, list[Path]]] = []
+    oversized_client = FactoryACPClient(
+        workspace=oversized_ws,
+        agent_config=AgentConfig(skills=["huge-skill"]),
+        resource_dirs=[],
+        discover_apm_resources=False,
+        spawner=_FakeSpawner(_recording_agent(oversized_calls, "sess-oversized")),
+    )
+    resolved_oversized = oversized_skill.resolve()
+    await oversized_client.start()
+    await oversized_client.send_prompt("first turn")
+
+    prompt, resources = oversized_calls[0]
+    assert oversized_body not in prompt
+    assert str(resolved_oversized) in prompt
+    assert f"read `{resolved_oversized}` directly before proceeding" in prompt
+    assert resolved_oversized in resources
+    assert oversized_client.inlined_skill_paths == []
+
+
+@pytest.mark.parametrize("mode", ["empty", "missing", "invalid_utf8"])
+async def test_send_prompt_non_inlineable_skill_falls_back_without_note(
+    tmp_path: Path, mode: str
+) -> None:
+    """AC-2: empty or unreadable skills are not inlined and remain attached resources."""
+    ws = tmp_path / "repo"
+    skill_file = ws / "skills" / "fallback-skill" / "SKILL.md"
+    skill_file.parent.mkdir(parents=True)
+    if mode == "invalid_utf8":
+        skill_file.write_bytes(
+            b"---\nname: fallback-skill\ndescription: Broken\n---\n\xff\xfe"
+        )
+    elif mode == "empty":
+        skill_file.write_text(
+            "---\nname: fallback-skill\ndescription: Empty\n---\n   \n",
+            encoding="utf-8",
+        )
+    else:
+        skill_file.write_text(
+            "---\nname: fallback-skill\ndescription: Missing\n---\nUNUSED",
+            encoding="utf-8",
+        )
+
+    calls: list[tuple[str, list[Path]]] = []
+    client = FactoryACPClient(
+        workspace=ws,
+        agent_config=AgentConfig(skills=["fallback-skill"]),
+        resource_dirs=[],
+        discover_apm_resources=False,
+        spawner=_FakeSpawner(_recording_agent(calls, f"sess-{mode}")),
+    )
+    resolved_skill = skill_file.resolve()
+    if mode == "missing":
+        skill_file.unlink()
+    await client.start()
+    await client.send_prompt("first turn")
+
+    prompt, resources = calls[0]
+    assert client.inlined_skill_paths == []
+    assert str(resolved_skill) in prompt
+    assert resolved_skill in resources
+    assert "directly before proceeding" not in prompt
+
+
+@pytest.mark.parametrize(
+    ("prompt_name", "skill_name"),
+    [
+        ("triage.md", "issue-triage"),
+        ("spec.md", "spec-writer"),
+        ("build.md", "tdd-builder"),
+        ("review.md", "code-reviewer"),
+        ("security.md", "security-auditor"),
+        ("refactor-plan.md", "refactor-planner"),
+        ("refactor-apply.md", "refactor-builder"),
+        ("refactor-review.md", "refactor-reviewer"),
+        ("retro.md", "retro"),
+    ],
+)
+def test_skill_backed_prompts_slim_and_preserve_stage_boundaries(
+    prompt_name: str, skill_name: str
+) -> None:
+    """AC-4: bundled prompts invoke their skill without duplicating templates, STATUS, or procedures."""
+    text = load_bundled_text(f"prompts/{prompt_name}")
+
+    assert skill_name in text
+    assert "templates/" not in text
+    assert "STATUS:" not in text
+    assert "# Active Skills" in text
+
+    if prompt_name != "retro.md":
+        assert "Do NOT read `.factory/runs/`" in text
+        assert "prior stage transcripts" in text
+    if prompt_name in {
+        "review.md",
+        "security.md",
+        "refactor-review.md",
+        "retro.md",
+    }:
+        assert "Do not modify any files" in text
+    if prompt_name in {"review.md", "security.md", "refactor-review.md"}:
+        assert 'git diff "$FACTORY_BASE_REF"...HEAD' in text
+        assert "Base Ref" in text
 
 
 async def test_prompt_check_policy_auditor_receives_apm_domain_resources(

@@ -87,7 +87,7 @@ def build_initial_prompt(
         [
             "",
             "## Tool & Token Discipline (First Priority)",
-            "- Token economy is your first priority: you are operating under a strict per-run token budget (exceeding it aborts the run). Before every tool call, ask whether current evidence already answers the question.",
+            "- Token economy is your first priority: you are operating under a strict per-run token budget (exceeding it aborts the run). Before every tool call, ask whether current evidence already answers the question. Exception: mandatory `# Active Skills` files that are not already inlined in this prompt, and any templates they reference, must still be read before proceeding—never skip them for token savings.",
             "- Locate first, read selectively: find targets with `rg -n`, `fd`, `jq`, or `git diff --stat`, then use targeted, windowed file reads (`<=150` lines). Never read full files over ~200 lines or re-read lines already read in this turn.",
             "- Quiet & query at source: use quiet/no-color flags (`-q`, `--no-color`) and project structured outputs (`jq`, `head`/`tail`) while retaining exact failure diagnostics.",
             "- Batch parallel tool calls: run independent file reads, searches, and git checks in a single turn instead of sequential 1-by-1 calls.",
