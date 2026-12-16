@@ -10,12 +10,13 @@ import signal
 import time
 import uuid
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from pydantic import BaseModel
 
+from ..acp.events import UsageTotals
 from ..env import build_workspace_env
 
 if TYPE_CHECKING:
@@ -44,6 +45,12 @@ class CheckResult:
     duration_seconds: float
     status: Literal["pass", "retry", "stop"] = "pass"
     spill_path: Path | None = None
+    transcript_markdown: str | None = None
+    turn_summary: dict[str, Any] | None = None
+    turn_condensed: dict[str, Any] | None = None
+    usage: UsageTotals | None = None
+    discovered_skills: list[str] = field(default_factory=list)
+    used_skills: list[str] = field(default_factory=list)
 
 
 DEFAULT_MAX_OUTPUT_LINES = 150
@@ -369,8 +376,30 @@ async def run_single_check(
                 dedicated_instruction,
                 timeout=check.timeout,
             )
+            discovered_paths = list(
+                getattr(reviewer_client, "discovered_skill_paths", ())
+            )
+            explicit_paths = list(getattr(reviewer_client, "explicit_skill_paths", ()))
 
         duration = max(0.0, time.monotonic() - start)
+        turn_summary = turn_res.summary.to_dict()
+        turn_condensed = turn_res.summary.to_condensed_dict()
+        usage = UsageTotals(
+            tokens=turn_res.summary.tokens,
+            cost_usd=turn_res.summary.cost_usd,
+            turns=1,
+        )
+        discovered_skills: list[str] = sorted(
+            {path.parent.name for path in discovered_paths if path.parent.name}
+        )
+        # Lazy import avoids a cycle: artifacts imports CheckResult from this module.
+        from .artifacts import detect_used_skills
+
+        used_skills = detect_used_skills(
+            [*explicit_paths, *discovered_paths],
+            [turn_summary],
+            workspace=cwd,
+        )
         response_text = turn_res.summary.response_text
         rev_status, feedback_text = parse_review_verdict_status(response_text)
         passed = rev_status == "pass"
@@ -391,6 +420,12 @@ async def run_single_check(
             status=rev_status,
             passed=passed,
             spill_path=spill_path,
+            transcript_markdown=turn_res.summary.transcript_markdown,
+            turn_summary=turn_summary,
+            turn_condensed=turn_condensed,
+            usage=usage,
+            discovered_skills=discovered_skills,
+            used_skills=used_skills,
         )
 
     raise ValueError(f"Invalid check configuration for '{check.name}'")

@@ -12,7 +12,7 @@ import pytest
 from _fakes import FakeACPSpawner
 
 from acp_factory.acp.client import TurnResult
-from acp_factory.acp.events import TurnSummary
+from acp_factory.acp.events import TurnSummary, UsageTotals
 from acp_factory.acp.spawn import SpawnSpec
 from acp_factory.config import (
     AgentConfig,
@@ -26,6 +26,7 @@ from acp_factory.runner.checks import (
     parse_review_verdict,
     run_checks_sequential,
     run_shell_command,
+    run_single_check,
     truncate_check_output,
 )
 from acp_factory.runner.loop import build_retry_prompt
@@ -242,6 +243,196 @@ async def test_run_review_prompt_check(tmp_path: Path) -> None:
     review_agent = _FakeReviewClient.captured["agent_config"]
     assert isinstance(review_agent, AgentConfig)
     assert review_agent.read_only is True
+
+
+async def test_cmd_check_leaves_telemetry_defaults(tmp_path: Path) -> None:
+    """AC-1: shell checks keep existing fields and leave telemetry fields empty."""
+    check = CheckConfig(name="Echo", cmd="python3 -c 'print(\"hello\")'")
+
+    result = await run_single_check(check, tmp_path)
+
+    assert result.name == "Echo"
+    assert result.check_type == "cmd"
+    assert result.command_or_prompt == check.cmd
+    assert result.passed is True
+    assert result.status == "pass"
+    assert result.exit_code == 0
+    assert "hello" in result.raw_output
+    assert "hello" in result.truncated_output
+    assert result.duration_seconds >= 0.0
+    assert result.spill_path is None
+    assert result.transcript_markdown is None
+    assert result.turn_summary is None
+    assert result.turn_condensed is None
+    assert result.usage is None
+    assert result.discovered_skills == []
+    assert result.used_skills == []
+
+
+def _prompt_check_client(summary: TurnSummary) -> type:
+    class FakePromptCheckClient:
+        def __init__(self, **kwargs: object) -> None:
+            _ = kwargs
+
+        async def __aenter__(self) -> FakePromptCheckClient:
+            return self
+
+        async def __aexit__(self, *_exc: object) -> bool:
+            return False
+
+        async def send_prompt(
+            self, prompt: str, timeout: int | None = None
+        ) -> TurnResult:
+            _ = prompt, timeout
+            return TurnResult(stop_reason="end_turn", summary=summary)
+
+    return FakePromptCheckClient
+
+
+@pytest.mark.parametrize(
+    ("response_text", "expected_passed", "expected_status", "expected_exit"),
+    [
+        ("All good.\nVERDICT: PASS", True, "pass", 0),
+        ("Missing test.\nVERDICT: FAIL", False, "retry", 1),
+    ],
+    ids=["pass", "fail"],
+)
+async def test_prompt_check_captures_telemetry(
+    tmp_path: Path,
+    response_text: str,
+    expected_passed: bool,
+    expected_status: str,
+    expected_exit: int,
+) -> None:
+    """AC-2: prompt checks retain full session telemetry on pass and fail verdicts."""
+    summary = TurnSummary(
+        prompt="Verify",
+        response_text=response_text,
+        thought_text="Thinking",
+        stop_reason="end_turn",
+        duration_seconds=0.5,
+        tool_call_count=1,
+        usage={"total_tokens": 120, "cost": {"amount": 0.25}},
+        transcript_markdown="# Transcript\n\nVerified.",
+    )
+    check = CheckConfig(name="Review", prompt="Verify implementation", agent="opencode")
+
+    with patch(
+        "acp_factory.acp.client.FactoryACPClient", _prompt_check_client(summary)
+    ):
+        result = await run_single_check(check, tmp_path)
+
+    assert result.passed is expected_passed
+    assert result.status == expected_status
+    assert result.exit_code == expected_exit
+    assert result.transcript_markdown == "# Transcript\n\nVerified."
+    assert result.turn_summary == summary.to_dict()
+    assert result.turn_condensed == summary.to_condensed_dict()
+    assert result.usage == UsageTotals(tokens=120, cost_usd=0.25, turns=1)
+    assert result.discovered_skills == []
+    assert result.used_skills == []
+
+
+@pytest.mark.parametrize(
+    "usage",
+    [None, {"total_tokens": "not-a-number", "cost": {"amount": float("nan")}}],
+    ids=["none", "malformed"],
+)
+async def test_prompt_check_captures_zero_usage_when_missing_or_malformed(
+    tmp_path: Path, usage: dict[str, Any] | None
+) -> None:
+    """AC-2: missing or malformed usage yields zero metrics for the one turn."""
+    summary = TurnSummary(
+        prompt="Verify",
+        response_text="All good.\nVERDICT: PASS",
+        thought_text="",
+        stop_reason="end_turn",
+        duration_seconds=0.1,
+        tool_call_count=0,
+        usage=usage,
+        transcript_markdown="# Transcript",
+    )
+    check = CheckConfig(name="Review", prompt="Verify", agent="opencode")
+
+    with patch(
+        "acp_factory.acp.client.FactoryACPClient", _prompt_check_client(summary)
+    ):
+        result = await run_single_check(check, tmp_path)
+
+    assert result.passed is True
+    assert result.usage == UsageTotals(tokens=0, cost_usd=0.0, turns=1)
+
+
+async def test_prompt_check_captures_skills(tmp_path: Path) -> None:
+    """AC-3: prompt checks capture discovered and concretely used skills."""
+    alpha_skill = tmp_path / ".agents" / "skills" / "alpha" / "SKILL.md"
+    delta_skill = tmp_path / ".agents" / "skills" / "delta" / "SKILL.md"
+    beta_skill = tmp_path / "custom" / "skills" / "beta" / "SKILL.md"
+    for skill in (alpha_skill, delta_skill, beta_skill):
+        skill.parent.mkdir(parents=True, exist_ok=True)
+        skill.write_text("# Skill\n", encoding="utf-8")
+
+    summary = TurnSummary(
+        prompt="Verify",
+        response_text="All good.\nVERDICT: PASS",
+        thought_text="",
+        stop_reason="end_turn",
+        duration_seconds=0.1,
+        tool_call_count=3,
+        tool_calls=[
+            {
+                "id": "1",
+                "title": "Read .agents/skills/alpha/SKILL.md",
+                "kind": "read",
+                "raw_input": {},
+                "content": "",
+            },
+            {
+                "id": "2",
+                "title": "Inspect custom skill",
+                "kind": "read",
+                "raw_input": {"path": str(beta_skill)},
+                "content": "",
+            },
+            {
+                "id": "3",
+                "title": "Read .agents/skills/alpha/scripts/run.py",
+                "kind": "read",
+                "raw_input": {},
+                "content": ".agents/skills/delta/SKILL.md",
+            },
+        ],
+        transcript_markdown="# Transcript",
+    )
+
+    class SkillPromptCheckClient:
+        discovered_skill_paths = [delta_skill, alpha_skill, alpha_skill]
+        explicit_skill_paths = [beta_skill]
+
+        def __init__(self, **kwargs: object) -> None:
+            _ = kwargs
+
+        async def __aenter__(self) -> SkillPromptCheckClient:
+            return self
+
+        async def __aexit__(self, *_exc: object) -> bool:
+            return False
+
+        async def send_prompt(
+            self, prompt: str, timeout: int | None = None
+        ) -> TurnResult:
+            _ = prompt, timeout
+            return TurnResult(stop_reason="end_turn", summary=summary)
+
+    check = CheckConfig(name="Review", prompt="Verify", agent="opencode")
+
+    with patch("acp_factory.acp.client.FactoryACPClient", SkillPromptCheckClient):
+        result = await run_single_check(check, tmp_path)
+
+    assert result.discovered_skills == ["alpha", "delta"]
+    # alpha via relative SKILL.md title, beta via raw_input; delta only appears in
+    # tool content and alpha's sibling script must not count as skill usage.
+    assert result.used_skills == ["alpha", "beta"]
 
 
 async def test_feedback_loop_recovers_on_second_attempt(tmp_path: Path) -> None:

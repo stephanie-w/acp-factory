@@ -20,6 +20,7 @@ from acp.schema import (
 )
 
 from acp_factory.acp.client import FactoryACPClient
+from acp_factory.acp.events import TurnSummary
 from acp_factory.acp.spawn import ForkUnsupportedError, SpawnHandshake, SpawnSpec
 from acp_factory.config import (
     AgentConfig,
@@ -446,7 +447,14 @@ async def test_prompt_check_policy_auditor_receives_apm_domain_resources(
         patch("acp_factory.acp.client.FactoryACPClient", FakeSpawnerClient),
         patch(
             "acp_factory.acp.client.TurnEventTracker.end_turn",
-            return_value=MagicMock(response_text="All good.\nVERDICT: PASS"),
+            return_value=TurnSummary(
+                prompt="",
+                response_text="All good.\nVERDICT: PASS",
+                thought_text="",
+                stop_reason="end_turn",
+                duration_seconds=0.1,
+                tool_call_count=0,
+            ),
         ),
     ):
         res = await run_single_check(check, ws)
