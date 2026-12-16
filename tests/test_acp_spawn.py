@@ -486,8 +486,8 @@ async def test_additional_directories_handshake_handles_supported_and_unsupporte
 
     await agent._initialize_session(
         cast(Any, object()),
-        None,
-        None,
+        cast(Any, None),
+        cast(Any, None),
         cast(Any, object()),
         target=None,
         load_existing=False,
@@ -588,8 +588,8 @@ async def test_fork_handshake_forks_or_reports_unsupported(
     if supports_fork:
         await agent._initialize_session(
             cast(Any, object()),
-            None,
-            None,
+            cast(Any, None),
+            cast(Any, None),
             cast(Any, object()),
             **init_kwargs,
         )
@@ -604,8 +604,8 @@ async def test_fork_handshake_forks_or_reports_unsupported(
         with pytest.raises(RuntimeError, match="does not support session/fork"):
             await agent._initialize_session(
                 cast(Any, object()),
-                None,
-                None,
+                cast(Any, None),
+                cast(Any, None),
                 cast(Any, object()),
                 **init_kwargs,
             )
