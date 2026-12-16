@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -14,6 +15,18 @@ from .history import candidate_runs_dirs, list_run_history
 
 logger = logging.getLogger(__name__)
 
+_CHECK_DIR_RE = re.compile(r"^check-(\d+)-(.+)$")
+
+
+@dataclass(frozen=True)
+class PromptCheckTranscript:
+    """A persisted prompt-check transcript discovered in an attempt directory."""
+
+    index: int
+    slug: str
+    dir_name: str
+    transcript_path: Path
+
 
 def _pick_transcript_in_attempt(attempt_dir: Path) -> Path | None:
     """Return `transcript.json` if present, else `transcript.summary.json`."""
@@ -22,6 +35,31 @@ def _pick_transcript_in_attempt(attempt_dir: Path) -> Path | None:
         if candidate.is_file():
             return candidate
     return None
+
+
+def discover_attempt_checks(attempt_dir: Path) -> list[PromptCheckTranscript]:
+    """Return persisted prompt-check transcripts sorted by index then directory."""
+    if not attempt_dir.is_dir():
+        return []
+    entries: list[PromptCheckTranscript] = []
+    for child in attempt_dir.iterdir():
+        if not child.is_dir():
+            continue
+        match = _CHECK_DIR_RE.match(child.name)
+        if match is None:
+            continue
+        transcript_path = _pick_transcript_in_attempt(child)
+        if transcript_path is None:
+            continue
+        entries.append(
+            PromptCheckTranscript(
+                index=int(match.group(1)),
+                slug=match.group(2),
+                dir_name=child.name,
+                transcript_path=transcript_path,
+            )
+        )
+    return sorted(entries, key=lambda entry: (entry.index, entry.dir_name))
 
 
 def _attempt_sort_key(attempt_dir: Path) -> tuple[int, str]:
@@ -91,6 +129,61 @@ def _validate_branch_slug(branch: str) -> None:
         )
 
 
+def _validate_check_selector(check: str) -> None:
+    """Reject check selectors that are empty, whitespace-padded, or path-like."""
+    if (
+        not check
+        or check != check.strip()
+        or check in (".", "..")
+        or "/" in check
+        or "\\" in check
+    ):
+        raise ValueError(
+            f"Invalid check selector {check!r}; expected a check slug, "
+            "1-based index, or directory name."
+        )
+
+
+def _resolve_check_transcript(attempt_dir: Path, check: str) -> Path:
+    """Resolve a prompt-check selector within an attempt directory."""
+    _validate_check_selector(check)
+    checks = discover_attempt_checks(attempt_dir)
+    if not checks:
+        raise FileNotFoundError(
+            "No persisted prompt-check transcripts exist for attempt directory "
+            f"{attempt_dir}."
+        )
+
+    for entry in checks:
+        if entry.dir_name == check:
+            return entry.transcript_path
+
+    if check.isdigit():
+        index = int(check)
+        for entry in checks:
+            if entry.index == index:
+                return entry.transcript_path
+
+    matches = [entry for entry in checks if entry.slug == check]
+    if not matches:
+        lowered = check.lower()
+        matches = [entry for entry in checks if entry.slug == lowered]
+    if len(matches) == 1:
+        return matches[0].transcript_path
+    if len(matches) > 1:
+        names = ", ".join(entry.dir_name for entry in matches)
+        raise FileNotFoundError(
+            f"Ambiguous prompt check selector {check!r} in {attempt_dir}; "
+            f"matching checks: {names}."
+        )
+
+    available = ", ".join(entry.dir_name for entry in checks)
+    raise FileNotFoundError(
+        f"Prompt check {check!r} not found in {attempt_dir}; "
+        f"available prompt checks: {available}."
+    )
+
+
 def _find_branch_transcript(branch_dir: Path, attempt: int) -> Path | None:
     """Return a branch attempt transcript, falling back to a direct transcript."""
     nested = _pick_transcript_in_attempt(branch_dir / f"attempt-{attempt}")
@@ -99,12 +192,21 @@ def _find_branch_transcript(branch_dir: Path, attempt: int) -> Path | None:
     return _pick_transcript_in_attempt(branch_dir)
 
 
-def _resolve_branch_transcript(run_dir: Path, branch: str, attempt: int) -> Path:
+def _resolve_branch_transcript(
+    run_dir: Path, branch: str, attempt: int, *, check: str | None = None
+) -> Path:
     """Resolve `<run-dir>/<branch>` for `attempt`, listing branches on failure."""
     _validate_branch_slug(branch)
-    found = _find_branch_transcript(run_dir / branch, attempt)
-    if found is not None:
-        return found
+    branch_dir = run_dir / branch
+    if check is not None:
+        _validate_check_selector(check)
+        attempt_dir = branch_dir / f"attempt-{attempt}"
+        if attempt_dir.is_dir():
+            return _resolve_check_transcript(attempt_dir, check)
+    else:
+        found = _find_branch_transcript(branch_dir, attempt)
+        if found is not None:
+            return found
     available = discover_run_branches(run_dir)
     if available:
         raise FileNotFoundError(
@@ -117,11 +219,37 @@ def _resolve_branch_transcript(run_dir: Path, branch: str, attempt: int) -> Path
     )
 
 
-def _resolve_in_run_dir(run_dir: Path, attempt: int, branch: str | None) -> Path | None:
+def _resolve_in_run_dir(
+    run_dir: Path,
+    attempt: int,
+    branch: str | None,
+    *,
+    check: str | None = None,
+) -> Path | None:
     """Resolve a transcript inside a run directory, honoring branched layouts."""
     if branch is not None:
-        return _resolve_branch_transcript(run_dir, branch, attempt)
-    flat = _pick_transcript_in_attempt(run_dir / f"attempt-{attempt}")
+        return _resolve_branch_transcript(run_dir, branch, attempt, check=check)
+    flat_attempt = run_dir / f"attempt-{attempt}"
+    if check is not None:
+        if flat_attempt.is_dir() and (
+            _pick_transcript_in_attempt(flat_attempt) is not None
+            or discover_attempt_checks(flat_attempt)
+        ):
+            return _resolve_check_transcript(flat_attempt, check)
+        available = discover_run_branches(run_dir)
+        if not available:
+            if flat_attempt.is_dir():
+                return _resolve_check_transcript(flat_attempt, check)
+            return None
+        if "prime" in available:
+            prime_attempt = run_dir / "prime" / f"attempt-{attempt}"
+            if prime_attempt.is_dir():
+                return _resolve_check_transcript(prime_attempt, check)
+        raise FileNotFoundError(
+            f"Branched run {run_dir} requires --branch <slug> for "
+            f"attempt-{attempt}; available branches: {', '.join(available)}."
+        )
+    flat = _pick_transcript_in_attempt(flat_attempt)
     if flat is not None:
         return flat
     available = discover_run_branches(run_dir)
@@ -143,11 +271,19 @@ def _iter_run_transcripts(run_dir: Path) -> list[tuple[str | None, str, Path]]:
         (p for p in run_dir.glob("attempt-*") if p.is_dir()), key=_attempt_sort_key
     )
     if flat_dirs:
-        flat_entries = [
-            (None, attempt_dir.name, path)
-            for attempt_dir in flat_dirs
-            if (path := _pick_transcript_in_attempt(attempt_dir)) is not None
-        ]
+        flat_entries: list[tuple[str | None, str, Path]] = []
+        for attempt_dir in flat_dirs:
+            path = _pick_transcript_in_attempt(attempt_dir)
+            if path is not None:
+                flat_entries.append((None, attempt_dir.name, path))
+            for check_entry in discover_attempt_checks(attempt_dir):
+                flat_entries.append(
+                    (
+                        None,
+                        f"{attempt_dir.name}/{check_entry.dir_name}",
+                        check_entry.transcript_path,
+                    )
+                )
         if flat_entries:
             return flat_entries
     entries: list[tuple[str | None, str, Path]] = []
@@ -156,6 +292,14 @@ def _iter_run_transcripts(run_dir: Path) -> list[tuple[str | None, str, Path]]:
             path = _pick_transcript_in_attempt(attempt_dir)
             if path is not None:
                 entries.append((slug, f"{slug}/{attempt_dir.name}", path))
+            for check_entry in discover_attempt_checks(attempt_dir):
+                entries.append(
+                    (
+                        slug,
+                        f"{slug}/{attempt_dir.name}/{check_entry.dir_name}",
+                        check_entry.transcript_path,
+                    )
+                )
     return entries
 
 
@@ -222,11 +366,14 @@ def resolve_transcript_path(
     workspace: Path,
     attempt: int = 1,
     branch: str | None = None,
+    check: str | None = None,
     runs_dir: Path | None = None,
 ) -> Path:
     """Resolve a run ID, prefix, directory, or file path to a transcript JSON file."""
     if branch is not None:
         _validate_branch_slug(branch)
+    if check is not None:
+        _validate_check_selector(check)
     ws = workspace.resolve()
     primary_runs_dir = (runs_dir or resolve_runs_dir(ws)).resolve()
     candidates = candidate_runs_dirs(ws, primary_runs_dir)
@@ -234,7 +381,7 @@ def resolve_transcript_path(
     if target is None:
         run_dir = resolve_run_dir(None, workspace=ws, runs_dir=primary_runs_dir)
         if run_dir is not None:
-            found = _resolve_in_run_dir(run_dir, attempt, branch)
+            found = _resolve_in_run_dir(run_dir, attempt, branch, check=check)
             if found is not None:
                 return found
         # Preserve the historical `latest` symlink fallback when no run record
@@ -242,7 +389,7 @@ def resolve_transcript_path(
         for candidate_dir in candidates:
             latest = candidate_dir / "latest"
             if latest.is_dir():
-                found = _resolve_in_run_dir(latest, attempt, branch)
+                found = _resolve_in_run_dir(latest, attempt, branch, check=check)
                 if found is not None:
                     return found
         raise FileNotFoundError(
@@ -255,10 +402,27 @@ def resolve_transcript_path(
             raise FileNotFoundError(
                 f"Cannot use --branch {branch!r} with transcript file {explicit}."
             )
+        if check is not None:
+            raise FileNotFoundError(
+                f"Cannot use --check {check!r} with transcript file {explicit}."
+            )
         return explicit
     if explicit.is_dir():
         if branch is not None:
-            return _resolve_branch_transcript(explicit, branch, attempt)
+            return _resolve_branch_transcript(explicit, branch, attempt, check=check)
+        if check is not None:
+            if (
+                explicit.name.startswith("attempt-")
+                or _pick_transcript_in_attempt(explicit) is not None
+            ):
+                return _resolve_check_transcript(explicit, check)
+            nested_attempt = explicit / f"attempt-{attempt}"
+            if nested_attempt.is_dir():
+                return _resolve_check_transcript(nested_attempt, check)
+            found = _resolve_in_run_dir(explicit, attempt, None, check=check)
+            if found is not None:
+                return found
+            raise FileNotFoundError(f"No prompt-check transcripts found in {explicit}.")
         direct = _pick_transcript_in_attempt(explicit)
         if direct is not None:
             return direct
@@ -272,7 +436,7 @@ def resolve_transcript_path(
 
     run_dir = resolve_run_dir(target, workspace=ws, runs_dir=primary_runs_dir)
     if run_dir is not None:
-        found = _resolve_in_run_dir(run_dir, attempt, branch)
+        found = _resolve_in_run_dir(run_dir, attempt, branch, check=check)
         if found is not None:
             return found
 
@@ -494,140 +658,74 @@ def compute_transcript_stats(data: dict[str, Any], *, top: int = 10) -> dict[str
     }
 
 
-def compute_branched_run_stats(
-    run_dir: Path, *, attempt: int | None = None, top: int = 10
+def _aggregate_stats_sources(
+    sources: list[tuple[dict[str, Any], dict[str, Any]]],
+    *,
+    top: int = 10,
 ) -> dict[str, Any]:
-    """Aggregate stats across every branch session in a branched run directory."""
-    branch_slugs = discover_run_branches(run_dir)
-    if not branch_slugs:
-        raise FileNotFoundError(f"No branched transcripts found in {run_dir}.")
+    """Fold per-transcript stats dicts into combined totals and call rankings.
 
+    Each source pairs row tags applied to its call rows with the stats dict
+    returned by `compute_transcript_stats`.
+    """
     durations: list[float] = []
     total_tokens = 0
     total_cost = 0.0
-    total_estimated_tokens = 0
+    total_estimated = 0
     total_tool_calls = 0
     total_failed = 0
     total_output_chars = 0
-    estimated_breakdown = {"prompt": 0, "thought": 0, "response": 0, "tool_output": 0}
+    breakdown = {"prompt": 0, "thought": 0, "response": 0, "tool_output": 0}
     by_kind_map: dict[str, dict[str, Any]] = {}
     slowest_calls: list[dict[str, Any]] = []
     largest_calls: list[dict[str, Any]] = []
-    transcripts: list[str] = []
-    branch_rows: list[dict[str, Any]] = []
 
-    for slug in branch_slugs:
-        branch_dir = run_dir / slug
-        attempt_dirs = _branch_attempt_dirs(branch_dir)
-        if attempt is not None:
-            attempt_dirs = [p for p in attempt_dirs if p.name == f"attempt-{attempt}"]
-        branch_durations: list[float] = []
-        branch_tokens = 0
-        branch_cost = 0.0
-        branch_estimated = 0
-        branch_tool_calls = 0
-        branch_failed = 0
-        branch_output_chars = 0
-        loaded_attempts: list[str] = []
-
-        for attempt_dir in attempt_dirs:
-            t_path = _pick_transcript_in_attempt(attempt_dir)
-            if t_path is None:
-                continue
-            try:
-                data = load_transcript(t_path)
-            except (OSError, json.JSONDecodeError, ValueError) as exc:
-                logger.debug("Skipping unreadable transcript %s: %s", t_path, exc)
-                continue
-            stats = compute_transcript_stats(data, top=top)
-            transcripts.append(str(t_path))
-            loaded_attempts.append(attempt_dir.name)
-
-            dur = stats["duration_seconds"]
-            if isinstance(dur, (int, float)) and not isinstance(dur, bool):
-                branch_durations.append(float(dur))
-            branch_tokens += int(stats["tokens"])
-            branch_cost += float(stats["cost_usd"])
-            branch_estimated += int(stats["estimated_tokens"])
-            branch_tool_calls += int(stats["tool_call_count"])
-            branch_failed += int(stats["failed_count"])
-            branch_output_chars += int(stats["total_output_chars"])
-
-            for key, value in stats["estimated_tokens_breakdown"].items():
-                estimated_breakdown[key] += int(value)
-            for row in stats["slowest_calls"]:
-                slowest_calls.append(
-                    {**row, "branch": slug, "attempt": attempt_dir.name}
-                )
-            for row in stats["largest_calls"]:
-                largest_calls.append(
-                    {**row, "branch": slug, "attempt": attempt_dir.name}
-                )
-            for kind_row in stats["by_kind"]:
-                kind = str(kind_row["kind"])
-                bucket = by_kind_map.setdefault(kind, _new_kind_bucket(kind))
-                bucket["count"] += int(kind_row["count"])
-                bucket["failed"] += int(kind_row["failed"])
-                bucket["total_duration_seconds"] = round(
-                    bucket["total_duration_seconds"]
-                    + float(kind_row["total_duration_seconds"]),
-                    3,
-                )
-                bucket["timed_count"] += int(kind_row["timed_count"])
-                max_dur = kind_row["max_duration_seconds"]
-                if max_dur is not None:
-                    prev_max = bucket["max_duration_seconds"]
-                    bucket["max_duration_seconds"] = (
-                        float(max_dur)
-                        if prev_max is None
-                        else max(float(prev_max), float(max_dur))
-                    )
-                bucket["total_output_chars"] += int(kind_row["total_output_chars"])
-
-        if not loaded_attempts:
-            continue
-        durations.extend(branch_durations)
-        total_tokens += branch_tokens
-        total_cost += branch_cost
-        total_estimated_tokens += branch_estimated
-        total_tool_calls += branch_tool_calls
-        total_failed += branch_failed
-        total_output_chars += branch_output_chars
-        branch_rows.append(
-            {
-                "branch": slug,
-                "attempts": loaded_attempts,
-                "duration_seconds": round(sum(branch_durations), 3)
-                if branch_durations
-                else None,
-                "tokens": branch_tokens,
-                "cost_usd": round(branch_cost, 6),
-                "estimated_tokens": branch_estimated,
-                "tool_call_count": branch_tool_calls,
-                "failed_count": branch_failed,
-                "total_output_chars": branch_output_chars,
-            }
-        )
-
-    if not transcripts:
-        if attempt is not None:
-            raise FileNotFoundError(
-                f"No transcripts found for attempt-{attempt} in branched run {run_dir}."
+    for row_tags, stats in sources:
+        dur = stats.get("duration_seconds")
+        if isinstance(dur, (int, float)) and not isinstance(dur, bool):
+            durations.append(float(dur))
+        total_tokens += int(stats["tokens"])
+        total_cost += float(stats["cost_usd"])
+        total_estimated += int(stats["estimated_tokens"])
+        total_tool_calls += int(stats["tool_call_count"])
+        total_failed += int(stats["failed_count"])
+        total_output_chars += int(stats["total_output_chars"])
+        for key, value in stats["estimated_tokens_breakdown"].items():
+            breakdown[key] += int(value)
+        for row in stats["slowest_calls"]:
+            slowest_calls.append({**row, **row_tags})
+        for row in stats["largest_calls"]:
+            largest_calls.append({**row, **row_tags})
+        for kind_row in stats["by_kind"]:
+            kind = str(kind_row["kind"])
+            bucket = by_kind_map.setdefault(kind, _new_kind_bucket(kind))
+            bucket["count"] += int(kind_row["count"])
+            bucket["failed"] += int(kind_row["failed"])
+            bucket["total_duration_seconds"] = round(
+                bucket["total_duration_seconds"]
+                + float(kind_row["total_duration_seconds"]),
+                3,
             )
-        raise FileNotFoundError(f"No branched transcripts found in {run_dir}.")
+            bucket["timed_count"] += int(kind_row["timed_count"])
+            max_dur = kind_row["max_duration_seconds"]
+            if max_dur is not None:
+                prev_max = bucket["max_duration_seconds"]
+                bucket["max_duration_seconds"] = (
+                    float(max_dur)
+                    if prev_max is None
+                    else max(float(prev_max), float(max_dur))
+                )
+            bucket["total_output_chars"] += int(kind_row["total_output_chars"])
 
     for bucket in by_kind_map.values():
         bucket["estimated_tokens"] = bucket["total_output_chars"] // 4
 
     return {
-        "run_dir": str(run_dir),
-        "transcripts": transcripts,
-        "branches": branch_rows,
         "duration_seconds": round(sum(durations), 3) if durations else None,
         "tokens": total_tokens,
         "cost_usd": round(total_cost, 6),
-        "estimated_tokens": total_estimated_tokens,
-        "estimated_tokens_breakdown": estimated_breakdown,
+        "estimated_tokens": total_estimated,
+        "estimated_tokens_breakdown": breakdown,
         "tool_call_count": total_tool_calls,
         "failed_count": total_failed,
         "total_output_chars": total_output_chars,
@@ -640,6 +738,129 @@ def compute_branched_run_stats(
         "largest_calls": sorted(
             largest_calls, key=lambda row: int(row["output_chars"]), reverse=True
         )[:top],
+    }
+
+
+def compute_attempt_stats(transcript_path: Path, *, top: int = 10) -> dict[str, Any]:
+    """Aggregate an attempt transcript with persisted prompt-check transcripts."""
+    data = load_transcript(transcript_path)
+    base = compute_transcript_stats(data, top=top)
+    attempt_dir = transcript_path.parent
+    checks = discover_attempt_checks(attempt_dir)
+    if not checks:
+        return {**base, "check_transcripts": []}
+
+    sources: list[tuple[dict[str, Any], dict[str, Any]]] = [({}, base)]
+    check_transcripts: list[str] = []
+    for check_entry in checks:
+        try:
+            check_data = load_transcript(check_entry.transcript_path)
+        except (OSError, json.JSONDecodeError, ValueError) as exc:
+            logger.debug(
+                "Skipping unreadable prompt-check transcript %s: %s",
+                check_entry.transcript_path,
+                exc,
+            )
+            continue
+        sources.append(
+            (
+                {"check": check_entry.dir_name},
+                compute_transcript_stats(check_data, top=top),
+            )
+        )
+        check_transcripts.append(
+            check_entry.transcript_path.relative_to(attempt_dir).as_posix()
+        )
+
+    if len(sources) == 1:
+        return {**base, "check_transcripts": []}
+
+    return {
+        **_aggregate_stats_sources(sources, top=top),
+        "check_transcripts": check_transcripts,
+    }
+
+
+def compute_branched_run_stats(
+    run_dir: Path, *, attempt: int | None = None, top: int = 10
+) -> dict[str, Any]:
+    """Aggregate stats across every branch session in a branched run directory."""
+    branch_slugs = discover_run_branches(run_dir)
+    if not branch_slugs:
+        raise FileNotFoundError(f"No branched transcripts found in {run_dir}.")
+
+    all_sources: list[tuple[dict[str, Any], dict[str, Any]]] = []
+    transcripts: list[str] = []
+    branch_rows: list[dict[str, Any]] = []
+
+    for slug in branch_slugs:
+        branch_dir = run_dir / slug
+        attempt_dirs = _branch_attempt_dirs(branch_dir)
+        if attempt is not None:
+            attempt_dirs = [p for p in attempt_dirs if p.name == f"attempt-{attempt}"]
+        loaded_attempts: list[str] = []
+        branch_sources: list[tuple[dict[str, Any], dict[str, Any]]] = []
+
+        for attempt_dir in attempt_dirs:
+            sources: list[tuple[Path, str | None]] = []
+            t_path = _pick_transcript_in_attempt(attempt_dir)
+            if t_path is not None:
+                sources.append((t_path, None))
+            for check_entry in discover_attempt_checks(attempt_dir):
+                sources.append((check_entry.transcript_path, check_entry.dir_name))
+
+            attempt_loaded = False
+            for src_path, check_name in sources:
+                try:
+                    data = load_transcript(src_path)
+                except (OSError, json.JSONDecodeError, ValueError) as exc:
+                    logger.debug("Skipping unreadable transcript %s: %s", src_path, exc)
+                    continue
+                stats = compute_transcript_stats(data, top=top)
+                transcripts.append(str(src_path))
+                if not attempt_loaded:
+                    loaded_attempts.append(attempt_dir.name)
+                    attempt_loaded = True
+
+                attempt_label = (
+                    attempt_dir.name
+                    if check_name is None
+                    else f"{attempt_dir.name}/{check_name}"
+                )
+                branch_sources.append(
+                    ({"branch": slug, "attempt": attempt_label}, stats)
+                )
+
+        if not loaded_attempts:
+            continue
+        all_sources.extend(branch_sources)
+        branch_stats = _aggregate_stats_sources(branch_sources, top=top)
+        branch_rows.append(
+            {
+                "branch": slug,
+                "attempts": loaded_attempts,
+                "duration_seconds": branch_stats["duration_seconds"],
+                "tokens": branch_stats["tokens"],
+                "cost_usd": branch_stats["cost_usd"],
+                "estimated_tokens": branch_stats["estimated_tokens"],
+                "tool_call_count": branch_stats["tool_call_count"],
+                "failed_count": branch_stats["failed_count"],
+                "total_output_chars": branch_stats["total_output_chars"],
+            }
+        )
+
+    if not transcripts:
+        if attempt is not None:
+            raise FileNotFoundError(
+                f"No transcripts found for attempt-{attempt} in branched run {run_dir}."
+            )
+        raise FileNotFoundError(f"No branched transcripts found in {run_dir}.")
+
+    return {
+        "run_dir": str(run_dir),
+        "transcripts": transcripts,
+        "branches": branch_rows,
+        **_aggregate_stats_sources(all_sources, top=top),
     }
 
 
