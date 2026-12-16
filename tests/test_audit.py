@@ -1053,7 +1053,7 @@ def test_copilot_permissions_matching(
         assert scope in finding.detail
     assert "COPILOT_HOME" in finding.detail
     assert "/reset-allowed-tools" in finding.recommendation
-    assert "env COPILOT_HOME=~/.copilot-factory copilot --acp" in (
+    assert "env COPILOT_HOME=/home/<user>/.copilot-factory copilot --acp" in (
         finding.recommendation
     )
     for leaked in (str(tmp_path), "pytest -q", "git status"):
@@ -1157,7 +1157,7 @@ def test_copilot_permissions_malformed_warns(
     assert "COPILOT_HOME" in finding.detail
     assert "[REDACTED]/permissions-config.json" in finding.detail
     assert str(tmp_path) not in finding.detail
-    assert "env COPILOT_HOME=~/.copilot-factory copilot --acp" in (
+    assert "env COPILOT_HOME=/home/<user>/.copilot-factory copilot --acp" in (
         finding.recommendation
     )
     assert "{not valid json" not in finding.detail

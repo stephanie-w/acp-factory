@@ -493,13 +493,13 @@ _COPILOT_PERMISSIONS_REMEDIATION = (
     "Remove the workspace's saved write/commands entries from "
     "$COPILOT_HOME/permissions-config.json (e.g. via Copilot's /reset-allowed-tools), "
     "or isolate factory runs with a dedicated COPILOT_HOME "
-    "(e.g. `env COPILOT_HOME=~/.copilot-factory copilot --acp` in "
+    "(e.g. `env COPILOT_HOME=/home/<user>/.copilot-factory copilot --acp` in "
     "`~/.acpterm/config.json`) so interactive approvals never leak into autonomous runs."
 )
 _COPILOT_INSPECTION_REMEDIATION = (
     "Inspect or remove the unreadable/malformed $COPILOT_HOME/permissions-config.json, "
     "or isolate factory runs with a dedicated COPILOT_HOME "
-    "(e.g. `env COPILOT_HOME=~/.copilot-factory copilot --acp` in "
+    "(e.g. `env COPILOT_HOME=/home/<user>/.copilot-factory copilot --acp` in "
     "`~/.acpterm/config.json`) so interactive approvals never leak into autonomous runs."
 )
 _READ_ONLY_STAGE_REMEDIATION = (
