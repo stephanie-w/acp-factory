@@ -85,3 +85,15 @@ def test_build_initial_prompt_prime_omits_report_and_verdict_boilerplate() -> No
         in prime_prompt
     )
     assert 'Plan-mode system reminders (`mode = "plan"`)' in prime_prompt
+
+
+def test_build_initial_prompt_exempts_active_skills_from_token_discipline() -> None:
+    """AC-3: mandatory non-inlined Active Skills reads are exempt from token economy."""
+    prompt = prompts.build_initial_prompt("Implement feature", [])
+    discipline = prompt.split("## Tool & Token Discipline (First Priority)", 1)[
+        1
+    ].split("\n## ", 1)[0]
+
+    assert "# Active Skills" in discipline
+    assert "not already inlined" in discipline
+    assert "templates they reference" in discipline

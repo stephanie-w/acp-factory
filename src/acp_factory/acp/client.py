@@ -64,6 +64,7 @@ _BOOLEAN_TRUE_VALUES = frozenset({"true", "1", "yes", "on"})
 _BOOLEAN_FALSE_VALUES = frozenset({"false", "0", "no", "off"})
 
 CANCEL_GRACE_SECONDS: float = 5.0
+MAX_INLINE_SKILL_CHARS: int = 16_384
 
 
 @dataclass
@@ -183,6 +184,7 @@ class FactoryACPClient:
         self.explicit_skill_paths: list[Path] = resolved.explicit_skills
         self.discovered_skill_paths: list[Path] = resolved.discovered_skills
         self.skill_paths: list[Path] = resolved.skills
+        self.inlined_skill_paths: list[Path] = []
         self._persona_injected: bool = False
 
         self.tracker = TurnEventTracker(thought_max_chars=thought_max_chars)
@@ -620,7 +622,10 @@ class FactoryACPClient:
     @staticmethod
     def _format_resource_entry(path: Path, *, kind: str) -> str:
         """Format a skill or instruction path with optional YAML frontmatter summary."""
-        meta = parse_frontmatter_summary(path)
+        try:
+            meta = parse_frontmatter_summary(path)
+        except UnicodeDecodeError:
+            meta = {}
         parts: list[str] = []
         if kind == "skill" and meta.get("name"):
             parts.append(f"**{meta['name']}**")
@@ -632,6 +637,22 @@ class FactoryACPClient:
             return f"- `{path}` — {' | '.join(parts)}"
         return f"- `{path}`"
 
+    @staticmethod
+    def _read_skill_body(path: Path) -> str:
+        """Return a skill's UTF-8 body without leading YAML frontmatter, or '' if unreadable."""
+        try:
+            text = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            return ""
+        if text.startswith("---"):
+            lines = text.splitlines()
+            if len(lines) >= 3 and lines[0].strip() == "---":
+                for idx in range(1, min(len(lines), 40)):
+                    if lines[idx].strip() == "---":
+                        text = "\n".join(lines[idx + 1 :])
+                        break
+        return text.strip()
+
     @classmethod
     def _format_skill_block(
         cls,
@@ -640,10 +661,11 @@ class FactoryACPClient:
         skills: list[Path],
         *,
         script_label: str = "Validation Script",
+        inlined_paths: list[Path] | None = None,
     ) -> str:
         """Render a Markdown skill section with frontmatter summaries, templates, and scripts."""
         lines = [heading, intro]
-        for sp in skills:
+        for index, sp in enumerate(skills):
             lines.append(cls._format_resource_entry(sp, kind="skill"))
             templates_dir = sp.parent / "templates"
             if templates_dir.is_dir():
@@ -653,6 +675,17 @@ class FactoryACPClient:
             if scripts_dir.is_dir():
                 for script in sorted(scripts_dir.glob("*.py")):
                     lines.append(f"  - {script_label}: `{script}`")
+            if inlined_paths is not None:
+                body = cls._read_skill_body(sp)
+                if body and len(body) <= MAX_INLINE_SKILL_CHARS:
+                    lines.extend(["", body])
+                    inlined_paths.append(sp)
+                    if index < len(skills) - 1:
+                        lines.append("")
+                elif len(body) > MAX_INLINE_SKILL_CHARS:
+                    lines.append(
+                        f"  - Note: body exceeds the inline size cap; read `{sp}` directly before proceeding."
+                    )
         return "\n".join(lines)
 
     def _decorate_first_turn_prompt(
@@ -663,6 +696,7 @@ class FactoryACPClient:
         discovered_skills: list[Path] | None = None,
     ) -> str:
         """Prepend persona, domain instructions, and active/workspace skill references on turn 1."""
+        self.inlined_skill_paths = []
         sections: list[str] = []
         if self.persona_text:
             sections.append(f"# Agent Persona & Role\n{self.persona_text}")
@@ -680,6 +714,7 @@ class FactoryACPClient:
                     "# Active Skills",
                     "Read and follow the instructions, templates, and validation scripts in these attached skill packages:",
                     attached_skills,
+                    inlined_paths=self.inlined_skill_paths,
                 )
             )
         if discovered_skills:
@@ -712,12 +747,6 @@ class FactoryACPClient:
 
         effective_prompt = prompt
         if not self._persona_injected:
-            for ip in self.instruction_paths:
-                if ip not in turn_resources:
-                    turn_resources.append(ip)
-            for sp in self.explicit_skill_paths:
-                if sp not in turn_resources:
-                    turn_resources.append(sp)
             if self.persona_text or self.skill_paths or self.instruction_paths:
                 effective_prompt = self._decorate_first_turn_prompt(
                     prompt,
@@ -725,6 +754,12 @@ class FactoryACPClient:
                     self.instruction_paths,
                     self.discovered_skill_paths,
                 )
+            for ip in self.instruction_paths:
+                if ip not in turn_resources:
+                    turn_resources.append(ip)
+            for sp in self.explicit_skill_paths:
+                if sp not in self.inlined_skill_paths and sp not in turn_resources:
+                    turn_resources.append(sp)
             self._persona_injected = True
 
         self.tracker.begin_turn(effective_prompt)
