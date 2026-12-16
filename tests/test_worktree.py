@@ -562,3 +562,83 @@ async def test_run_branch_review_rejects_unsafe_cli_base(
 
     with pytest.raises(ValueError, match="base_branch"):
         await run_branch_review(tmp_path, base=bad_base, offline=True)
+
+
+async def test_create_disabled_preserves_linked_worktree(tmp_path: Path) -> None:
+    """WorktreeManager.create() with enabled=False stays in the invoked linked worktree."""
+    main_root = _init_repo(tmp_path / "main")
+    linked_wt = (tmp_path / "linked-wt").resolve()
+    _git("worktree", "add", "-q", "-b", "feat/linked", str(linked_wt), cwd=main_root)
+
+    manager = WorktreeManager(linked_wt, enabled=False)
+    active_cwd = await manager.create()
+
+    assert active_cwd == linked_wt
+    assert active_cwd != main_root
+    assert manager.repo_root == main_root
+    assert manager.worktree_path is None
+
+
+async def test_run_factory_disabled_worktree_stays_in_linked_worktree(
+    tmp_path: Path,
+) -> None:
+    """run_factory() with worktree=False runs agent, prompt, and checks in the linked worktree."""
+    from acp_factory.acp.events import TurnSummary
+    from acp_factory.config import CheckConfig, FactoryConfig
+    from acp_factory.runner.orchestrator import run_factory
+
+    main_root = _init_repo(tmp_path / "main")
+    linked_wt = (tmp_path / "linked-wt").resolve()
+    _git("worktree", "add", "-q", "-b", "feat/linked", str(linked_wt), cwd=main_root)
+
+    captured_workspaces: list[Path] = []
+    captured_prompts: list[str] = []
+
+    class FakeClient:
+        def __init__(self, *, workspace: Path, **kwargs: Any) -> None:
+            captured_workspaces.append(workspace)
+            self.session_id = "ses_linked"
+            self.tracker = type("Tracker", (), {"history": []})()
+            self.discovered_skill_paths: tuple[Path, ...] = ()
+            self.explicit_skill_paths: tuple[Path, ...] = ()
+
+        async def __aenter__(self) -> FakeClient:
+            return self
+
+        async def __aexit__(self, *args: object) -> None:
+            pass
+
+        async def send_prompt(self, prompt: str, **kwargs: object) -> object:
+            captured_prompts.append(prompt)
+            return type(
+                "TurnResult",
+                (),
+                {
+                    "stop_reason": "end_turn",
+                    "summary": TurnSummary(
+                        prompt=prompt,
+                        response_text="done",
+                        thought_text="",
+                        stop_reason="end_turn",
+                        duration_seconds=0.01,
+                        tool_call_count=0,
+                    ),
+                },
+            )()
+
+    cfg = FactoryConfig(
+        task="Inspect linked worktree",
+        worktree=False,
+        runs_dir=str(tmp_path / "runs"),
+        checks=[CheckConfig(name="pwd-check", cmd="pwd")],
+    )
+
+    with patch("acp_factory.runner.orchestrator.FactoryACPClient", FakeClient):
+        outcome = await run_factory(cfg, linked_wt)
+
+    assert outcome.succeeded is True
+    assert captured_workspaces == [linked_wt]
+    assert len(captured_prompts) == 1
+    assert str(linked_wt) in captured_prompts[0]
+    assert outcome.check_history
+    assert Path(outcome.check_history[0][0].raw_output.strip()).resolve() == linked_wt

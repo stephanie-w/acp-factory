@@ -385,13 +385,13 @@ class WorktreeManager:
         return f"factory/issue-{issue_number}"
 
     async def create(self, *, base_ref: str | None = None) -> Path:
-        """Create or reuse a git worktree if enabled, or return repo_root.
+        """Create or reuse a git worktree if enabled, or return invocation_root.
 
         `base_ref` overrides the ref to branch from (default `HEAD`). Fleet runs pass
         `origin/<default-branch>` so new issue branches start from a fresh baseline.
         """
         if not self.enabled:
-            return self.repo_root
+            return self.invocation_root
 
         rc, top_level, err = await _run_git(
             self.repo_root, "rev-parse", "--show-toplevel"
