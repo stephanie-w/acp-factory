@@ -23,6 +23,7 @@ from acp_factory.audit import (
     ObservedToolCall,
     PermissionEvent,
     check_agent_static,
+    check_copilot_permissions_config,
     check_env_isolation,
     check_opencode_read_only_config,
     check_repo_compatibility,
@@ -766,6 +767,424 @@ def test_check_opencode_config_rejects_oversized_payloads(tmp_path: Path) -> Non
 
 
 # ---------------------------------------------------------------------------
+# Phase 0: Copilot permissions-config.json
+# ---------------------------------------------------------------------------
+
+
+def _write_copilot_permissions(home: Path, payload: Any) -> Path:
+    home.mkdir(parents=True, exist_ok=True)
+    config_path = home / "permissions-config.json"
+    config_path.write_text(json.dumps(payload))
+    return config_path
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        ["opencode", "acp"],
+        ["kiro-cli", "acp"],
+        ["env", "FOO=bar", "opencode", "acp"],
+        [],
+        ["env"],
+    ],
+)
+def test_copilot_permissions_ignores_non_copilot_commands(
+    tmp_path: Path, command: list[str]
+) -> None:
+    assert (
+        check_copilot_permissions_config(
+            "agent",
+            command,
+            workspace=tmp_path,
+            host_env={},
+            home_dir=tmp_path,
+        )
+        == []
+    )
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        ["copilot", "--acp"],
+        ["/usr/local/bin/copilot", "--acp"],
+        ["copilot.exe", "--acp"],
+        ["COPILOT_HOME=inline", "copilot", "--acp"],
+        ["env", "COPILOT_HOME=inline", "copilot", "--acp"],
+    ],
+)
+def test_copilot_permissions_detects_copilot_commands(
+    tmp_path: Path, command: list[str]
+) -> None:
+    findings = check_copilot_permissions_config(
+        "copilot",
+        command,
+        workspace=tmp_path,
+        host_env={},
+        home_dir=tmp_path,
+    )
+    assert len(findings) == 1
+    assert findings[0].category == "alias"
+    assert findings[0].status == "PASS"
+
+
+def test_copilot_permissions_home_precedence(tmp_path: Path) -> None:
+    workspace = tmp_path / "repo"
+    workspace.mkdir()
+    config_dir = tmp_path / "config-dir-home"
+    inline_dir = tmp_path / "inline-home"
+    host_dir = tmp_path / "host-home"
+    default_home = tmp_path / "user-home"
+    matching = {
+        "locations": {
+            str(workspace): {"tool_approvals": [{"kind": "write"}]},
+        }
+    }
+
+    # --config-dir beats inline, host, and default.
+    _write_copilot_permissions(config_dir, matching)
+    _write_copilot_permissions(inline_dir, matching)
+    _write_copilot_permissions(host_dir, matching)
+    _write_copilot_permissions(default_home / ".copilot", matching)
+    findings = check_copilot_permissions_config(
+        "copilot",
+        [
+            "env",
+            f"COPILOT_HOME={inline_dir}",
+            "copilot",
+            "--acp",
+            "--config-dir",
+            str(config_dir),
+        ],
+        workspace=workspace,
+        host_env={"COPILOT_HOME": str(host_dir)},
+        home_dir=default_home,
+    )
+    assert len(findings) == 1 and findings[0].status == "WARN"
+    assert "--config-dir" in findings[0].detail
+    assert str(tmp_path) not in findings[0].detail
+
+    # --config-dir=value is accepted, and the last non-empty value wins.
+    other_dir = tmp_path / "other-config-home"
+    findings = check_copilot_permissions_config(
+        "copilot",
+        [
+            "copilot",
+            "--acp",
+            f"--config-dir={config_dir}",
+            f"--config-dir={other_dir}",
+        ],
+        workspace=workspace,
+        host_env={"COPILOT_HOME": str(host_dir)},
+        home_dir=default_home,
+    )
+    assert len(findings) == 1 and findings[0].status == "PASS"
+
+    # Inline COPILOT_HOME beats host and default.
+    _write_copilot_permissions(config_dir, {})
+    findings = check_copilot_permissions_config(
+        "copilot",
+        ["env", f"COPILOT_HOME={inline_dir}", "copilot", "--acp"],
+        workspace=workspace,
+        host_env={"COPILOT_HOME": str(host_dir)},
+        home_dir=default_home,
+    )
+    assert len(findings) == 1 and findings[0].status == "WARN"
+    assert "COPILOT_HOME (command)" in findings[0].detail
+
+    # Host COPILOT_HOME applies when no inline/config-dir override exists.
+    findings = check_copilot_permissions_config(
+        "copilot",
+        ["copilot", "--acp"],
+        workspace=workspace,
+        host_env={"COPILOT_HOME": str(host_dir)},
+        home_dir=default_home,
+    )
+    assert len(findings) == 1 and findings[0].status == "WARN"
+    assert "COPILOT_HOME (env)" in findings[0].detail
+
+    # env -i, env -u, and strip_env suppress host COPILOT_HOME.
+    for command, strip_env in [
+        (["env", "-i", "copilot", "--acp"], ()),
+        (["env", "--ignore-environment", "copilot", "--acp"], ()),
+        (["env", "-u", "COPILOT_HOME", "copilot", "--acp"], ()),
+        (["env", "--unset", "COPILOT_HOME", "copilot", "--acp"], ()),
+        (["env", "--unset=COPILOT_HOME", "copilot", "--acp"], ()),
+        (["copilot", "--acp"], ("COPILOT_HOME",)),
+    ]:
+        findings = check_copilot_permissions_config(
+            "copilot",
+            command,
+            workspace=workspace,
+            host_env={"COPILOT_HOME": str(host_dir)},
+            strip_env=strip_env,
+            home_dir=default_home,
+        )
+        assert len(findings) == 1, command
+        # default_home/.copilot also matches here, so verify the source label.
+        assert "COPILOT_HOME (env)" not in findings[0].detail, command
+
+    # Default ~/.copilot fallback works when host state is absent.
+    findings = check_copilot_permissions_config(
+        "copilot",
+        ["copilot", "--acp"],
+        workspace=workspace,
+        host_env={},
+        home_dir=default_home,
+    )
+    assert len(findings) == 1 and findings[0].status == "WARN"
+    assert "~/.copilot/permissions-config.json" in findings[0].detail
+    assert str(tmp_path) not in findings[0].detail
+
+    # Relative --config-dir resolves against the workspace.
+    relative_home = workspace / "relative-copilot"
+    _write_copilot_permissions(relative_home, matching)
+    findings = check_copilot_permissions_config(
+        "copilot",
+        ["copilot", "--acp", "--config-dir", "./relative-copilot"],
+        workspace=workspace,
+        host_env={},
+        home_dir=default_home,
+    )
+    assert len(findings) == 1 and findings[0].status == "WARN"
+    assert "--config-dir" in findings[0].detail
+    assert str(workspace) not in findings[0].detail
+
+
+@pytest.mark.parametrize(
+    ("payload", "expected_scopes", "expected_categories"),
+    [
+        (
+            {
+                "locations": {
+                    "{workspace}": {"tool_approvals": [{"kind": "write"}]},
+                }
+            },
+            ("workspace",),
+            ("write",),
+        ),
+        (
+            {
+                "locations": {
+                    "{workspace}": {
+                        "tool_approvals": [
+                            {"kind": "commands", "commandIdentifiers": ["pytest -q"]}
+                        ]
+                    },
+                }
+            },
+            ("workspace",),
+            ("commands",),
+        ),
+        (
+            {
+                "locations": {
+                    "{repo_root}": {
+                        "tool_approvals": [
+                            {"kind": "write"},
+                            {"kind": "commands", "commandIdentifiers": ["git status"]},
+                        ]
+                    },
+                }
+            },
+            ("ancestor directory",),
+            ("commands", "write"),
+        ),
+        (
+            {
+                "locations": {
+                    "*": {"tool_approvals": [{"kind": "Write"}, "COMMANDS"]},
+                }
+            },
+            ("global",),
+            ("commands", "write"),
+        ),
+        (
+            {
+                "global": {"write": True, "commands": ["pytest"]},
+            },
+            ("global",),
+            ("commands", "write"),
+        ),
+        (
+            {
+                "tool_approvals": [{"kind": "commands"}],
+            },
+            ("global",),
+            ("commands",),
+        ),
+    ],
+)
+def test_copilot_permissions_matching(
+    tmp_path: Path,
+    payload: dict[str, Any],
+    expected_scopes: tuple[str, ...],
+    expected_categories: tuple[str, ...],
+) -> None:
+    repo_root = tmp_path / "main-repo"
+    workspace = repo_root / ".worktrees" / "issue-216"
+    workspace.mkdir(parents=True)
+    copilot_home = tmp_path / "copilot-home"
+    raw = (
+        json.dumps(payload)
+        .replace("{workspace}", str(workspace))
+        .replace("{repo_root}", str(repo_root))
+    )
+    copilot_home.mkdir(parents=True)
+    (copilot_home / "permissions-config.json").write_text(raw)
+
+    findings = check_copilot_permissions_config(
+        "copilot",
+        ["env", f"COPILOT_HOME={copilot_home}", "copilot", "--acp"],
+        workspace=workspace,
+        host_env={},
+        home_dir=tmp_path,
+    )
+    assert len(findings) == 1
+    finding = findings[0]
+    assert finding.category == "alias"
+    assert finding.status == "WARN"
+    assert "copilot" in finding.title
+    for category in expected_categories:
+        assert category in finding.title
+    if len(expected_categories) == 2:
+        assert "commands, write" in finding.title
+    for scope in expected_scopes:
+        assert scope in finding.detail
+    assert "COPILOT_HOME" in finding.detail
+    assert "/reset-allowed-tools" in finding.recommendation
+    assert "env COPILOT_HOME=~/.copilot-factory copilot --acp" in (
+        finding.recommendation
+    )
+    for leaked in (str(tmp_path), "pytest -q", "git status"):
+        assert leaked not in finding.title
+        assert leaked not in finding.detail
+        assert leaked not in finding.recommendation
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"locations": {}},
+        {"locations": {"{workspace}": {"tool_approvals": [{"kind": "read"}]}}},
+        {
+            "locations": {
+                "{workspace}": {
+                    "tool_approvals": [{"kind": "commands", "commandIdentifiers": []}]
+                }
+            }
+        },
+        {
+            "locations": {
+                "{workspace}": {
+                    "tool_approvals": [{"kind": "commands", "commandIdentifiers": [""]}]
+                }
+            }
+        },
+        {"locations": {"{workspace}/child-dir": {"write": True}}},
+        {"write": False, "commands": []},
+    ],
+)
+def test_copilot_permissions_clean(tmp_path: Path, payload: dict[str, Any]) -> None:
+    workspace = tmp_path / "repo"
+    workspace.mkdir()
+    copilot_home = tmp_path / "copilot-home"
+    raw = json.dumps(payload).replace("{workspace}", str(workspace))
+    copilot_home.mkdir()
+    (copilot_home / "permissions-config.json").write_text(raw)
+
+    findings = check_copilot_permissions_config(
+        "copilot",
+        ["env", f"COPILOT_HOME={copilot_home}", "copilot", "--acp"],
+        workspace=workspace,
+        host_env={},
+        home_dir=tmp_path,
+    )
+    assert len(findings) == 1
+    assert findings[0].category == "alias"
+    assert findings[0].status == "PASS"
+    assert "No saved Copilot write/commands approvals" in findings[0].title
+    assert "[REDACTED]/permissions-config.json" in findings[0].detail
+
+
+def test_copilot_permissions_clean_missing_file(tmp_path: Path) -> None:
+    findings = check_copilot_permissions_config(
+        "copilot",
+        ["copilot", "--acp"],
+        workspace=tmp_path,
+        host_env={},
+        home_dir=tmp_path,
+    )
+    assert len(findings) == 1
+    assert findings[0].category == "alias"
+    assert findings[0].status == "PASS"
+    assert "No saved Copilot write/commands approvals" in findings[0].title
+    assert "~/.copilot/permissions-config.json" in findings[0].detail
+    assert str(tmp_path) not in findings[0].detail
+
+
+@pytest.mark.parametrize(
+    ("raw_bytes", "expected_detail"),
+    [
+        (b"{not valid json", "invalid JSON"),
+        (b"[]", "not an object"),
+        (b'"commands"', "not an object"),
+        (b"null", "not an object"),
+        (b"\xff\xfe\x00", "UTF-8"),
+        (b"x" * (1024 * 1024 + 1), "limit"),
+    ],
+)
+def test_copilot_permissions_malformed_warns(
+    tmp_path: Path, raw_bytes: bytes, expected_detail: str
+) -> None:
+    copilot_home = tmp_path / "private-host-dir" / "copilot-home"
+    copilot_home.mkdir(parents=True)
+    (copilot_home / "permissions-config.json").write_bytes(raw_bytes)
+
+    findings = check_copilot_permissions_config(
+        "copilot",
+        ["env", f"COPILOT_HOME={copilot_home}", "copilot", "--acp"],
+        workspace=tmp_path,
+        host_env={},
+        home_dir=tmp_path,
+    )
+    assert len(findings) == 1
+    finding = findings[0]
+    assert finding.category == "alias"
+    assert finding.status == "WARN"
+    assert "could not" in finding.title.lower()
+    assert expected_detail in finding.detail
+    assert "COPILOT_HOME" in finding.detail
+    assert "[REDACTED]/permissions-config.json" in finding.detail
+    assert str(tmp_path) not in finding.detail
+    assert "env COPILOT_HOME=~/.copilot-factory copilot --acp" in (
+        finding.recommendation
+    )
+    assert "{not valid json" not in finding.detail
+
+
+def test_copilot_permissions_malformed_unreadable_warns(tmp_path: Path) -> None:
+    copilot_home = tmp_path / "copilot-home"
+    copilot_home.mkdir()
+    # A directory at the config path raises OSError on read.
+    (copilot_home / "permissions-config.json").mkdir()
+
+    findings = check_copilot_permissions_config(
+        "copilot",
+        ["env", f"COPILOT_HOME={copilot_home}", "copilot", "--acp"],
+        workspace=tmp_path,
+        host_env={},
+        home_dir=tmp_path,
+    )
+    assert len(findings) == 1
+    finding = findings[0]
+    assert finding.category == "alias"
+    assert finding.status == "WARN"
+    assert "unreadable" in finding.detail.lower()
+    assert str(tmp_path) not in finding.detail
+
+
+# ---------------------------------------------------------------------------
 # Spawn Seam & End-to-End run_audit with Fake Spawner
 # ---------------------------------------------------------------------------
 
@@ -1068,6 +1487,45 @@ async def test_run_audit_static_opencode_config_warns(tmp_path: Path) -> None:
     assert "fake" in warnings[0].title
     assert "review" in warnings[0].title
     assert not report.has_failures
+
+
+@pytest.mark.asyncio
+async def test_run_audit_copilot_permissions_warns_in_phase0(
+    tmp_path: Path,
+) -> None:
+    copilot_home = tmp_path / "copilot-home"
+    _write_copilot_permissions(
+        copilot_home,
+        {"locations": {str(tmp_path): {"tool_approvals": [{"kind": "write"}]}}},
+    )
+    _write_factory_config(
+        tmp_path,
+        '[stages.review]\nagent = "fake"\nread_only = true\n',
+        agent_command=["env", f"COPILOT_HOME={copilot_home}", "copilot", "--acp"],
+    )
+
+    report = await run_audit(
+        tmp_path, live=False, spawner=cast(Any, _FakeStageSpawner())
+    )
+    warnings = [
+        f
+        for f in report.findings
+        if f.category == "alias"
+        and f.status == "WARN"
+        and "Copilot" in f.title
+        and "permissions-config.json" in f.detail
+    ]
+    assert len(warnings) == 1
+    assert str(tmp_path) not in warnings[0].detail
+    payload = report.to_dict()
+    serialized = json.dumps(payload)
+    assert "permissions-config.json" in serialized
+    json_findings = [
+        f
+        for f in payload["findings"]
+        if f["category"] == "alias" and f["status"] == "WARN"
+    ]
+    assert any("permissions-config.json" in f["detail"] for f in json_findings)
 
 
 # ---------------------------------------------------------------------------
