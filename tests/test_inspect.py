@@ -1860,14 +1860,32 @@ def test_compute_attempt_stats_skips_unreadable_check(tmp_path: Path) -> None:
     assert stats["tool_call_count"] == 3
 
 
+def test_compute_attempt_stats_all_unreadable_checks_reports_empty_list(
+    tmp_path: Path,
+) -> None:
+    """AC-3: a consistent check list is returned when every check is unreadable."""
+    run_dir = _write_check_run(tmp_path)
+    check_path = run_dir / "attempt-1" / "check-2-code-review" / "transcript.json"
+    check_path.write_text("{not json", encoding="utf-8")
+
+    stats = compute_attempt_stats(run_dir / "attempt-1" / "transcript.json")
+
+    assert stats["check_transcripts"] == []
+    assert stats["tool_call_count"] == 1
+    assert stats["tokens"] == 100
+
+
 def test_compute_attempt_stats_without_checks_matches_direct_stats(
     tmp_path: Path,
 ) -> None:
-    """AC-3: no persisted checks preserves the exact single-transcript result."""
+    """AC-3: no persisted checks preserves stats and reports an empty check list."""
     main_path = _write_sample_run(tmp_path)
     data = json.loads(main_path.read_text(encoding="utf-8"))
 
-    assert compute_attempt_stats(main_path) == compute_transcript_stats(data)
+    assert compute_attempt_stats(main_path) == {
+        **compute_transcript_stats(data),
+        "check_transcripts": [],
+    }
 
 
 def test_cli_stats_single_run_includes_prompt_checks(tmp_path: Path) -> None:

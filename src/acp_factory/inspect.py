@@ -658,37 +658,16 @@ def compute_transcript_stats(data: dict[str, Any], *, top: int = 10) -> dict[str
     }
 
 
-def compute_attempt_stats(transcript_path: Path, *, top: int = 10) -> dict[str, Any]:
-    """Aggregate an attempt transcript with persisted prompt-check transcripts."""
-    data = load_transcript(transcript_path)
-    base = compute_transcript_stats(data, top=top)
-    attempt_dir = transcript_path.parent
-    checks = discover_attempt_checks(attempt_dir)
-    if not checks:
-        return base
+def _aggregate_stats_sources(
+    sources: list[tuple[dict[str, Any], dict[str, Any]]],
+    *,
+    top: int = 10,
+) -> dict[str, Any]:
+    """Fold per-transcript stats dicts into combined totals and call rankings.
 
-    sources: list[tuple[str | None, dict[str, Any]]] = [(None, base)]
-    check_transcripts: list[str] = []
-    for check_entry in checks:
-        try:
-            check_data = load_transcript(check_entry.transcript_path)
-        except (OSError, json.JSONDecodeError, ValueError) as exc:
-            logger.debug(
-                "Skipping unreadable prompt-check transcript %s: %s",
-                check_entry.transcript_path,
-                exc,
-            )
-            continue
-        sources.append(
-            (check_entry.dir_name, compute_transcript_stats(check_data, top=top))
-        )
-        check_transcripts.append(
-            check_entry.transcript_path.relative_to(attempt_dir).as_posix()
-        )
-
-    if len(sources) == 1:
-        return {**base, "check_transcripts": []}
-
+    Each source pairs row tags applied to its call rows with the stats dict
+    returned by `compute_transcript_stats`.
+    """
     durations: list[float] = []
     total_tokens = 0
     total_cost = 0.0
@@ -701,7 +680,7 @@ def compute_attempt_stats(transcript_path: Path, *, top: int = 10) -> dict[str, 
     slowest_calls: list[dict[str, Any]] = []
     largest_calls: list[dict[str, Any]] = []
 
-    for check_name, stats in sources:
+    for row_tags, stats in sources:
         dur = stats.get("duration_seconds")
         if isinstance(dur, (int, float)) and not isinstance(dur, bool):
             durations.append(float(dur))
@@ -714,15 +693,9 @@ def compute_attempt_stats(transcript_path: Path, *, top: int = 10) -> dict[str, 
         for key, value in stats["estimated_tokens_breakdown"].items():
             breakdown[key] += int(value)
         for row in stats["slowest_calls"]:
-            tagged = {**row}
-            if check_name is not None:
-                tagged["check"] = check_name
-            slowest_calls.append(tagged)
+            slowest_calls.append({**row, **row_tags})
         for row in stats["largest_calls"]:
-            tagged = {**row}
-            if check_name is not None:
-                tagged["check"] = check_name
-            largest_calls.append(tagged)
+            largest_calls.append({**row, **row_tags})
         for kind_row in stats["by_kind"]:
             kind = str(kind_row["kind"])
             bucket = by_kind_map.setdefault(kind, _new_kind_bucket(kind))
@@ -765,6 +738,45 @@ def compute_attempt_stats(transcript_path: Path, *, top: int = 10) -> dict[str, 
         "largest_calls": sorted(
             largest_calls, key=lambda row: int(row["output_chars"]), reverse=True
         )[:top],
+    }
+
+
+def compute_attempt_stats(transcript_path: Path, *, top: int = 10) -> dict[str, Any]:
+    """Aggregate an attempt transcript with persisted prompt-check transcripts."""
+    data = load_transcript(transcript_path)
+    base = compute_transcript_stats(data, top=top)
+    attempt_dir = transcript_path.parent
+    checks = discover_attempt_checks(attempt_dir)
+    if not checks:
+        return {**base, "check_transcripts": []}
+
+    sources: list[tuple[dict[str, Any], dict[str, Any]]] = [({}, base)]
+    check_transcripts: list[str] = []
+    for check_entry in checks:
+        try:
+            check_data = load_transcript(check_entry.transcript_path)
+        except (OSError, json.JSONDecodeError, ValueError) as exc:
+            logger.debug(
+                "Skipping unreadable prompt-check transcript %s: %s",
+                check_entry.transcript_path,
+                exc,
+            )
+            continue
+        sources.append(
+            (
+                {"check": check_entry.dir_name},
+                compute_transcript_stats(check_data, top=top),
+            )
+        )
+        check_transcripts.append(
+            check_entry.transcript_path.relative_to(attempt_dir).as_posix()
+        )
+
+    if len(sources) == 1:
+        return {**base, "check_transcripts": []}
+
+    return {
+        **_aggregate_stats_sources(sources, top=top),
         "check_transcripts": check_transcripts,
     }
 
@@ -777,17 +789,7 @@ def compute_branched_run_stats(
     if not branch_slugs:
         raise FileNotFoundError(f"No branched transcripts found in {run_dir}.")
 
-    durations: list[float] = []
-    total_tokens = 0
-    total_cost = 0.0
-    total_estimated_tokens = 0
-    total_tool_calls = 0
-    total_failed = 0
-    total_output_chars = 0
-    estimated_breakdown = {"prompt": 0, "thought": 0, "response": 0, "tool_output": 0}
-    by_kind_map: dict[str, dict[str, Any]] = {}
-    slowest_calls: list[dict[str, Any]] = []
-    largest_calls: list[dict[str, Any]] = []
+    all_sources: list[tuple[dict[str, Any], dict[str, Any]]] = []
     transcripts: list[str] = []
     branch_rows: list[dict[str, Any]] = []
 
@@ -796,14 +798,8 @@ def compute_branched_run_stats(
         attempt_dirs = _branch_attempt_dirs(branch_dir)
         if attempt is not None:
             attempt_dirs = [p for p in attempt_dirs if p.name == f"attempt-{attempt}"]
-        branch_durations: list[float] = []
-        branch_tokens = 0
-        branch_cost = 0.0
-        branch_estimated = 0
-        branch_tool_calls = 0
-        branch_failed = 0
-        branch_output_chars = 0
         loaded_attempts: list[str] = []
+        branch_sources: list[tuple[dict[str, Any], dict[str, Any]]] = []
 
         for attempt_dir in attempt_dirs:
             sources: list[tuple[Path, str | None]] = []
@@ -826,74 +822,30 @@ def compute_branched_run_stats(
                     loaded_attempts.append(attempt_dir.name)
                     attempt_loaded = True
 
-                dur = stats["duration_seconds"]
-                if isinstance(dur, (int, float)) and not isinstance(dur, bool):
-                    branch_durations.append(float(dur))
-                branch_tokens += int(stats["tokens"])
-                branch_cost += float(stats["cost_usd"])
-                branch_estimated += int(stats["estimated_tokens"])
-                branch_tool_calls += int(stats["tool_call_count"])
-                branch_failed += int(stats["failed_count"])
-                branch_output_chars += int(stats["total_output_chars"])
-
-                for key, value in stats["estimated_tokens_breakdown"].items():
-                    estimated_breakdown[key] += int(value)
                 attempt_label = (
                     attempt_dir.name
                     if check_name is None
                     else f"{attempt_dir.name}/{check_name}"
                 )
-                for row in stats["slowest_calls"]:
-                    slowest_calls.append(
-                        {**row, "branch": slug, "attempt": attempt_label}
-                    )
-                for row in stats["largest_calls"]:
-                    largest_calls.append(
-                        {**row, "branch": slug, "attempt": attempt_label}
-                    )
-                for kind_row in stats["by_kind"]:
-                    kind = str(kind_row["kind"])
-                    bucket = by_kind_map.setdefault(kind, _new_kind_bucket(kind))
-                    bucket["count"] += int(kind_row["count"])
-                    bucket["failed"] += int(kind_row["failed"])
-                    bucket["total_duration_seconds"] = round(
-                        bucket["total_duration_seconds"]
-                        + float(kind_row["total_duration_seconds"]),
-                        3,
-                    )
-                    bucket["timed_count"] += int(kind_row["timed_count"])
-                    max_dur = kind_row["max_duration_seconds"]
-                    if max_dur is not None:
-                        prev_max = bucket["max_duration_seconds"]
-                        bucket["max_duration_seconds"] = (
-                            float(max_dur)
-                            if prev_max is None
-                            else max(float(prev_max), float(max_dur))
-                        )
-                    bucket["total_output_chars"] += int(kind_row["total_output_chars"])
+                branch_sources.append(
+                    ({"branch": slug, "attempt": attempt_label}, stats)
+                )
 
         if not loaded_attempts:
             continue
-        durations.extend(branch_durations)
-        total_tokens += branch_tokens
-        total_cost += branch_cost
-        total_estimated_tokens += branch_estimated
-        total_tool_calls += branch_tool_calls
-        total_failed += branch_failed
-        total_output_chars += branch_output_chars
+        all_sources.extend(branch_sources)
+        branch_stats = _aggregate_stats_sources(branch_sources, top=top)
         branch_rows.append(
             {
                 "branch": slug,
                 "attempts": loaded_attempts,
-                "duration_seconds": round(sum(branch_durations), 3)
-                if branch_durations
-                else None,
-                "tokens": branch_tokens,
-                "cost_usd": round(branch_cost, 6),
-                "estimated_tokens": branch_estimated,
-                "tool_call_count": branch_tool_calls,
-                "failed_count": branch_failed,
-                "total_output_chars": branch_output_chars,
+                "duration_seconds": branch_stats["duration_seconds"],
+                "tokens": branch_stats["tokens"],
+                "cost_usd": branch_stats["cost_usd"],
+                "estimated_tokens": branch_stats["estimated_tokens"],
+                "tool_call_count": branch_stats["tool_call_count"],
+                "failed_count": branch_stats["failed_count"],
+                "total_output_chars": branch_stats["total_output_chars"],
             }
         )
 
@@ -904,30 +856,11 @@ def compute_branched_run_stats(
             )
         raise FileNotFoundError(f"No branched transcripts found in {run_dir}.")
 
-    for bucket in by_kind_map.values():
-        bucket["estimated_tokens"] = bucket["total_output_chars"] // 4
-
     return {
         "run_dir": str(run_dir),
         "transcripts": transcripts,
         "branches": branch_rows,
-        "duration_seconds": round(sum(durations), 3) if durations else None,
-        "tokens": total_tokens,
-        "cost_usd": round(total_cost, 6),
-        "estimated_tokens": total_estimated_tokens,
-        "estimated_tokens_breakdown": estimated_breakdown,
-        "tool_call_count": total_tool_calls,
-        "failed_count": total_failed,
-        "total_output_chars": total_output_chars,
-        "by_kind": sorted(by_kind_map.values(), key=lambda x: x["count"], reverse=True),
-        "slowest_calls": sorted(
-            (row for row in slowest_calls if row["duration_seconds"] is not None),
-            key=lambda row: float(row["duration_seconds"]),
-            reverse=True,
-        )[:top],
-        "largest_calls": sorted(
-            largest_calls, key=lambda row: int(row["output_chars"]), reverse=True
-        )[:top],
+        **_aggregate_stats_sources(all_sources, top=top),
     }
 
 
