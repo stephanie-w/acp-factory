@@ -1541,6 +1541,11 @@ async def run_factory(
                         failure_reason,
                         interrupted_run_dir,
                     )
+                    if not ui.quiet:
+                        ui.console.print(
+                            f"\n[yellow]Interrupted — partial artifacts saved to "
+                            f"{interrupted_run_dir}[/yellow]"
+                        )
         else:
             head_sha = await _capture_head_sha(active_cwd)
             spill_tmp_dir.cleanup()

@@ -566,6 +566,11 @@ def issue_cmd(
                 strict_denials=strict_denials,
             )
         )
+    except KeyboardInterrupt as exc:
+        console.print(
+            "\n[yellow]Interrupted by user (SIGINT). Child processes cleaned up.[/yellow]"
+        )
+        raise typer.Exit(code=130) from exc
     except GitSyncError as exc:
         console.print(f"[bold red]Git Sync Error:[/bold red] {exc}")
         raise typer.Exit(code=1) from exc
@@ -676,6 +681,11 @@ def review_cmd(
                 offline=offline,
             )
         )
+    except KeyboardInterrupt as exc:
+        console.print(
+            "\n[yellow]Interrupted by user (SIGINT). Child processes cleaned up.[/yellow]"
+        )
+        raise typer.Exit(code=130) from exc
     except GitSyncError as exc:
         console.print(f"[bold red]Git Sync Error:[/bold red] {exc}")
         raise typer.Exit(code=1) from exc
@@ -921,6 +931,11 @@ def next_cmd(
 
     try:
         rc = asyncio.run(_run_next())
+    except KeyboardInterrupt as exc:
+        console.print(
+            "\n[yellow]Interrupted by user (SIGINT). Child processes cleaned up.[/yellow]"
+        )
+        raise typer.Exit(code=130) from exc
     except GitSyncError as exc:
         console.print(f"[bold red]Git Sync Error:[/bold red] {exc}")
         raise typer.Exit(code=1) from exc

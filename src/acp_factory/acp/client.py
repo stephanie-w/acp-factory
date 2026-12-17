@@ -64,6 +64,8 @@ _BOOLEAN_TRUE_VALUES = frozenset({"true", "1", "yes", "on"})
 _BOOLEAN_FALSE_VALUES = frozenset({"false", "0", "no", "off"})
 
 CANCEL_GRACE_SECONDS: float = 5.0
+STOP_RPC_TIMEOUT_SECONDS: float = 2.0
+STOP_TERMINATE_TIMEOUT_SECONDS: float = 5.0
 MAX_INLINE_SKILL_CHARS: int = 16_384
 
 
@@ -933,17 +935,32 @@ class FactoryACPClient:
         except (asyncio.CancelledError, Exception):
             return "cancelled"
 
-    async def stop(self) -> None:
-        """Close and delete the ACP session, then terminate the agent subprocess."""
+    async def stop(self, *, fast: bool = False) -> None:
+        """Close and delete the ACP session, then terminate the agent subprocess.
+
+        When ``fast`` is True (e.g. unwinding from ``CancelledError`` or
+        ``KeyboardInterrupt``), skip graceful session RPCs that would block on
+        a busy or dying agent and terminate the subprocess directly.
+        """
         if self._agent is not None:
-            with contextlib.suppress(Exception):
-                await self._agent.close_session()
-            # Agents without session/delete advertise no capability and no-op here,
-            # so unsupported backends keep tearing down cleanly.
-            with contextlib.suppress(Exception):
-                await self._agent.delete_session()
-            with contextlib.suppress(Exception):
-                await self._agent.stop()
+            if not fast:
+                with contextlib.suppress(Exception, asyncio.CancelledError):
+                    await asyncio.wait_for(
+                        self._agent.close_session(),
+                        timeout=STOP_RPC_TIMEOUT_SECONDS,
+                    )
+                # Agents without session/delete advertise no capability and no-op here,
+                # so unsupported backends keep tearing down cleanly.
+                with contextlib.suppress(Exception, asyncio.CancelledError):
+                    await asyncio.wait_for(
+                        self._agent.delete_session(),
+                        timeout=STOP_RPC_TIMEOUT_SECONDS,
+                    )
+            with contextlib.suppress(Exception, asyncio.CancelledError):
+                await asyncio.wait_for(
+                    self._agent.stop(),
+                    timeout=STOP_TERMINATE_TIMEOUT_SECONDS,
+                )
             self._agent = None
 
     async def __aenter__(self) -> FactoryACPClient:
@@ -956,4 +973,7 @@ class FactoryACPClient:
         exc: BaseException | None,
         tb: TracebackType | None,
     ) -> None:
-        await self.stop()
+        fast = exc_type is not None and issubclass(
+            exc_type, (asyncio.CancelledError, KeyboardInterrupt)
+        )
+        await self.stop(fast=fast)

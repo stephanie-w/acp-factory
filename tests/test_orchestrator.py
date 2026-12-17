@@ -1337,3 +1337,33 @@ async def test_run_factory_branched_persists_partial_artifacts_on_cancel(
     assert run_meta["branches"][0]["name"] == "branch-1"
     assert run_meta["branches"][0]["succeeded"] is False
     assert (latest / "branch-1" / "attempt-1" / "transcript.md").is_file()
+
+
+async def test_client_aexit_skips_hanging_close_session_on_cancel(
+    tmp_path: Path,
+) -> None:
+    """Cancellation teardown skips close_session/delete_session and stops the subprocess."""
+    from acp_factory.acp.client import FactoryACPClient
+
+    client = FactoryACPClient(tmp_path, AgentConfig(name="copilot"), silent=True)
+    events: list[str] = []
+
+    class _HangingCloseAgent:
+        async def close_session(self) -> None:
+            events.append("close_session")
+            await asyncio.Event().wait()
+
+        async def delete_session(self) -> None:
+            events.append("delete_session")
+            await asyncio.Event().wait()
+
+        async def stop(self) -> None:
+            events.append("stop")
+
+    client._agent = cast(Any, _HangingCloseAgent())
+    await asyncio.wait_for(
+        client.__aexit__(asyncio.CancelledError, asyncio.CancelledError(), None),
+        timeout=1.0,
+    )
+    assert events == ["stop"]
+    assert client._agent is None
