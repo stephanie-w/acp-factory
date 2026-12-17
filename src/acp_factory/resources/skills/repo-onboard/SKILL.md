@@ -42,7 +42,7 @@ If `.factory/config.toml` does not exist, initialize it with `acp-factory init` 
 2. **`[stages.build].pre` & `[stages.refactor-apply].pre`:** Wire the repo's fast, deterministic dependency-sync and baseline lint/typecheck commands (e.g., `uv sync --frozen` + `ruff` + `ty`, or `pnpm install --frozen-lockfile` + `pnpm typecheck`, or `cargo check`).
 3. **`[checks.lint]` & `[checks.test]`:** Match the repo's fast test/lint commands (prefer targeted or fast test subsets for quick retry loops).
 4. **Validator checks (`validate-triage`, `validate-spec`, `validate-refactor-plan`, `validate-review`):** Keep the bundled `$FACTORY_SKILLS_DIR/.../scripts/validate_*.py` commands using `python3` or `uv run` depending on the host's Python setup.
-5. **Agent & stage posture:** Match `session/fork` (branched vs. unbranched `[stages.review]`), `read_only`, `mode`, `thought_level`, and `[budget]` to the audited agent capabilities.
+5. **Agent & stage posture:** Match `session/fork` (branched vs. unbranched `[stages.review]`), `read_only`, `mode`, `thought_level`, and `[budget]` to the audited agent capabilities (use `acpterm -a <agent> models list` / `modes list` to inspect valid IDs). Ensure host `~/.acpterm/config.json` aliases use recommended isolation flags without permission bypasses (e.g. `copilot --acp --excluded-tools skill task glob --no-ask-user` with a dedicated `COPILOT_HOME`, or `kiro-cli acp --workspace-trust untrusted`).
 
 ### Step 4: Verify Deterministically (0 Tokens)
 Run both pre-checks and standalone shell checks inside `acp-factory`'s real isolated environment (`build_workspace_env`):
