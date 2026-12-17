@@ -316,6 +316,7 @@ def test_client_lazy_loads_frontmatter_summaries_and_resources(tmp_path: Path) -
     )
     assert "# Domain & Policy Instructions" in decorated
     assert "# Active Skills" in decorated
+    assert "do NOT invoke a built-in skill-loader tool" in decorated
     assert "# Available Workspace Skills" in decorated
     # Explicit active skill body is inlined without its YAML frontmatter block.
     assert "# TDD Builder & Implementation Quality Skill" in decorated
@@ -552,6 +553,8 @@ def test_skill_backed_prompts_slim_and_preserve_stage_boundaries(
     assert "templates/" not in text
     assert "STATUS:" not in text
     assert "# Active Skills" in text
+    assert not text.lstrip().startswith("Execute the ")
+    assert f"Execute the `{skill_name}` skill" not in text
 
     if prompt_name != "retro.md":
         assert "Do NOT read `.factory/runs/`" in text

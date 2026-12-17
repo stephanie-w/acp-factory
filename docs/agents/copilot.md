@@ -24,10 +24,16 @@ The **recommended** setup (see [ADR-0002](../adr/0002-no-userspace-read-only-she
 {
   "default_agent": "copilot",
   "agents": {
-    "copilot": "copilot --acp"
+    "copilot": "copilot --acp --excluded-tools skill task --no-ask-user"
   }
 }
 ```
+
+> [!TIP]
+> **Why `--excluded-tools skill task --no-ask-user`?** (Verified on Copilot CLI `1.0.128`.)
+> - **`skill`**: `acp-factory` already inlines each stage's `SKILL.md` under `# Active Skills`. Leaving Copilot's built-in `skill` tool enabled lets the model try to load skills from Copilot's own directories (failing or loading a stale copy instead of the factory-resolved skill).
+> - **`task`**: Copilot's built-in subagents (`explore`, `code-review`, `task`, etc.) run under Copilot's own system prompt and lose `acp-factory`'s stage persona, inlined `# Active Skills`, model pinning, and validator output format.
+> - **`--no-ask-user`**: Disables interactive question-form prompts during autonomous factory runs.
 
 > [!CAUTION]
 > **Do NOT add `--allow-tool 'shell'` or `--allow-tool 'write'` to the `copilot` entry.**
@@ -43,7 +49,7 @@ The **recommended** setup (see [ADR-0002](../adr/0002-no-userspace-read-only-she
 > ```json
 > {
 >   "agents": {
->     "copilot": "env COPILOT_HOME=/home/<user>/.copilot-factory copilot --acp"
+>     "copilot": "env COPILOT_HOME=/home/<user>/.copilot-factory copilot --acp --excluded-tools skill task --no-ask-user"
 >   }
 > }
 > ```

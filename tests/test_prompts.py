@@ -97,3 +97,15 @@ def test_build_initial_prompt_exempts_active_skills_from_token_discipline() -> N
     assert "# Active Skills" in discipline
     assert "not already inlined" in discipline
     assert "templates they reference" in discipline
+
+
+def test_build_initial_prompt_forbids_skill_tool_and_subagent_delegation() -> None:
+    """Autonomous prompts must prohibit built-in skill loaders and subagent delegation."""
+    prompt = prompts.build_initial_prompt("Review diff", [], report_only=True)
+    exec_mode = prompt.split("## Execution Mode: Autonomous & Non-Interactive", 1)[
+        1
+    ].split("\n## ", 1)[0]
+
+    assert "built-in `skill` loader tool" in exec_mode
+    assert "built-in subagents" in exec_mode
+    assert "`task` tool" in exec_mode

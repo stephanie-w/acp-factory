@@ -61,6 +61,7 @@ def build_initial_prompt(
         "- You are executing autonomously in an automated orchestrator with NO human in the loop to answer questions, approve plans, or confirm decisions.",
         "- Do NOT pause to ask clarifying questions, request approval, or propose a strategy and wait for confirmation.",
         "- If repository instructions (such as `AGENTS.md` or `CLAUDE.md`) or built-in agent Plan-mode system reminders (`mode = \"plan\"`) specify an interactive confirmation workflow (e.g. 'wait for user approval before proceeding' or 'present a plan for approval'), that waiting requirement is strictly superseded: proceed directly to execute and verify the task to completion.",
+        "- Execute this stage directly in the current session: do NOT invoke a built-in `skill` loader tool for `# Active Skills` (their instructions are already provided in this prompt) and do NOT delegate the stage task to built-in subagents (such as a `task` tool), which lose the stage persona, active skill rules, model selection, and required output format.",
         "- Security policy strictly blocks dangerous commands (e.g. sudo, rm -rf, git push) and paths outside this workspace. If an action is blocked by a guardrail (`[GUARDRAIL DENIED]`), do not loop trying alternative ways to bypass it; adapt your strategy using workspace-local tools or document the blocker in your final summary.",
     ]
     if workspace is not None:

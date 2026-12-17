@@ -712,7 +712,7 @@ class FactoryACPClient:
             sections.append(
                 self._format_skill_block(
                     "# Active Skills",
-                    "Read and follow the instructions, templates, and validation scripts in these attached skill packages:",
+                    "Follow the skill instructions below. When a skill body is already included inline, do NOT invoke a built-in skill-loader tool or re-read its SKILL.md; read referenced templates or scripts only when needed:",
                     attached_skills,
                     inlined_paths=self.inlined_skill_paths,
                 )
