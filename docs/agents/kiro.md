@@ -16,16 +16,20 @@ This guide covers running `acp-factory` with **Kiro CLI** (`kiro-cli acp`, verif
 
 ## 2. `acpterm` Configuration (`~/.acpterm/config.json`)
 
-Plain `kiro-cli acp` selects the `v3` engine automatically on `3.10.2+`:
+Plain `kiro-cli acp` selects the `v3` engine automatically on `3.10.2+`. Pass `--workspace-trust untrusted` to keep repository-local `.kiro/` configs isolated from `acp-factory`:
 
 ```json
 {
   "default_agent": "kiro",
   "agents": {
-    "kiro": "kiro-cli acp"
+    "kiro": "kiro-cli acp --workspace-trust untrusted"
   }
 }
 ```
+
+> [!TIP]
+> **Why `--workspace-trust untrusted`?** (Verified on Kiro CLI `3.10.2`, `v3` engine.)
+> It tells Kiro not to auto-load workspace `.kiro/agents/`, `.kiro/steering/`, workspace hooks, or workspace MCP servers, so repo-local Kiro customizations cannot conflict with `acp-factory`'s personas/skills or run untrusted workspace hooks—while `execute_bash`, `fs/read_text_file`, `fs/write_text_file`, and `session/fork` continue to work normally under `factory-guardrails`.
 
 > [!CAUTION]
 > **Do NOT pass `--trust-all-tools` (`-a`) in `~/.acpterm/config.json`.**
@@ -37,7 +41,7 @@ Plain `kiro-cli acp` selects the `v3` engine automatically on `3.10.2+`:
 > ```toml
 > [agent]
 > name = "kiro"
-> command = ["kiro-cli", "acp"]
+> command = ["kiro-cli", "acp", "--workspace-trust", "untrusted"]
 > ```
 
 ---
@@ -137,3 +141,4 @@ max_turns = 7
 | **`thought_level`** | Not advertised on `v3` (`--effort` is `v2`-only) | Omit `thought_level` on Kiro stages. |
 | **`usage_update` / `[budget]`** | Emits `_meta.kiro.contextUsage` instead of standard ACP `usage_update` | Rely on `max_turns` for `[budget]` enforcement. |
 | **`additionalDirectories`** | Unsupported (`acpterm` logs a warning and ignores `--add-dir` paths) | Kiro `v3` auto-discovers `AGENTS.md` and `.agents/skills/*/SKILL.md` inside the workspace. |
+| **Built-in tool filtering & isolation** | No `--excluded-tools` / `--available-tools` CLI flag on `kiro-cli acp` (`--agent` is `v2`-only); `--workspace-trust untrusted` blocks workspace `.kiro/` configs/hooks/MCPs | Use `--workspace-trust untrusted` for workspace isolation; Kiro `v3` honors `acp-factory`'s prompt guardrails against `disclose_context`/`invoke_sub_agent` and recovers cleanly from `factory-guardrails` nudges without aborting the turn. |
