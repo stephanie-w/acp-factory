@@ -824,13 +824,16 @@ class FactoryACPClient:
                     timeout=effective_timeout,
                     return_when=asyncio.FIRST_COMPLETED,
                 )
-            except asyncio.CancelledError:
-                await self._cancel_waiter(breach_task)
-                await self._cancel_waiter(denial_task)
-                if not prompt_task.done():
-                    prompt_task.cancel()
-                    with contextlib.suppress(asyncio.CancelledError, Exception):
-                        await prompt_task
+            except (asyncio.CancelledError, KeyboardInterrupt):
+                try:
+                    await self._cancel_waiter(breach_task)
+                    await self._cancel_waiter(denial_task)
+                    if not prompt_task.done():
+                        prompt_task.cancel()
+                        with contextlib.suppress(asyncio.CancelledError, Exception):
+                            await prompt_task
+                finally:
+                    self.tracker.end_turn("cancelled")
                 raise
 
             if prompt_task in done:

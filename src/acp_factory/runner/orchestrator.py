@@ -364,6 +364,7 @@ async def _run_session_loop(
     stop_on_denial: bool = False,
     strict_denials: bool = False,
     prime: bool = False,
+    outcome: _SessionLoopOutcome | None = None,
 ) -> _SessionLoopOutcome:
     """Run one ACP session through its isolated attempt/check loop.
 
@@ -374,8 +375,14 @@ async def _run_session_loop(
         require_clean_worktree_after: When True, a successful attempt whose
             configured checks pass is still failed if the working tree is dirty,
             feeding a synthetic `clean-worktree` check into the retry loop.
+        outcome: Optional caller-owned outcome container populated in place so
+            partial transcripts and metrics remain available if the loop unwinds
+            via `KeyboardInterrupt` or `asyncio.CancelledError`.
     """
-    outcome = _SessionLoopOutcome(turns_used=turns_used)
+    if outcome is None:
+        outcome = _SessionLoopOutcome(turns_used=turns_used)
+    else:
+        outcome.turns_used = turns_used
     resolved_res_dirs = config.resolved_resource_dirs
     resolved_res_dir = resolved_res_dirs[0] if resolved_res_dirs else None
     effective_discover = (
@@ -711,14 +718,35 @@ async def _run_session_loop(
                 if callable(title_getter):
                     outcome.session_title = await title_getter()
             finally:
+                tracker_history = acp_client.tracker.history
+                # Fold any interrupted/cancelled turn finalized by send_prompt
+                # whose usage was not yet accounted for in the normal post-turn path.
+                if len(tracker_history) > outcome.usage.turns:
+                    for uncounted in tracker_history[outcome.usage.turns :]:
+                        outcome.usage.turns += 1
+                        outcome.usage.tokens += uncounted.tokens
+                        outcome.usage.cost_usd += uncounted.cost_usd
+                        if budget_coordinator is not None:
+                            budget_coordinator.record_turn(
+                                tokens=uncounted.tokens,
+                                cost_usd=uncounted.cost_usd,
+                            )
+                        else:
+                            outcome.turns_used += 1
+                            run_usage.turns += 1
+                            run_usage.tokens += uncounted.tokens
+                            run_usage.cost_usd += uncounted.cost_usd
+                            cumulative_usage.turns += 1
+                            cumulative_usage.tokens += uncounted.tokens
+                            cumulative_usage.cost_usd += uncounted.cost_usd
+                if not outcome.last_response_text and tracker_history:
+                    outcome.last_response_text = tracker_history[-1].response_text
                 outcome.turn_transcripts = [
-                    turn.transcript_markdown for turn in acp_client.tracker.history
+                    turn.transcript_markdown for turn in tracker_history
                 ]
-                outcome.turn_summaries = [
-                    turn.to_dict() for turn in acp_client.tracker.history
-                ]
+                outcome.turn_summaries = [turn.to_dict() for turn in tracker_history]
                 outcome.turn_condensed = [
-                    turn.to_condensed_dict() for turn in acp_client.tracker.history
+                    turn.to_condensed_dict() for turn in tracker_history
                 ]
                 discovered_paths = list(
                     getattr(acp_client, "discovered_skill_paths", ())
@@ -793,6 +821,7 @@ async def _execute_branch(
     base_ref: str | None = None,
     stop_on_denial: bool = False,
     strict_denials: bool = False,
+    on_partial: Callable[[BranchRunOutcome], None] | None = None,
 ) -> _BranchExecutionResult:
     """Execute one configured branch session and project its run outcome.
 
@@ -817,51 +846,69 @@ async def _execute_branch(
         )
 
     branch_context = f"{context_tag} · {branch.name}" if context_tag else branch.name
-    branch_session = await _run_session_loop(
-        config=config,
-        agent_config=branch_agent,
-        task=_branch_task_resolver(branch, config.task),
-        checks=_branch_checks(branch),
-        active_cwd=active_cwd,
-        ui=ui,
-        run_id=run_id,
-        run_usage=run_usage,
-        cumulative_usage=cumulative_usage,
-        turns_used=turns_used,
-        context_tag=branch_context,
-        session_title=session_title,
-        verbose=verbose,
-        fork_from=requested_fork_from,
-        read_only=branch_agent.read_only,
-        check_env_extra={"FACTORY_BRANCH": branch.name},
-        spill_dir=spill_dir,
-        spawner=spawner,
-        require_clean_worktree_after=require_clean_worktree_after,
-        budget_coordinator=budget_coordinator,
-        base_branch=base_branch,
-        base_ref=base_ref,
-        stop_on_denial=stop_on_denial,
-        strict_denials=strict_denials,
-    )
-    outcome = BranchRunOutcome(
-        name=branch.name,
-        agent=branch_agent.name,
-        succeeded=branch_session.succeeded,
-        attempts_used=branch_session.attempts_used,
-        title=branch.title,
-        last_response_text=branch_session.last_response_text,
-        session_id=branch_session.session_id,
-        parent_session_id=base_session_id if branch_session.forked else None,
-        forked=branch_session.forked,
-        failure_reason=branch_session.failure_reason,
-        turn_transcripts=branch_session.turn_transcripts,
-        turn_summaries=branch_session.turn_summaries,
-        turn_condensed=branch_session.turn_condensed,
-        check_history=branch_session.check_history,
-        usage=branch_session.usage,
-        discovered_skills=branch_session.discovered_skills,
-        used_skills=branch_session.used_skills,
-    )
+    branch_session = _SessionLoopOutcome(turns_used=turns_used)
+
+    def _project_branch_outcome() -> BranchRunOutcome:
+        return BranchRunOutcome(
+            name=branch.name,
+            agent=branch_agent.name,
+            succeeded=branch_session.succeeded,
+            attempts_used=branch_session.attempts_used,
+            title=branch.title,
+            last_response_text=branch_session.last_response_text,
+            session_id=branch_session.session_id,
+            parent_session_id=base_session_id if branch_session.forked else None,
+            forked=branch_session.forked,
+            failure_reason=branch_session.failure_reason,
+            turn_transcripts=branch_session.turn_transcripts,
+            turn_summaries=branch_session.turn_summaries,
+            turn_condensed=branch_session.turn_condensed,
+            check_history=branch_session.check_history,
+            usage=branch_session.usage,
+            discovered_skills=branch_session.discovered_skills,
+            used_skills=branch_session.used_skills,
+        )
+
+    try:
+        branch_session = await _run_session_loop(
+            config=config,
+            agent_config=branch_agent,
+            task=_branch_task_resolver(branch, config.task),
+            checks=_branch_checks(branch),
+            active_cwd=active_cwd,
+            ui=ui,
+            run_id=run_id,
+            run_usage=run_usage,
+            cumulative_usage=cumulative_usage,
+            turns_used=turns_used,
+            context_tag=branch_context,
+            session_title=session_title,
+            verbose=verbose,
+            fork_from=requested_fork_from,
+            read_only=branch_agent.read_only,
+            check_env_extra={"FACTORY_BRANCH": branch.name},
+            spill_dir=spill_dir,
+            spawner=spawner,
+            require_clean_worktree_after=require_clean_worktree_after,
+            budget_coordinator=budget_coordinator,
+            base_branch=base_branch,
+            base_ref=base_ref,
+            stop_on_denial=stop_on_denial,
+            strict_denials=strict_denials,
+            outcome=branch_session,
+        )
+    except (asyncio.CancelledError, KeyboardInterrupt) as exc:
+        branch_session.succeeded = False
+        branch_session.failure_reason = (
+            branch_session.failure_reason or f"Run interrupted ({type(exc).__name__})"
+        )
+        if on_partial is not None and (
+            branch_session.attempts_used > 0 or branch_session.turn_transcripts
+        ):
+            on_partial(_project_branch_outcome())
+        raise
+
+    outcome = _project_branch_outcome()
     return _BranchExecutionResult(
         outcome=outcome,
         turns_used=branch_session.turns_used,
@@ -993,6 +1040,11 @@ async def run_factory(
     head_sha: str | None = None
     permission_denial: PermissionEvent | None = None
     denial_diagnostic: str | None = None
+    persisted = False
+    interrupted = False
+    unbranched_session: _SessionLoopOutcome | None = None
+    prime_session: _SessionLoopOutcome | None = None
+    branch_slots: list[BranchRunOutcome | None] = [None] * len(config.branches)
 
     active_cwd = await wt_manager.create(base_ref=base_ref)
     effective_base_ref = await resolve_base_ref(active_cwd, effective_base_branch)
@@ -1053,6 +1105,7 @@ async def run_factory(
                             head_sha=head_sha,
                         ),
                     )
+                    persisted = True
                     ui.show_final_summary(
                         succeeded=False,
                         attempts_used=0,
@@ -1082,6 +1135,7 @@ async def run_factory(
         )
 
         if not config.branches:
+            unbranched_session = _SessionLoopOutcome(turns_used=run_turns_used)
             session = await _run_session_loop(
                 config=config,
                 agent_config=config.agent,
@@ -1104,6 +1158,7 @@ async def run_factory(
                 base_ref=effective_base_ref,
                 stop_on_denial=stop_on_denial,
                 strict_denials=strict_denials,
+                outcome=unbranched_session,
             )
             run_turns_used = session.turns_used
             succeeded = session.succeeded
@@ -1134,6 +1189,7 @@ async def run_factory(
                     budget_breached = True
                 else:
                     prime_agent = config.agent
+                    prime_session = _SessionLoopOutcome(turns_used=run_turns_used)
                     prime = await _run_session_loop(
                         config=config,
                         agent_config=prime_agent,
@@ -1159,6 +1215,7 @@ async def run_factory(
                         stop_on_denial=stop_on_denial,
                         strict_denials=strict_denials,
                         prime=True,
+                        outcome=prime_session,
                     )
                     run_turns_used = prime.turns_used
                     prime_response_text = prime.last_response_text
@@ -1191,9 +1248,6 @@ async def run_factory(
                         failure_reason = f"Prime turn failed: {prime.failure_reason}"
 
                 if not budget_breached and prime_failure_reason is None:
-                    branch_slots: list[BranchRunOutcome | None] = [None] * len(
-                        config.branches
-                    )
                     coordinator = _RunBudgetCoordinator(
                         config.budget,
                         run_usage,
@@ -1206,9 +1260,13 @@ async def run_factory(
                     )
 
                     async def _dispatch_branch(
+                        branch_index: int,
                         stage_branch: StageBranchConfig,
                         display: FactoryDisplay,
                     ) -> _BranchExecutionResult:
+                        def _record_partial(partial: BranchRunOutcome) -> None:
+                            branch_slots[branch_index] = partial
+
                         return await _execute_branch(
                             config=config,
                             branch=stage_branch,
@@ -1235,6 +1293,7 @@ async def run_factory(
                             base_ref=effective_base_ref,
                             stop_on_denial=stop_on_denial,
                             strict_denials=strict_denials,
+                            on_partial=_record_partial,
                         )
 
                     if effective_concurrency == 1:
@@ -1245,7 +1304,9 @@ async def run_factory(
                                 budget_breached = True
                                 break
 
-                            branch_result = await _dispatch_branch(stage_branch, ui)
+                            branch_result = await _dispatch_branch(
+                                branch_index, stage_branch, ui
+                            )
                             branch_slots[branch_index] = branch_result.outcome
                             run_turns_used = coordinator.turns_reserved
 
@@ -1289,7 +1350,7 @@ async def run_factory(
                                         else ui
                                     )
                                     branch_result = await _dispatch_branch(
-                                        stage_branch, branch_display
+                                        branch_index, stage_branch, branch_display
                                     )
                                     branch_slots[branch_index] = branch_result.outcome
                                     if branch_ui is not None:
@@ -1385,12 +1446,105 @@ async def run_factory(
                 elif failure_reason is None:
                     failure_reason = "Branched stage produced no successful branch"
 
+    except (KeyboardInterrupt, asyncio.CancelledError) as exc:
+        interrupted = True
+        succeeded = False
+        failure_reason = f"Run interrupted ({type(exc).__name__})"
+        if unbranched_session is not None:
+            attempts_used = unbranched_session.attempts_used
+            last_response_text = unbranched_session.last_response_text
+            check_history = unbranched_session.check_history
+            session_id = unbranched_session.session_id
+            session_title = unbranched_session.session_title
+            turn_transcripts = unbranched_session.turn_transcripts
+            turn_summaries = unbranched_session.turn_summaries
+            turn_condensed = unbranched_session.turn_condensed
+            discovered_skills = unbranched_session.discovered_skills
+            used_skills = unbranched_session.used_skills
+        else:
+            if (
+                prime_artifacts is None
+                and prime_session is not None
+                and (prime_session.attempts_used > 0 or prime_session.turn_transcripts)
+            ):
+                session_id = _clean_session_id(prime_session.session_id)
+                session_title = prime_session.session_title
+                prime_artifacts = PrimeArtifacts(
+                    session_id=session_id,
+                    session_title=prime_session.session_title,
+                    agent=config.agent.name,
+                    succeeded=False,
+                    attempts_used=prime_session.attempts_used,
+                    failure_reason=prime_session.failure_reason or failure_reason,
+                    turn_transcripts=prime_session.turn_transcripts,
+                    turn_summaries=prime_session.turn_summaries,
+                    turn_condensed=prime_session.turn_condensed,
+                    usage=prime_session.usage,
+                    discovered_skills=prime_session.discovered_skills,
+                    used_skills=prime_session.used_skills,
+                )
+            branch_outcomes, check_history = _assemble_branch_results(branch_slots)
+            attempts_used = max(
+                (branch_outcome.attempts_used for branch_outcome in branch_outcomes),
+                default=(
+                    prime_session.attempts_used if prime_session is not None else 0
+                ),
+            )
+        raise
+
     finally:
         # The worktree (and its HEAD) disappears during cleanup, so snapshot the
-        # commit under review before removing it.
-        head_sha = await _capture_head_sha(active_cwd)
-        spill_tmp_dir.cleanup()
-        preserved_wt = await wt_manager.cleanup(succeeded=succeeded)
+        # commit under review before removing it. Under interruption, guard
+        # async cleanup so secondary cancellation cannot skip artifact writes.
+        if interrupted:
+            with contextlib.suppress(asyncio.CancelledError, KeyboardInterrupt):
+                head_sha = await _capture_head_sha(active_cwd)
+            spill_tmp_dir.cleanup()
+            with contextlib.suppress(asyncio.CancelledError, KeyboardInterrupt):
+                preserved_wt = await wt_manager.cleanup(succeeded=False)
+            if not persisted:
+                total_duration = max(0.0, time.monotonic() - start_time)
+                interrupted_run_dir = artifacts.persist(
+                    run_id,
+                    succeeded=False,
+                    attempts_used=attempts_used,
+                    total_duration=total_duration,
+                    setup_logs=setup_logs,
+                    turn_transcripts=turn_transcripts,
+                    check_history=check_history,
+                    failure_reason=failure_reason,
+                    usage=run_usage,
+                    turn_summaries=turn_summaries,
+                    turn_condensed=turn_condensed,
+                    last_response_text=last_response_text,
+                    prime=prime_artifacts,
+                    branches=branch_outcomes,
+                    metadata=RunMetadata(
+                        flow=flow,
+                        issue_number=issue_number,
+                        issue_title=issue_title,
+                        repo_slug=repo_slug,
+                        branch=branch or wt_manager.branch_name,
+                        base_ref=base_ref,
+                        session_id=session_id,
+                        session_title=session_title,
+                        head_sha=head_sha,
+                        discovered_skills=tuple(discovered_skills),
+                        used_skills=tuple(used_skills),
+                    ),
+                )
+                persisted = True
+                if interrupted_run_dir is not None:
+                    logger.warning(
+                        "Run %s interrupted (%s); partial artifacts saved to %s",
+                        run_id,
+                        failure_reason,
+                        interrupted_run_dir,
+                    )
+        else:
+            head_sha = await _capture_head_sha(active_cwd)
+            spill_tmp_dir.cleanup()
+            preserved_wt = await wt_manager.cleanup(succeeded=succeeded)
 
     total_duration = max(0.0, time.monotonic() - start_time)
     run_dir = artifacts.persist(

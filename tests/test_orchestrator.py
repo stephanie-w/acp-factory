@@ -10,7 +10,7 @@ from collections.abc import Sequence
 from contextlib import nullcontext
 from io import StringIO
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 from rich.console import Console
@@ -1172,3 +1172,168 @@ async def test_run_factory_rejects_unsafe_base_branch_arg(
     """Direct run_factory(base_branch=...) validates refs before exporting FACTORY_BASE_BRANCH."""
     with pytest.raises(ValueError, match="base_branch"):
         await run_factory(FactoryConfig(task="work"), tmp_path, base_branch=bad_base)
+
+
+async def test_send_prompt_records_cancelled_turn_in_tracker_history(
+    tmp_path: Path,
+) -> None:
+    """Cancelling an in-flight turn finalizes partial events into tracker.history."""
+    from acp_factory.acp.client import FactoryACPClient
+
+    client = FactoryACPClient(tmp_path, AgentConfig(name="opencode"), silent=True)
+    started = asyncio.Event()
+
+    class _HangingAgent:
+        session_id = "sess-cancel"
+
+        async def send_prompt(
+            self, prompt: str, *, resources: list[Path] | None = None
+        ) -> str:
+            _ = prompt, resources
+            client.tracker.recorder.add_tool_call(
+                "tc-1", "Viewing routes.py", "read", raw_input={"path": "routes.py"}
+            )
+            client.tracker.recorder.update_tool_call(
+                "tc-1", status="completed", content="ok"
+            )
+            client.tracker.recorder.set_usage({"totalTokens": 1234})
+            started.set()
+            await asyncio.Event().wait()
+            return "end_turn"
+
+    client._agent = cast(Any, _HangingAgent())
+    task = asyncio.create_task(client.send_prompt("Inspect routes.py"))
+    await asyncio.wait_for(started.wait(), timeout=2)
+    task.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert len(client.tracker.history) == 1
+    turn = client.tracker.history[0]
+    assert turn.stop_reason == "cancelled"
+    assert turn.tool_call_count == 1
+    assert turn.tool_calls[0]["title"] == "Viewing routes.py"
+    assert turn.tokens == 1234
+
+
+@pytest.mark.parametrize(
+    ("exc_cls", "expected_reason"),
+    [
+        (asyncio.CancelledError, "Run interrupted (CancelledError)"),
+        (KeyboardInterrupt, "Run interrupted (KeyboardInterrupt)"),
+    ],
+)
+async def test_run_factory_persists_partial_artifacts_on_interruption(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    exc_cls: type[BaseException],
+    expected_reason: str,
+) -> None:
+    """Interrupted runs persist run.json, usage, and partial transcripts before re-raising."""
+    from acp_factory.acp.events import TurnEventTracker
+
+    runs_dir = tmp_path / "runs"
+    cfg = FactoryConfig(task="Review code", runs_dir=str(runs_dir))
+
+    class _InterruptingClient:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            _ = args, kwargs
+            self.session_id = "sess-int"
+            self.forked = False
+            self.tracker = TurnEventTracker()
+            self.explicit_skill_paths: list[Path] = []
+            self.discovered_skill_paths: list[Path] = []
+
+        async def __aenter__(self) -> _InterruptingClient:
+            return self
+
+        async def __aexit__(self, *args: Any) -> None:
+            _ = args
+
+        async def send_prompt(self, prompt: str, **kwargs: Any) -> TurnResult:
+            _ = kwargs
+            self.tracker.begin_turn(prompt)
+            self.tracker.recorder.add_tool_call(
+                "tc-1", "git diff main...HEAD", "execute"
+            )
+            self.tracker.recorder.update_tool_call(
+                "tc-1", status="completed", content="diff --git a/x.py b/x.py"
+            )
+            self.tracker.recorder.set_usage({"totalTokens": 2500})
+            self.tracker.end_turn("cancelled")
+            raise exc_cls()
+
+    monkeypatch.setattr(orchestrator, "FactoryACPClient", _InterruptingClient)
+
+    with pytest.raises(exc_cls):
+        await run_factory(cfg, tmp_path)
+
+    latest = runs_dir / "latest"
+    assert latest.is_dir()
+    run_meta = json.loads((latest / "run.json").read_text(encoding="utf-8"))
+    assert run_meta["succeeded"] is False
+    assert run_meta["attempts_used"] == 1
+    assert run_meta["failure_reason"] == expected_reason
+    assert run_meta["usage"]["total_tokens"] == 2500
+    assert run_meta["usage"]["total_turns"] == 1
+    summary = json.loads(
+        (latest / "attempt-1" / "transcript.summary.json").read_text(encoding="utf-8")
+    )
+    assert summary["summary"]["stop_reason"] == "cancelled"
+    assert summary["tool_calls"][0]["title"] == "git diff main...HEAD"
+    assert (latest / "attempt-1" / "transcript.md").is_file()
+
+
+async def test_run_factory_branched_persists_partial_artifacts_on_cancel(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Cancelling a branched stage still persists prime and partial branch artifacts."""
+    runs_dir = tmp_path / "runs"
+    cfg = _concurrent_branch_config(
+        StageBranchConfig(name="branch-1", prompt="Review one."),
+        concurrency=1,
+    ).model_copy(update={"runs_dir": str(runs_dir)})
+    branch_started = asyncio.Event()
+
+    async def fake_session_loop(**kwargs: Any) -> _SessionLoopOutcome:
+        outcome: _SessionLoopOutcome = kwargs["outcome"]
+        if kwargs.get("prime"):
+            outcome.succeeded = True
+            outcome.attempts_used = 1
+            outcome.turns_used = 1
+            outcome.session_id = "prime-sess"
+            outcome.last_response_text = "prime summary"
+            outcome.turn_transcripts = ["# prime md"]
+            outcome.turn_summaries = [{"summary": {"stop_reason": "end_turn"}}]
+            outcome.turn_condensed = [{"summary": {"stop_reason": "end_turn"}}]
+            return outcome
+
+        outcome.attempts_used = 1
+        outcome.session_id = "branch-1-sess"
+        outcome.turn_transcripts = ["# partial branch-1 md"]
+        outcome.turn_summaries = [{"summary": {"stop_reason": "cancelled"}}]
+        outcome.turn_condensed = [{"summary": {"stop_reason": "cancelled"}}]
+        branch_started.set()
+        await asyncio.Event().wait()
+        return outcome
+
+    monkeypatch.setattr(orchestrator, "_run_session_loop", fake_session_loop)
+
+    run_task = asyncio.create_task(run_factory(cfg, tmp_path))
+    await asyncio.wait_for(branch_started.wait(), timeout=2)
+    run_task.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await run_task
+
+    latest = runs_dir / "latest"
+    assert latest.is_dir()
+    run_meta = json.loads((latest / "run.json").read_text(encoding="utf-8"))
+    assert run_meta["succeeded"] is False
+    assert run_meta["failure_reason"] == "Run interrupted (CancelledError)"
+    assert run_meta["prime"]["succeeded"] is True
+    assert len(run_meta["branches"]) == 1
+    assert run_meta["branches"][0]["name"] == "branch-1"
+    assert run_meta["branches"][0]["succeeded"] is False
+    assert (latest / "branch-1" / "attempt-1" / "transcript.md").is_file()
