@@ -40,7 +40,8 @@ Restricting an agent to a **single `bash` tool inside a real OS/container sandbo
 ### Risks & Trade-offs
 - **File editing in `build` (`bash`-only vs. `bash` + `edit`)**: Dedicated `edit_file` / `apply_patch` tools validate exact target matches and fail cleanly on stale context. Shell-based editing (`sed -i`, `cat <<'EOF'`, inline Python) risks quoting bugs, silent partial edits, or full-file rewrites that burn output tokens.
 - **Coarser observability**: Every action becomes `kind = "execute"`, reducing granularity in `acp-factory inspect --kind` and making userspace path/command guardrails harder to distinguish without mount-level isolation.
-- **ACP harness ownership**: Built-in tool lists are controlled by the ACP agent CLI (`opencode`, `copilot`, `kiro`, `agy`), not `acp-factory` itself. Testing requires either an agent that supports disabling built-in tools (e.g., `opencode` tool configuration) or a minimal experimental ACP agent in `demos/`.
+- **ACP harness ownership**: Built-in tool lists are controlled by the ACP agent CLI (`opencode`, `copilot`, `kiro`, `agy`), not `acp-factory` itself. Testing requires either an agent that supports disabling/allowlisting built-in tools (e.g., `opencode` tool configuration or Copilot CLI's `--available-tools` / `--excluded-tools` flags) or a minimal experimental ACP agent in `demos/`.
+- **Per-call hook latency vs. native reads**: Observed on Copilot CLI `1.0.128`, native `view` reads take ~0.02s whereas each `bash` call pays ~1.4s for the `factory-guardrails` permission-hook subprocess; a minimal 2–3 tool allowlist (`bash` + `view`, plus `edit`/`apply_patch` on `build`) should therefore be benchmarked alongside pure `bash`-only.
 
 ### Phased Experiment Plan
 
@@ -61,4 +62,9 @@ Compare three variants on 3–5 identical implementation tickets:
 - Clean failure modes (no spike in quoting errors, oversized stdout dumps, or corrupted edits).
 
 ### Results
-*Pending.*
+*Formal A/B benchmark pending.*
+
+#### Preliminary Signal (2026-12-17, Copilot CLI `1.0.128`, `demos/pagination_api`)
+- Excluding just 4 built-in Copilot tools (`--excluded-tools skill task glob --no-ask-user`) eliminated `skill` lookup misfires, subagent delegation, and `.gitignore`-blind root `glob("*")` dumps (`19,921` chars / 678 `.venv` paths → `388` chars via `git ls-files`).
+- On the same 2-file review + security run, `security-auditor` dropped from `114,219` tokens to `16,223` tokens (`62,475` total across `review` + `security`), with 0 denials and Attempt 1/1 pass.
+- Next step for Phase 1/2: benchmark Copilot's `--available-tools` allowlist (`bash`-only vs. `bash` + `view` [+ `edit`/`apply_patch`]) across 3–5 real tickets per the A/B protocol above.
