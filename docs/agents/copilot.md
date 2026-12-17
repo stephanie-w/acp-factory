@@ -24,15 +24,16 @@ The **recommended** setup (see [ADR-0002](../adr/0002-no-userspace-read-only-she
 {
   "default_agent": "copilot",
   "agents": {
-    "copilot": "copilot --acp --excluded-tools skill task --no-ask-user"
+    "copilot": "copilot --acp --excluded-tools skill task glob --no-ask-user"
   }
 }
 ```
 
 > [!TIP]
-> **Why `--excluded-tools skill task --no-ask-user`?** (Verified on Copilot CLI `1.0.128`.)
+> **Why `--excluded-tools skill task glob --no-ask-user`?** (Verified on Copilot CLI `1.0.128`.)
 > - **`skill`**: `acp-factory` already inlines each stage's `SKILL.md` under `# Active Skills`. Leaving Copilot's built-in `skill` tool enabled lets the model try to load skills from Copilot's own directories (failing or loading a stale copy instead of the factory-resolved skill).
 > - **`task`**: Copilot's built-in subagents (`explore`, `code-review`, `task`, etc.) run under Copilot's own system prompt and lose `acp-factory`'s stage persona, inlined `# Active Skills`, model pinning, and validator output format.
+> - **`glob`**: Copilot's built-in `glob` tool ignores `.gitignore` and traverses hidden directories (`.venv/`, `.pytest_cache/`, `.ruff_cache/`, `node_modules/`), dumping tens of KB of noise on root `*` / `**/*` calls without going through `factory-guardrails`. Excluding it keeps file discovery on `.gitignore`-aware `fd`, `rg --files`, and `git ls-files`.
 > - **`--no-ask-user`**: Disables interactive question-form prompts during autonomous factory runs.
 
 > [!CAUTION]
@@ -49,7 +50,7 @@ The **recommended** setup (see [ADR-0002](../adr/0002-no-userspace-read-only-she
 > ```json
 > {
 >   "agents": {
->     "copilot": "env COPILOT_HOME=/home/<user>/.copilot-factory copilot --acp --excluded-tools skill task --no-ask-user"
+>     "copilot": "env COPILOT_HOME=/home/<user>/.copilot-factory copilot --acp --excluded-tools skill task glob --no-ask-user"
 >   }
 > }
 > ```

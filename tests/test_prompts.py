@@ -109,3 +109,15 @@ def test_build_initial_prompt_forbids_skill_tool_and_subagent_delegation() -> No
     assert "built-in `skill` loader tool" in exec_mode
     assert "built-in subagents" in exec_mode
     assert "`task` tool" in exec_mode
+
+
+def test_build_initial_prompt_warns_against_broad_root_globs() -> None:
+    """Tool discipline warns against root globs that ignore .gitignore and dump .venv."""
+    prompt = prompts.build_initial_prompt("Review diff", [], report_only=True)
+    discipline = prompt.split("## Tool & Token Discipline (First Priority)", 1)[
+        1
+    ].split("\n## ", 1)[0]
+
+    assert "Never run broad root globs" in discipline
+    assert ".gitignore" in discipline
+    assert "git ls-files" in discipline
