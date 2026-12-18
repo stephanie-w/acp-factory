@@ -63,7 +63,7 @@ def build_initial_prompt(
         lines.extend(
             [
                 "# Pre-Injected Repository Context",
-                "The following repository context was pre-collected before Turn 1. Use it directly instead of re-running the same inspection commands or re-scanning the same files:",
+                "The following context was pre-collected before Turn 1. Rely on it directly without re-collecting the same information:",
                 "",
                 pre_injected_context.strip(),
                 "",
