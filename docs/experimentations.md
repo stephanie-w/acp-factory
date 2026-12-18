@@ -68,6 +68,10 @@ Compare three variants on 3–5 identical implementation tickets:
 #### Preliminary Signal (2026-12-17, Copilot CLI `1.0.128`, `demos/pagination_api`)
 - Excluding just 4 built-in Copilot tools (`--excluded-tools skill task glob --no-ask-user`) eliminated `skill` lookup misfires, subagent delegation, and `.gitignore`-blind root `glob("*")` dumps (`19,921` chars / 678 `.venv` paths → `388` chars via `git ls-files`).
 - On the same 2-file review + security run, `security-auditor` dropped from `114,219` tokens to `16,223` tokens (`62,475` total across `review` + `security`), with 0 denials and Attempt 1/1 pass.
+
+#### Preliminary Signal (2026-12-18, OpenCode `2.3.2`, `deepseek/deepseek-v4-pro`, `#184` `spec`)
+- Denying `grep`, `glob`, `list`, `task`, and `skill` via `OPENCODE_CONFIG` (`"permission": {"*": "ask", "grep": "deny", "glob": "deny", "list": "deny", "task": "deny", "skill": "deny"}`) cleanly shifted all 19 search/discovery calls to `shell` (`rg`, `fd`, `git`, `sed`) with 0 errors and 0 guardrail denials (`8e29e5`: 33 calls, 165s, 63,184 tokens, $0.0697), compared to all-tools baselines (`a06a34`: 22 calls, 135s, 56,943 tokens, $0.0637; `7395a4`: 33 calls, 202s, 82,860 tokens, $0.0979).
+- Because OpenCode's native `grep`/`glob` already respect `.gitignore`, disabling them was roughly token-neutral (within normal run-to-run variance) — confirming the highest ROI for tool exclusion is on harnesses whose built-ins misbehave (like Copilot's `.gitignore`-blind `glob`).
 - Next step for Phase 1/2: benchmark Copilot's `--available-tools` allowlist (`bash`-only vs. `bash` + `view` [+ `edit`/`apply_patch`]) across 3–5 real tickets per the A/B protocol above.
 
 ---
