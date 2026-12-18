@@ -505,6 +505,14 @@ class StageConfig(BaseModel):
         default_factory=list,
         description="Pre-stage setup commands (e.g. ['apm install --frozen', 'uv sync'])",
     )
+    context_commands: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Optional shell commands run before Turn 1 whose bounded stdout is "
+            "pre-injected into the initial prompt as repository context "
+            "(e.g. ['code-indexer outline src/app/cli.py'])."
+        ),
+    )
     checks: list[str | CheckConfig] = Field(
         default_factory=list,
         description="Check names (referencing [checks.<name>]) or inline CheckConfig definitions",
@@ -1299,6 +1307,13 @@ class FactoryConfig(BaseModel):
     )
     agent: AgentConfig = Field(default_factory=AgentConfig)
     setup: list[str] = Field(default_factory=list)
+    context_commands: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Optional shell commands run before Turn 1 whose bounded stdout is "
+            "pre-injected into the initial prompt as repository context."
+        ),
+    )
     task: str = Field(default="")
     checks: list[CheckConfig] = Field(default_factory=list)
     named_checks: dict[str, CheckConfig] = Field(default_factory=dict)
@@ -1707,6 +1722,8 @@ class FactoryConfig(BaseModel):
         # 2. Merge pre-setup commands
         if stage.pre:
             resolved.setup = list(stage.pre)
+        if stage.context_commands:
+            resolved.context_commands = list(stage.context_commands)
 
         # 3. Resolve stage prompt file (if specified) + combine with task
         res_dirs = self.resolved_resource_dirs
@@ -1820,6 +1837,8 @@ class FactoryConfig(BaseModel):
         # central stage governance is otherwise inherited.
         if repo_stage.pre:
             resolved.setup = list(repo_stage.pre)
+        if repo_stage.context_commands:
+            resolved.context_commands = list(repo_stage.context_commands)
 
         if repo_stage.discover_apm_resources is not None:
             resolved.discover_apm_resources = repo_stage.discover_apm_resources

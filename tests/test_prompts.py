@@ -121,3 +121,41 @@ def test_build_initial_prompt_warns_against_broad_root_globs() -> None:
     assert "Never run broad root globs" in discipline
     assert ".gitignore" in discipline
     assert "git ls-files" in discipline
+
+
+def test_build_initial_prompt_includes_pre_injected_context() -> None:
+    """build_initial_prompt renders pre-collected repository context before execution rules."""
+    from acp_factory.runner.prompts import build_initial_prompt
+
+    prompt = build_initial_prompt(
+        "Implement feature X",
+        [],
+        pre_injected_context="## Context: `code-indexer outline cli.py`\n```\nL1-10 def main()\n```",
+    )
+    assert "# Pre-Injected Repository Context" in prompt
+    assert "L1-10 def main()" in prompt
+    assert prompt.index("# Pre-Injected Repository Context") < prompt.index(
+        "## Execution Mode"
+    )
+
+
+async def test_run_factory_pre_injects_context_commands(tmp_path: Path) -> None:
+    """context_commands stdout is pre-injected into the Turn 1 prompt."""
+    from _fakes import FakeACPSpawner
+
+    from acp_factory.config import FactoryConfig, RetryConfig
+    from acp_factory.runner.orchestrator import run_factory
+
+    cfg = FactoryConfig(
+        task="Inspect repo",
+        context_commands=["printf 'L1-5 def hello()\\n'"],
+        retry=RetryConfig(max_attempts=1),
+    )
+    spawner = FakeACPSpawner(lambda _prompt: ("done", {"total_tokens": 1}))
+
+    outcome = await run_factory(cfg, tmp_path, spawner=spawner)
+
+    assert outcome.succeeded is True
+    assert len(spawner.agents) == 1
+    assert "# Pre-Injected Repository Context" in spawner.agents[0].prompts[0]
+    assert "L1-5 def hello()" in spawner.agents[0].prompts[0]

@@ -366,6 +366,7 @@ async def _run_session_loop(
     strict_denials: bool = False,
     prime: bool = False,
     outcome: _SessionLoopOutcome | None = None,
+    pre_injected_context: str | None = None,
 ) -> _SessionLoopOutcome:
     """Run one ACP session through its isolated attempt/check loop.
 
@@ -462,6 +463,7 @@ async def _run_session_loop(
                 report_only=report_only,
                 prime=prime,
                 workspace=active_cwd,
+                pre_injected_context=pre_injected_context,
             )
 
             try:
@@ -969,6 +971,49 @@ def _resolve_branch_concurrency(config: FactoryConfig) -> int:
     return requested
 
 
+_DEFAULT_CONTEXT_MAX_CHARS = 16_000
+_DEFAULT_CONTEXT_CMD_TIMEOUT = 30
+
+
+async def _collect_context_commands(
+    commands: Sequence[str],
+    cwd: Path,
+    *,
+    max_total_chars: int = _DEFAULT_CONTEXT_MAX_CHARS,
+    timeout: int = _DEFAULT_CONTEXT_CMD_TIMEOUT,
+    extra_env: dict[str, str] | None = None,
+    strip_env: list[str] | set[str] | tuple[str, ...] | None = None,
+    keep_env: list[str] | set[str] | tuple[str, ...] | None = None,
+) -> str | None:
+    """Run ``context_commands`` and return bounded stdout formatted for Turn 1 injection."""
+    sections: list[str] = []
+    remaining = max_total_chars
+    for cmd in commands:
+        if remaining <= 0:
+            break
+        rc, output, _duration = await run_shell_command(
+            cmd,
+            cwd,
+            timeout=timeout,
+            extra_env=extra_env,
+            strip_env=strip_env,
+            keep_env=keep_env,
+        )
+        if rc != 0:
+            logger.warning(
+                "Context command exited with status %d (skipping): %s", rc, cmd
+            )
+            continue
+        cleaned = output.strip()
+        if not cleaned:
+            continue
+        if len(cleaned) > remaining:
+            cleaned = cleaned[:remaining].rstrip() + "\n... [truncated]"
+        remaining -= len(cleaned)
+        sections.append(f"## Context: `{cmd}`\n```\n{cleaned}\n```")
+    return "\n\n".join(sections) if sections else None
+
+
 async def run_factory(
     config: FactoryConfig,
     workspace: Path,
@@ -1134,6 +1179,20 @@ async def run_factory(
             stage=config.active_stage,
             branch=branch,
         )
+        pre_injected_context: str | None = None
+        if config.context_commands:
+            context_env = dict(config.env)
+            if effective_base_branch and effective_base_branch.strip():
+                context_env["FACTORY_BASE_BRANCH"] = effective_base_branch.strip()
+            if effective_base_ref and effective_base_ref.strip():
+                context_env["FACTORY_BASE_REF"] = effective_base_ref.strip()
+            pre_injected_context = await _collect_context_commands(
+                config.context_commands,
+                active_cwd,
+                extra_env=context_env or None,
+                strip_env=config.strip_env or None,
+                keep_env=config.keep_env or None,
+            )
 
         if not config.branches:
             unbranched_session = _SessionLoopOutcome(turns_used=run_turns_used)
@@ -1160,6 +1219,7 @@ async def run_factory(
                 stop_on_denial=stop_on_denial,
                 strict_denials=strict_denials,
                 outcome=unbranched_session,
+                pre_injected_context=pre_injected_context,
             )
             run_turns_used = session.turns_used
             succeeded = session.succeeded
@@ -1217,6 +1277,7 @@ async def run_factory(
                         strict_denials=strict_denials,
                         prime=True,
                         outcome=prime_session,
+                        pre_injected_context=pre_injected_context,
                     )
                     run_turns_used = prime.turns_used
                     prime_response_text = prime.last_response_text
