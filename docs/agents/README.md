@@ -38,6 +38,22 @@ Each guide below covers both **`~/.acpterm/config.json`** (host-level command re
 
 ---
 
+## Scaffolding Agent-Aware Configs with `acp-factory init`
+
+`acp-factory init` can generate a `.factory/config.toml` tailored to a single agent or a multi-agent setup:
+
+```bash
+# Single agent (built-in profiles: opencode, copilot, agy, kiro; or a custom name)
+acp-factory init --agent copilot
+
+# Mix agents across stages (repeatable --stage-agent <stage>=<agent>)
+acp-factory init --agent opencode --stage-agent spec=agy --stage-agent review=copilot
+```
+
+`--agent` applies that agent's profile defaults (review branching, `mode`, `thought_level`, and `read_only = false` + guardrails). `--stage-agent` overrides individual stages from `triage`, `spec`, `build`, `review`, `retro`, `refactor-plan`, `refactor-apply`, and `refactor-review`; unknown custom agent names fall back to safe minimal defaults (no `mode`, no `thought_level`, unbranched review). After writing the config, `init` inspects `~/.acpterm/config.json` read-only and prints a copy-pasteable `"agents"` JSON snippet for any referenced agent that is not configured yet.
+
+---
+
 ## Mixing Multiple Agents Across Stages
 
 You can assign a different agent to each stage in `.factory/config.toml` — for example, using `agy` for architectural planning (`spec`, `refactor-plan`) and `opencode` for fast implementation (`build`) and parallel review (`review`):
