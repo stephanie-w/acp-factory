@@ -15,6 +15,7 @@ Proposals here are directional; empirical hypotheses live in [`docs/experimentat
 | **P3** | [3. Low-Latency Guardrails & OS-Level Sandboxing](#3-low-latency-guardrails--os-level-sandboxing) | Cuts ~1.4s/call hook tax and enforces kernel-level `read_only` isolation | [ADR-0002](adr/0002-no-userspace-read-only-shell-allowlist.md), [`docs/guardrails.md`](guardrails.md) |
 | **P4** | [4. Codebase Navigation & Cross-Stage Handoff](#4-codebase-navigation--cross-stage-handoff) | Reduces exploration token burn on large repositories | [`docs/token-economy.md`](token-economy.md) |
 | **P5** | [5. Unattended Fleet Resilience](#5-unattended-fleet-resilience) | Enables reliable overnight/unattended runs with resume & quota fallback | [`docs/fleet-orchestration.md`](fleet-orchestration.md), [`docs/scheduling.md`](scheduling.md) |
+| **P6** | [6. Optional Per-Stage MCP Servers](#6-optional-per-stage-mcp-servers) | Enables reliable ad-hoc mid-turn tool use (e.g., `code-indexer server`, Context7) in unconstrained environments | [`docs/acp-schema.json`](acp-schema.json), [EXP-002](experimentations.md#exp-002-cli-code-indexer-skill-for-token-efficient-exploration) |
 
 ---
 
@@ -82,3 +83,15 @@ Interrupted, rate-limited, or timed-out runs currently require manual interventi
 - **Quota & rate-limit aware fallback:** Detect provider throttling or quota exhaustion and either back off cleanly or fall back to a configured secondary model/agent instead of burning retry attempts.
 - **Worktree & session resume:** Allow resuming an interrupted or timed-out `build` / `refactor-apply` stage from its preserved `.worktrees/issue-<id>` state (and ACP `session/load` when supported) rather than discarding partial edits.
 - **Fleet daily budget caps:** Add aggregate per-day / per-fleet token and cost ceilings for unattended scheduled runs ([`docs/scheduling.md`](scheduling.md)).
+
+---
+
+## 6. Optional Per-Stage MCP Servers
+
+### Problem
+`context_commands` ([#230](https://github.com/stephanie-w/acp-factory/issues/230)) solves deterministic Turn-0 injection for *known* files (such as diff-touched outlines in `review`), but [EXP-002](experimentations.md#exp-002-cli-code-indexer-skill-for-token-efficient-exploration) showed that passive CLI skills cannot reliably steer frontier models away from native `read`/`grep`/`glob` for *ad-hoc* mid-turn lookups (`search`, `get_source`, `find-imports`, external docs).
+
+### Proposed Direction
+- **Opt-in ACP `mcpServers` wiring:** Allow stages (or profiles) in unconstrained/home environments to declare optional `mcp_servers` passed through ACP `NewSessionRequest.mcpServers` (`McpServerStdio`, `McpServerHttp`, `McpServerSse`), while keeping locked-down work profiles 100% MCP-free.
+- **Zero-token capability probing:** Extend `acp-factory audit` to report `McpCapabilities` per agent and warn when a configured transport is unsupported by the target ACP agent.
+- **Guardrail & token discipline:** Keep MCP strictly per-stage opt-in (to avoid paying tool-schema token tax on every stage), require read-only MCP servers on inspection stages (`spec`, `review`) since MCP tool calls bypass shell-command guardrails, and A/B benchmark net token ROI before adopting by default.
