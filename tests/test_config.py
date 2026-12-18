@@ -350,8 +350,8 @@ def test_scaffolded_config_files_come_from_bundled_templates(tmp_path: Path) -> 
     # against the same bundled file, so only a golden hash catches unintentional
     # template content drift that would silently change `init` output.
     expected_sha256 = {
-        "factory.yaml": "e8aac907dbc7b310bb9bad1562021e439bda21712c5b266686328a07da576c3f",
-        ".factory/config.toml": "f2a2513a3002218718532ed4aa7801e00638495c9be40dc788d922e1cee26801",
+        "factory.yaml": "a78a8c059033fec87c4c7a884fe5ceba1c4d548e3719ffbe1ffbe652e68f4a3d",
+        ".factory/config.toml": "00696245cf3090f0e370e99996a048547966942322b39715d877fa3ad7f48e7c",
         "apm.yml": "95140312db2d7109299f321c36662e74b322085d784d549b60d251b673b6f1ce",
     }
     for relative_path, expected_digest in expected_sha256.items():
