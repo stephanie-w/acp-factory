@@ -241,6 +241,51 @@ def parse_review_verdict(response_text: str) -> bool:
     return status == "pass"
 
 
+_SKILLS_DIR_REF_RE = re.compile(r"\$\{?FACTORY_SKILLS_DIR\}?/([^\s\"']+)")
+
+
+def resolve_skills_dir_for_command(
+    cmd: str,
+    *,
+    resources_dir: Path | None = None,
+    resource_dirs: list[Path] | None = None,
+    config_dir: Path | None = None,
+) -> Path | None:
+    """Resolve the highest-precedence skills root satisfying ``$FACTORY_SKILLS_DIR/<rel>`` refs.
+
+    Searches layered resource directories (from ``resource_dirs`` / ``resources_dir``
+    down to the bundled package resources) so additive skill overlays do not break
+    bundled validator checks while overlays that override a specific script still win.
+    """
+    from ..resources import resolve_resource_dirs
+
+    refs = _SKILLS_DIR_REF_RE.findall(cmd)
+    if not refs:
+        return None
+    effective_dirs = resolve_resource_dirs(
+        resources_dir=resources_dir,
+        resource_dirs=resource_dirs,
+        config_dir=config_dir,
+        include_bundled=True,
+    )
+    candidate_roots: list[Path] = []
+    for res_dir in effective_dirs:
+        skills_sub = res_dir / "skills"
+        root = skills_sub if skills_sub.is_dir() else res_dir
+        resolved = root.resolve()
+        if resolved not in candidate_roots:
+            candidate_roots.append(resolved)
+
+    for root in candidate_roots:
+        if all((root / rel).is_file() for rel in refs):
+            return root
+    first_rel = refs[0]
+    for root in candidate_roots:
+        if (root / first_rel).is_file():
+            return root
+    return None
+
+
 async def run_single_check(
     check: CheckConfig,
     cwd: Path,
@@ -258,11 +303,23 @@ async def run_single_check(
 ) -> CheckResult:
     """Execute a single check (either deterministic shell command or agent review prompt)."""
     if check.cmd is not None:
+        cmd_env = extra_env
+        resolved_cmd_skills_dir = resolve_skills_dir_for_command(
+            check.cmd,
+            resources_dir=resources_dir,
+            resource_dirs=resource_dirs,
+            config_dir=config_dir,
+        )
+        if resolved_cmd_skills_dir is not None:
+            cmd_env = {
+                **(extra_env or {}),
+                "FACTORY_SKILLS_DIR": str(resolved_cmd_skills_dir),
+            }
         rc, output, duration = await run_shell_command(
             check.cmd,
             cwd,
             timeout=check.timeout,
-            extra_env=extra_env,
+            extra_env=cmd_env,
             strip_env=strip_env,
             keep_env=keep_env,
         )

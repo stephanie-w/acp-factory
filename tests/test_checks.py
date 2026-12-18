@@ -1475,3 +1475,95 @@ async def test_branch_budget_halts_remaining_branches(
     assert reason_fragment in (outcome.failure_reason or "")
     assert [branch.name for branch in outcome.branch_outcomes] == ["code-reviewer"]
     assert len(spawner.specs) == 2
+
+
+async def test_resource_dirs_overlay_falls_back_to_bundled_skills_dir_for_validator(
+    tmp_path: Path,
+) -> None:
+    """Issue #229: additive resource_dirs overlay must not break bundled $FACTORY_SKILLS_DIR checks."""
+    from acp_factory.resources import get_bundled_resources_dir
+    from acp_factory.runner.checks import (
+        resolve_skills_dir_for_command,
+        run_single_check,
+    )
+
+    overlay = tmp_path / "extra-skills-repo"
+    (overlay / "skills" / "code-indexer-cli").mkdir(parents=True)
+    (overlay / "skills" / "code-indexer-cli" / "SKILL.md").write_text(
+        "---\nname: code-indexer-cli\n---\n", encoding="utf-8"
+    )
+
+    cmd = 'test -f "$FACTORY_SKILLS_DIR/spec-writer/scripts/validate_spec.py"'
+    resolved = resolve_skills_dir_for_command(cmd, resource_dirs=[overlay])
+    assert resolved == (get_bundled_resources_dir() / "skills").resolve()
+
+    result = await run_single_check(
+        CheckConfig(name="validate-spec", cmd=cmd),
+        tmp_path,
+        resource_dirs=[overlay],
+        extra_env={"FACTORY_SKILLS_DIR": str((overlay / "skills").resolve())},
+    )
+    assert result.passed is True, result.raw_output
+
+
+async def test_resource_dirs_overlay_script_overrides_bundled_validator(
+    tmp_path: Path,
+) -> None:
+    """Issue #229: an overlay that provides the referenced validator script wins over bundled."""
+    import sys
+
+    from acp_factory.runner.checks import run_single_check
+
+    overlay = tmp_path / "override-skills-repo"
+    override_script = (
+        overlay / "skills" / "spec-writer" / "scripts" / "validate_spec.py"
+    )
+    override_script.parent.mkdir(parents=True)
+    override_script.write_text("print('FROM_OVERLAY')\n", encoding="utf-8")
+
+    result = await run_single_check(
+        CheckConfig(
+            name="validate-spec",
+            cmd=f'"{sys.executable}" "$FACTORY_SKILLS_DIR/spec-writer/scripts/validate_spec.py"',
+        ),
+        tmp_path,
+        resource_dirs=[overlay],
+    )
+    assert result.passed is True, result.raw_output
+    assert "FROM_OVERLAY" in result.raw_output
+
+
+async def test_run_factory_with_additive_resource_dirs_preserves_bundled_skills_env(
+    tmp_path: Path,
+) -> None:
+    """Issue #229: run_factory keeps FACTORY_BUNDLED_SKILLS_DIR bundled and resolves layered validator scripts."""
+    from acp_factory.resources import get_bundled_resources_dir
+
+    overlay = tmp_path / "extra-skills-repo"
+    (overlay / "skills" / "extra-skill").mkdir(parents=True)
+    (overlay / "skills" / "extra-skill" / "SKILL.md").write_text(
+        "---\nname: extra-skill\n---\n", encoding="utf-8"
+    )
+    env_dump = tmp_path / "skills_env.txt"
+    cfg = FactoryConfig(
+        task="Run validator with additive resource_dirs",
+        resource_dirs=[str(overlay)],
+        checks=[
+            CheckConfig(
+                name="check-validator-and-bundled-env",
+                cmd=(
+                    'test -f "$FACTORY_SKILLS_DIR/spec-writer/scripts/validate_spec.py" && '
+                    f'printf "%s\\n%s" "$FACTORY_SKILLS_DIR" "$FACTORY_BUNDLED_SKILLS_DIR" > "{env_dump}"'
+                ),
+            )
+        ],
+        retry=RetryConfig(max_attempts=1),
+    )
+    spawner = FakeACPSpawner(lambda _prompt: ("done", {"total_tokens": 1}))
+
+    outcome = await run_factory(cfg, tmp_path, spawner=spawner)
+
+    assert outcome.succeeded is True
+    expected_bundled = str((get_bundled_resources_dir() / "skills").resolve())
+    lines = env_dump.read_text(encoding="utf-8").splitlines()
+    assert lines == [expected_bundled, expected_bundled]

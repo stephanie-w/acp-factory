@@ -28,6 +28,7 @@ from ..config import (
     validate_base_branch,
 )
 from ..github import DryRunPlan
+from ..resources import get_bundled_resources_dir
 from ..task import format_dirty_files_block
 from ..ui.display import FactoryDisplay
 from ..verdict import BranchReport, StageVerdict, aggregate_branch_responses
@@ -638,9 +639,9 @@ async def _run_session_loop(
                                 check_env["FACTORY_SKILLS_DIR"] = str(
                                     skills_dir.resolve()
                                 )
-                                check_env["FACTORY_BUNDLED_SKILLS_DIR"] = str(
-                                    skills_dir.resolve()
-                                )
+                            check_env["FACTORY_BUNDLED_SKILLS_DIR"] = str(
+                                (get_bundled_resources_dir() / "skills").resolve()
+                            )
 
                             all_passed, results = await run_checks_sequential(
                                 checks,
