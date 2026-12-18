@@ -14,6 +14,9 @@ blocked_by = "auto"
 name = "opencode"
 timeout = 600
 
+[guardrails]
+enabled = true
+
 [retry]
 max_attempts = 3
 keep_worktree_on_failure = true
@@ -26,7 +29,7 @@ max_cost_usd = 2.00
 [stages.triage]
 agent = "opencode"
 mode = "plan"
-read_only = true
+read_only = false
 persona = "agents/triage.agent.md"
 skills = ["issue-triage"]
 prompt = "prompts/triage.md"
@@ -35,7 +38,7 @@ checks = ["validate-triage"]
 [stages.spec]
 agent = "opencode"
 mode = "plan"
-read_only = true
+read_only = false
 persona = "agents/architect.agent.md"
 skills = ["spec-writer"]
 prompt = "prompts/spec.md"
@@ -52,8 +55,10 @@ checks = ["lint", "test"]
 
 [stages.review]
 agent = "opencode"
-read_only = true
-# branch_concurrency = 2  # Run read-only branches concurrently (default: 1, sequential)
+mode = "plan"
+read_only = false
+require_clean_worktree = true
+# branch_concurrency = 2  # Run clean-worktree branches concurrently (default: 1, sequential)
 persona = "agents/reviewer.agent.md"
 prompt = "prompts/review-prime.md"
 checks = []
@@ -75,7 +80,7 @@ checks = ["validate-security"]
 [stages.retro]
 agent = "opencode"
 mode = "plan"
-read_only = true
+read_only = false
 persona = "agents/architect.agent.md"
 skills = ["retro"]
 prompt = "prompts/retro.md"
@@ -85,7 +90,7 @@ checks = []
 [stages.refactor-plan]
 agent = "opencode"
 mode = "plan"
-read_only = true
+read_only = false
 revision_brief = true
 persona = "agents/architect.agent.md"
 skills = ["refactor-planner"]
@@ -104,7 +109,8 @@ checks = ["lint", "test"]
 
 [stages.refactor-review]
 agent = "opencode"
-read_only = true
+mode = "plan"
+read_only = false
 worktree = true
 require_clean_worktree = true
 delta_review = true
