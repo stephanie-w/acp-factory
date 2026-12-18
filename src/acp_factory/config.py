@@ -16,8 +16,10 @@ from pydantic import (
     AliasChoices,
     BaseModel,
     BeforeValidator,
+    ConfigDict,
     Field,
     PrivateAttr,
+    ValidationError,
     field_validator,
     model_validator,
 )
@@ -48,6 +50,122 @@ USER_FLEET_FILES = (
     Path("~/.acp-factory/fleet.toml"),
     Path("~/.config/acp-factory/fleet.toml"),
 )
+
+USER_PROFILE_DIRS = (
+    Path("~/.config/acp-factory/profiles"),
+    Path("~/.acp-factory/profiles"),
+)
+
+_PROFILE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+
+
+def validate_profile_name(value: object) -> str:
+    """Validate and normalize a named config profile identifier.
+
+    Profile names are used as filenames under ``.factory/profiles`` and the user
+    profile directory, so path traversal and option-like values are rejected.
+    """
+    if not isinstance(value, str):
+        raise ValueError("profile name must be a string")
+    stripped = value.strip()
+    if not stripped:
+        raise ValueError("profile name must be a non-empty string")
+    if ".." in stripped:
+        raise ValueError("profile name must not contain '..'")
+    if (
+        "/" in stripped
+        or "\\" in stripped
+        or "\x00" in stripped
+        or any(char.isspace() for char in stripped)
+    ):
+        raise ValueError(
+            "profile name must not contain path separators, NUL, or whitespace"
+        )
+    if not _PROFILE_NAME_RE.fullmatch(stripped):
+        raise ValueError(
+            "profile name must match ^[A-Za-z0-9][A-Za-z0-9._-]*$ "
+            "(letters, digits, '.', '_', '-')"
+        )
+    return stripped
+
+
+def find_profile_file(
+    name: str,
+    workspace: Path,
+    *,
+    allow_user_defaults: bool = True,
+) -> Path:
+    """Locate a named profile TOML file, checking repo-local before user-global paths."""
+    profile_name = validate_profile_name(name)
+    candidates: list[Path] = [
+        workspace / ".factory" / "profiles" / f"{profile_name}.toml",
+        resolve_main_repo_root(workspace)
+        / ".factory"
+        / "profiles"
+        / f"{profile_name}.toml",
+    ]
+    if allow_user_defaults:
+        for profile_dir in USER_PROFILE_DIRS:
+            candidates.append(profile_dir.expanduser() / f"{profile_name}.toml")
+
+    searched: list[Path] = []
+    seen: set[Path] = set()
+    for candidate in candidates:
+        try:
+            key = candidate.resolve()
+        except OSError:
+            key = candidate.absolute()
+        if key in seen:
+            continue
+        seen.add(key)
+        searched.append(candidate)
+        if candidate.is_file():
+            return candidate
+
+    searched_text = "\n".join(f"  - {path}" for path in searched)
+    raise FileNotFoundError(
+        f"Profile '{profile_name}' not found. Searched paths:\n{searched_text}"
+    )
+
+
+def resolve_profile_name(
+    profile: str | None = None,
+    env_profile: str | None = None,
+    user_default_profile: object | None = None,
+    base_default_profile: object | None = None,
+) -> str | None:
+    """Resolve the active profile name in precedence order.
+
+    Precedence (highest first): explicit ``--profile``, non-empty
+    ``FACTORY_PROFILE``, user-global ``default_profile``, then the loaded
+    base/repo ``default_profile``. Empty ``FACTORY_PROFILE`` is treated as unset.
+    """
+    if profile is not None:
+        return validate_profile_name(profile)
+    if env_profile not in (None, ""):
+        return validate_profile_name(env_profile)
+    if user_default_profile is not None:
+        return validate_profile_name(user_default_profile)
+    if base_default_profile is not None:
+        return validate_profile_name(base_default_profile)
+    return None
+
+
+def _read_user_default_profile() -> object | None:
+    """Return ``default_profile`` from the first user config that defines it."""
+    for user_path in USER_CONFIG_FILES:
+        candidate = user_path.expanduser()
+        if not candidate.is_file():
+            continue
+        try:
+            data = tomllib.loads(candidate.read_text(encoding="utf-8"))
+        except tomllib.TOMLDecodeError as exc:
+            raise ValueError(
+                f"Invalid TOML in configuration file {candidate}: {exc}"
+            ) from exc
+        if isinstance(data, dict) and "default_profile" in data:
+            return data["default_profile"]
+    return None
 
 
 def _validate_thought_level(value: object) -> str | None:
@@ -1088,6 +1206,301 @@ class GuardrailsConfig(BaseModel):
     )
 
 
+class AgentProfileConfig(BaseModel):
+    """Partial ``[agent]`` overlay declared in a named profile TOML file."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: str | None = None
+    command: list[str] | str | None = None
+    model: str | None = None
+    mode: str | None = None
+    thought_level: str | None = None
+    read_only: bool | None = None
+    persona: str | None = None
+    skills: list[str] | None = None
+    instructions: list[str] | None = None
+    discover_apm_resources: bool | None = None
+    timeout: int | None = Field(default=None, ge=1)
+
+
+class StageProfileConfig(BaseModel):
+    """Partial ``[stage_defaults]`` / ``[stages.<name>]`` overlay for a profile."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    agent: str | None = None
+    command: list[str] | str | None = None
+    model: str | None = None
+    mode: str | None = None
+    thought_level: str | None = None
+    read_only: bool | None = None
+    persona: str | None = None
+    skills: list[str] | None = None
+    instructions: list[str] | None = None
+    discover_apm_resources: bool | None = None
+    prompt: str | None = None
+    pre: list[str] | None = None
+    context_commands: list[str | ContextCommandConfig] | None = None
+    checks: list[str | CheckConfig] | None = None
+    timeout: int | None = Field(default=None, ge=1)
+    env: dict[str, str] | None = None
+    strip_env: list[str] | None = None
+    keep_env: list[str] | None = None
+    thought_max_chars: int | None = Field(default=None, ge=0, strict=True)
+    worktree: bool | None = None
+    require_clean_worktree: bool | None = None
+    delta_review: bool | None = None
+    inject_prior_notes_from: str | None = None
+    revision_brief: bool | None = None
+    orchestrator_only: bool | None = None
+    branches: list[StageBranchConfig] | None = None
+    branch_concurrency: int | None = Field(default=None, ge=1, strict=True)
+
+
+class BudgetProfileConfig(BaseModel):
+    """Partial ``[budget]`` overlay declared in a named profile TOML file."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    max_tokens_per_run: int | None = Field(default=None, ge=1)
+    max_cost_usd: float | None = Field(default=None, ge=0.0, allow_inf_nan=False)
+    max_turns: int | None = Field(default=None, ge=1)
+
+
+class RetryProfileConfig(BaseModel):
+    """Partial ``[retry]`` overlay declared in a named profile TOML file."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    max_attempts: int | None = Field(default=None, ge=1)
+    keep_worktree_on_failure: bool | None = None
+    keep_worktree_on_success: bool | None = None
+    max_output_lines: int | None = Field(default=None, ge=10)
+
+
+class GuardrailsProfileConfig(BaseModel):
+    """Partial ``[guardrails]`` overlay declared in a named profile TOML file."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool | None = None
+    denied_commands: list[str] | None = None
+    allowed_paths: list[str] | None = None
+    blocked_paths: list[str] | None = None
+
+
+class ProfileConfig(BaseModel):
+    """Named config profile loaded from ``.factory/profiles/<name>.toml``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    agent: AgentProfileConfig | None = None
+    stage_defaults: StageProfileConfig | None = None
+    stages: dict[str, StageProfileConfig] = Field(default_factory=dict)
+    budget: BudgetProfileConfig | None = None
+    retry: RetryProfileConfig | None = None
+    guardrails: GuardrailsProfileConfig | None = None
+
+    _source_path: Path | None = PrivateAttr(default=None)
+
+    @property
+    def source_path(self) -> Path | None:
+        return self._source_path
+
+    @classmethod
+    def from_file(cls, path: Path) -> ProfileConfig:
+        """Load and validate a profile TOML file, surfacing its path on errors."""
+        resolved = path.expanduser().resolve()
+        if resolved.suffix.lower() != ".toml":
+            raise ValueError(
+                f"Unsupported profile file extension '{resolved.suffix}'. Use .toml."
+            )
+        if not resolved.is_file():
+            raise FileNotFoundError(f"Profile file not found: {resolved}")
+        try:
+            data = tomllib.loads(resolved.read_text(encoding="utf-8"))
+        except tomllib.TOMLDecodeError as exc:
+            raise ValueError(f"Invalid TOML in profile file {resolved}: {exc}") from exc
+        if not isinstance(data, dict):
+            raise ValueError(f"Profile file {resolved} must contain a TOML table.")
+        try:
+            profile = cls.model_validate(data)
+        except ValidationError as exc:
+            raise _profile_validation_error(exc, resolved) from exc
+        profile._source_path = resolved
+        return profile
+
+    def apply(
+        self, base_cfg: FactoryConfig, *, name: str | None = None
+    ) -> FactoryConfig:
+        """Return ``base_cfg`` with this profile overlaid."""
+        profile_name = name
+        if profile_name is None and self._source_path is not None:
+            profile_name = self._source_path.stem
+        if profile_name is None:
+            raise ValueError("profile name is required to apply this profile")
+        return base_cfg.with_profile(self, name=profile_name)
+
+
+def _profile_validation_error(exc: ValidationError, path: Path) -> ValidationError:
+    """Re-raise a profile ``ValidationError`` with the source file in its title."""
+    lines: list[Any] = []
+    for error in exc.errors():
+        entry: dict[str, Any] = {
+            "type": error["type"],
+            "loc": error["loc"],
+            "input": error.get("input"),
+        }
+        if "ctx" in error:
+            entry["ctx"] = error["ctx"]
+        lines.append(entry)
+    return ValidationError.from_exception_data(f"ProfileConfig({path})", lines)
+
+
+def _profile_command_parts(command: list[str] | str | None) -> list[str] | None:
+    """Normalize an overlay command to argv parts; empty means explicit clear."""
+    if command is None:
+        return None
+    if isinstance(command, str):
+        parts = shlex.split(command)
+    else:
+        parts = list(command)
+    return parts or None
+
+
+def _apply_agent_profile(base: AgentConfig, overlay: AgentProfileConfig) -> AgentConfig:
+    """Overlay a profile ``[agent]`` section onto ``base`` with clearing support."""
+    data = base.model_dump()
+    fields = overlay.model_fields_set
+
+    if "command" in fields:
+        parts = _profile_command_parts(overlay.command)
+        data["command"] = parts
+        if parts is not None and "name" not in fields:
+            data["name"] = Path(parts[0]).name
+    if "name" in fields:
+        if overlay.name is None or not overlay.name.strip():
+            raise ValueError("profile [agent].name must be a non-empty string")
+        data["name"] = overlay.name
+        data["command"] = None
+
+    for field_name in ("model", "mode", "thought_level", "persona"):
+        if field_name in fields:
+            value = getattr(overlay, field_name)
+            data[field_name] = None if value in (None, "") else value
+    for field_name in ("skills", "instructions"):
+        if field_name in fields:
+            value = getattr(overlay, field_name)
+            data[field_name] = list(value) if value else []
+    for field_name in ("read_only", "discover_apm_resources", "timeout"):
+        if field_name in fields:
+            value = getattr(overlay, field_name)
+            if value is not None:
+                data[field_name] = value
+    return AgentConfig.model_validate(data)
+
+
+def _apply_stage_profile(base: StageConfig, overlay: StageProfileConfig) -> StageConfig:
+    """Overlay a profile stage section onto ``base`` with clearing support."""
+    data = base.model_dump()
+    fields = overlay.model_fields_set
+
+    # Apply command before agent so an explicit agent in the same overlay wins
+    # and clears the command; a command-only overlay clears an inherited agent.
+    if "command" in fields:
+        parts = _profile_command_parts(overlay.command)
+        data["command"] = parts
+        if parts is not None and "agent" not in fields:
+            data["agent"] = None
+    if "agent" in fields:
+        agent = overlay.agent
+        if agent is None or agent == "":
+            data["agent"] = None
+        else:
+            if not agent.strip():
+                raise ValueError(
+                    "profile stage agent must be non-empty or empty to clear"
+                )
+            data["agent"] = agent
+            data["command"] = None
+
+    for field_name in (
+        "model",
+        "mode",
+        "thought_level",
+        "persona",
+        "prompt",
+        "inject_prior_notes_from",
+    ):
+        if field_name in fields:
+            value = getattr(overlay, field_name)
+            data[field_name] = None if value in (None, "") else value
+    for field_name in (
+        "skills",
+        "instructions",
+        "pre",
+        "context_commands",
+        "checks",
+        "branches",
+        "strip_env",
+        "keep_env",
+    ):
+        if field_name in fields:
+            value = getattr(overlay, field_name)
+            data[field_name] = list(value) if value else []
+    if "env" in fields:
+        env_value = overlay.env
+        if env_value:
+            merged_env = dict(data.get("env") or {})
+            merged_env.update(env_value)
+            data["env"] = merged_env
+        else:
+            data["env"] = {}
+    for field_name in (
+        "read_only",
+        "discover_apm_resources",
+        "timeout",
+        "thought_max_chars",
+        "worktree",
+        "require_clean_worktree",
+        "delta_review",
+        "revision_brief",
+        "orchestrator_only",
+        "branch_concurrency",
+    ):
+        if field_name in fields:
+            value = getattr(overlay, field_name)
+            if value is not None:
+                data[field_name] = value
+    return StageConfig.model_validate(data)
+
+
+def _apply_budget_profile(
+    base: BudgetConfig, overlay: BudgetProfileConfig
+) -> BudgetConfig:
+    data = base.model_dump()
+    for field_name in overlay.model_fields_set:
+        data[field_name] = getattr(overlay, field_name)
+    return BudgetConfig.model_validate(data)
+
+
+def _apply_retry_profile(base: RetryConfig, overlay: RetryProfileConfig) -> RetryConfig:
+    data = base.model_dump()
+    for field_name in overlay.model_fields_set:
+        data[field_name] = getattr(overlay, field_name)
+    return RetryConfig.model_validate(data)
+
+
+def _apply_guardrails_profile(
+    base: GuardrailsConfig, overlay: GuardrailsProfileConfig
+) -> GuardrailsConfig:
+    data = base.model_dump()
+    for field_name in overlay.model_fields_set:
+        data[field_name] = getattr(overlay, field_name)
+    return GuardrailsConfig.model_validate(data)
+
+
 BlockedByMode = Literal["auto", "required", "off"]
 
 
@@ -1354,6 +1767,14 @@ class FactoryConfig(BaseModel):
         description="Optional [flows.<name>] declarative workflow definitions overriding or extending built-in flows.",
     )
     active_stage: str | None = Field(default=None)
+    default_profile: str | None = Field(
+        default=None,
+        description="Optional named profile selected when no --profile or FACTORY_PROFILE is set.",
+    )
+    active_profile: str | None = Field(
+        default=None,
+        description="Resolved named profile overlaid onto this config, if any.",
+    )
     retry: RetryConfig = Field(default_factory=RetryConfig)
     budget: BudgetConfig = Field(default_factory=BudgetConfig)
     guardrails: GuardrailsConfig = Field(default_factory=GuardrailsConfig)
@@ -1404,6 +1825,14 @@ class FactoryConfig(BaseModel):
     def _normalize_base_branch(cls, value: object) -> str | None:
         """Strip a configured base branch and reject unsafe/ambiguous refs."""
         return validate_base_branch(value)
+
+    @field_validator("default_profile", mode="before")
+    @classmethod
+    def _normalize_default_profile(cls, value: object) -> str | None:
+        """Validate a configured default profile name when present."""
+        if value is None:
+            return None
+        return validate_profile_name(value)
 
     @property
     def config_dir(self) -> Path | None:
@@ -1589,6 +2018,40 @@ class FactoryConfig(BaseModel):
             )
         return flow_name, flow_cfg
 
+    def with_profile(self, profile: ProfileConfig, *, name: str) -> FactoryConfig:
+        """Return a deep-copied config with a named profile overlaid.
+
+        Merge order: ``[agent]``, ``[stage_defaults]`` over existing stages,
+        ``[stages.<name>]`` (creating missing stages), then partial
+        ``[budget]`` / ``[retry]`` / ``[guardrails]`` overlays.
+        """
+        active_name = validate_profile_name(name)
+        updated = self.model_copy(deep=True)
+        updated._config_dir = self._config_dir
+
+        if profile.agent is not None:
+            updated.agent = _apply_agent_profile(updated.agent, profile.agent)
+        if profile.stage_defaults is not None:
+            for stage_name, stage_cfg in list(updated.stages.items()):
+                updated.stages[stage_name] = _apply_stage_profile(
+                    stage_cfg, profile.stage_defaults
+                )
+        for stage_name, stage_overlay in profile.stages.items():
+            base_stage = updated.stages.get(stage_name, StageConfig())
+            updated.stages[stage_name] = _apply_stage_profile(base_stage, stage_overlay)
+        if profile.budget is not None:
+            updated.budget = _apply_budget_profile(updated.budget, profile.budget)
+        if profile.retry is not None:
+            updated.retry = _apply_retry_profile(updated.retry, profile.retry)
+        if profile.guardrails is not None:
+            updated.guardrails = _apply_guardrails_profile(
+                updated.guardrails, profile.guardrails
+            )
+
+        updated.active_profile = active_name
+        _validate_branch_concurrency(updated)
+        return updated
+
     def with_fleet_overlay(
         self, fleet_config_path: Path | None = None
     ) -> FactoryConfig:
@@ -1668,6 +2131,7 @@ class FactoryConfig(BaseModel):
         config_path: Path | None = None,
         *,
         allow_user_defaults: bool = True,
+        profile: str | None = None,
     ) -> FactoryConfig:
         """Load from an explicit config path or auto-discover in the workspace.
 
@@ -1676,27 +2140,48 @@ class FactoryConfig(BaseModel):
         file (``USER_CONFIG_FILES``), then built-in defaults. `allow_user_defaults`
         opts out of the user-level fallback so fleet repos never inherit the
         operator's personal settings.
+
+        A named profile selected via `profile`, ``FACTORY_PROFILE``, or a
+        ``default_profile`` overlays the loaded base config.
         """
         if config_path is not None:
             resolved = (
                 config_path if config_path.is_absolute() else (workspace / config_path)
             )
-            return cls.from_file(resolved)
-
-        for rel_path in DEFAULT_CONFIG_FILES:
-            candidate = workspace / rel_path
-            if candidate.exists():
-                return cls.from_file(candidate)
-
-        if allow_user_defaults:
-            for user_path in USER_CONFIG_FILES:
-                candidate = user_path.expanduser()
+            cfg = cls.from_file(resolved)
+        else:
+            cfg = None
+            for rel_path in DEFAULT_CONFIG_FILES:
+                candidate = workspace / rel_path
                 if candidate.exists():
-                    return cls.from_file(candidate)
+                    cfg = cls.from_file(candidate)
+                    break
+            if cfg is None and allow_user_defaults:
+                for user_path in USER_CONFIG_FILES:
+                    candidate = user_path.expanduser()
+                    if candidate.exists():
+                        cfg = cls.from_file(candidate)
+                        break
+            if cfg is None:
+                cfg = cls()
+                cfg._config_dir = workspace.resolve()
 
-        cfg = cls()
-        cfg._config_dir = workspace.resolve()
-        return cfg
+        user_default_profile = (
+            _read_user_default_profile() if allow_user_defaults else None
+        )
+        selected = resolve_profile_name(
+            profile,
+            os.environ.get("FACTORY_PROFILE"),
+            user_default_profile,
+            cfg.default_profile,
+        )
+        if selected is None:
+            return cfg
+        profile_path = find_profile_file(
+            selected, workspace, allow_user_defaults=allow_user_defaults
+        )
+        profile_cfg = ProfileConfig.from_file(profile_path)
+        return cfg.with_profile(profile_cfg, name=selected)
 
     def resolve_stage(
         self, stage_name: str, workspace: Path | None = None

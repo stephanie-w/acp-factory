@@ -65,6 +65,12 @@ uv tool install -e .
 
 Persona, prompt, and skill paths in a config file resolve relative to that config file's directory, so a user-level config can reference shared assets without copying them into every repository. Fleet runs intentionally skip the user-level fallback so bare target repos never inherit the operator's personal `pre`/`checks` settings.
 
+### Named Profiles
+
+For machine- or agent-specific overrides without editing tracked `.factory/config.toml`, use a named profile: `--profile <name>` on `run`, `issue`, `review`, `next`, `status`, or `audit`, or `FACTORY_PROFILE=<name>`, or `default_profile` in your user/base config. Precedence is `--profile` > `FACTORY_PROFILE` > user `default_profile` > repo `default_profile`. Profiles are looked up at `<workspace>/.factory/profiles/<name>.toml`, then the main repo root's `.factory/profiles/<name>.toml`, then `~/.config/acp-factory/profiles/<name>.toml`, then `~/.acp-factory/profiles/<name>.toml`.
+
+Profiles overlay any subset of `[agent]`, `[stage_defaults]`, `[stages.<name>]`, `[budget]`, `[retry]`, and `[guardrails]`. Use `""` to clear an inherited string (e.g. `mode = ""`) and `[]` to clear an inherited list (e.g. `branches = []`). `acp-factory audit --profile work-copilot --json` validates the merged config at 0 tokens. See [`docs/configuration.md`](docs/configuration.md#named-profiles---profile-factory_profile-default_profile) for the full schema and an ADR-0002-aligned `work-copilot` example.
+
 Run artifacts are stored outside the workspace. `runs_dir` (top-level) selects the run-artifact directory, and `FACTORY_RUNS_DIR` takes precedence over it. Relative values anchor at the main repository root, so the main checkout and `.worktrees/issue-*` worktrees share one directory. When both are unset, artifacts go to a repo-scoped XDG data directory:
 
 ```text

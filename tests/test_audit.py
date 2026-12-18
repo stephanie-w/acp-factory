@@ -1815,3 +1815,90 @@ def test_cli_audit_forwards_check_shell_flag(tmp_path: Path) -> None:
         )
     assert res.exit_code == 0
     assert mock_audit.call_args.kwargs["check_shell"] is True
+
+
+@pytest.mark.asyncio
+async def test_run_audit_profile_merges_config_and_reports(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """AC-5: audit validates the merged profile config and reports its profile."""
+    from io import StringIO
+
+    from rich.console import Console
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.delenv("FACTORY_PROFILE", raising=False)
+    workspace = tmp_path / "ws"
+    (workspace / ".factory" / "profiles").mkdir(parents=True)
+    (workspace / ".factory" / "config.toml").write_text(
+        """\
+version = "1"
+[agent]
+name = "base-missing"
+command = ["base-missing"]
+[stages.build]
+agent = "base-missing"
+[stages.review]
+agent = "base-missing"
+branches = [{ name = "security", prompt = "review security" }]
+branch_concurrency = 1
+""",
+        encoding="utf-8",
+    )
+    (workspace / ".factory" / "profiles" / "work-copilot.toml").write_text(
+        f"""\
+[agent]
+name = "fake"
+command = {json.dumps([sys.executable, "--acp"])}
+
+[stage_defaults]
+agent = "fake"
+
+[stages.review]
+branches = []
+branch_concurrency = 1
+
+[budget]
+max_tokens_per_run = 250000
+max_turns = 8
+
+[guardrails]
+enabled = true
+""",
+        encoding="utf-8",
+    )
+
+    report = await run_audit(
+        workspace, profile="work-copilot", spawner=cast(Any, _FakeStageSpawner())
+    )
+
+    assert report.profile == "work-copilot"
+    assert "fake" in report.handshakes
+    assert "base-missing" not in report.handshakes
+    payload = report.to_dict()
+    assert payload["profile"] == "work-copilot"
+
+    rendered = StringIO()
+    render_audit_report(report, out=Console(file=rendered, force_terminal=False))
+    assert "Profile: work-copilot" in rendered.getvalue()
+
+
+def test_cli_audit_forwards_profile_flag(tmp_path: Path) -> None:
+    """AC-5: `audit --profile <name> --json` forwards the profile and serializes it."""
+    runner = CliRunner()
+    ok_report = AuditReport(workspace=str(tmp_path), profile="work-copilot")
+    with patch("acp_factory.cli.run_audit", return_value=ok_report) as mock_audit:
+        res = runner.invoke(
+            app,
+            [
+                "audit",
+                "--workspace",
+                str(tmp_path),
+                "--profile",
+                "work-copilot",
+                "--json",
+            ],
+        )
+    assert res.exit_code == 0
+    assert mock_audit.call_args.kwargs["profile"] == "work-copilot"
+    assert json.loads(res.stdout)["profile"] == "work-copilot"

@@ -165,6 +165,13 @@ def run_cmd(
             help="Path to .factory/config.toml or factory.yaml configuration file.",
         ),
     ] = None,
+    profile: Annotated[
+        str | None,
+        typer.Option(
+            "--profile",
+            help="Named config profile to overlay onto the base config.",
+        ),
+    ] = None,
     workspace: Annotated[
         Path,
         typer.Option(
@@ -383,7 +390,7 @@ def run_cmd(
             raise typer.Exit(code=1) from exc
 
     try:
-        cfg = FactoryConfig.discover(resolved_workspace, config_file)
+        cfg = FactoryConfig.discover(resolved_workspace, config_file, profile=profile)
         effective_task = task_opt or task_arg
         budget = ctx.obj or {}
         eff_max_tokens = (
@@ -486,6 +493,13 @@ def issue_cmd(
         Path | None,
         typer.Option("--config", "-c", help="Path to configuration file."),
     ] = None,
+    profile: Annotated[
+        str | None,
+        typer.Option(
+            "--profile",
+            help="Named config profile to overlay onto the base config.",
+        ),
+    ] = None,
     dry_run: Annotated[
         bool | None,
         typer.Option(
@@ -562,6 +576,7 @@ def issue_cmd(
                 flow_override=flow,
                 force=force,
                 config_file=config_file,
+                profile=profile,
                 dry_run=dry_run,
                 display=_quiet_display(ctx),
                 verbose=verbose,
@@ -652,6 +667,13 @@ def review_cmd(
         Path | None,
         typer.Option("--config", "-c", help="Path to configuration file."),
     ] = None,
+    profile: Annotated[
+        str | None,
+        typer.Option(
+            "--profile",
+            help="Named config profile to overlay onto the base config.",
+        ),
+    ] = None,
     dry_run: Annotated[
         bool | None,
         typer.Option(
@@ -682,6 +704,7 @@ def review_cmd(
                 create_pr=create_pr,
                 pr_title=title,
                 config_file=config_file,
+                profile=profile,
                 dry_run=dry_run,
                 display=_quiet_display(ctx),
                 verbose=verbose,
@@ -732,6 +755,13 @@ def next_cmd(
     config_file: Annotated[
         Path | None,
         typer.Option("--config", "-c", help="Path to configuration file."),
+    ] = None,
+    profile: Annotated[
+        str | None,
+        typer.Option(
+            "--profile",
+            help="Named config profile to overlay onto the base config.",
+        ),
     ] = None,
     fleet: Annotated[
         bool | None,
@@ -816,7 +846,9 @@ def next_cmd(
         )
         eff_max_cost = max_cost if max_cost is not None else budget.get("max_cost")
         eff_max_turns = max_turns if max_turns is not None else budget.get("max_turns")
-        base_cfg = FactoryConfig.discover(resolved_workspace, config_file)
+        base_cfg = FactoryConfig.discover(
+            resolved_workspace, config_file, profile=profile
+        )
         use_fleet = _resolve_use_fleet(fleet, fleet_config_file, base_cfg)
 
         if use_fleet:
@@ -908,6 +940,7 @@ def next_cmd(
                 resolved_workspace,
                 t.issue_number,
                 config_file=config_file,
+                profile=profile,
                 dry_run=dry_run,
                 display=_quiet_display(ctx),
                 verbose=verbose,
@@ -1022,6 +1055,13 @@ def status_cmd(
         Path | None,
         typer.Option("--config", "-c", help="Path to configuration file."),
     ] = None,
+    profile: Annotated[
+        str | None,
+        typer.Option(
+            "--profile",
+            help="Named config profile to overlay onto the base config.",
+        ),
+    ] = None,
     fleet: Annotated[
         bool | None,
         typer.Option(
@@ -1050,7 +1090,9 @@ def status_cmd(
     resolved_workspace = workspace.resolve()
 
     async def _show_status() -> None:
-        base_cfg = FactoryConfig.discover(resolved_workspace, config_file)
+        base_cfg = FactoryConfig.discover(
+            resolved_workspace, config_file, profile=profile
+        )
         use_fleet = _resolve_use_fleet(fleet, fleet_config_file, base_cfg)
 
         if use_fleet:
@@ -2229,6 +2271,13 @@ def audit_command(
             help="Path to .factory/config.toml (auto-discovered in workspace if omitted).",
         ),
     ] = None,
+    profile: Annotated[
+        str | None,
+        typer.Option(
+            "--profile",
+            help="Named config profile to overlay onto the base config before auditing.",
+        ),
+    ] = None,
     check_pre: Annotated[
         bool,
         typer.Option(
@@ -2286,6 +2335,7 @@ def audit_command(
                 run_audit(
                     workspace=workspace,
                     config_path=config,
+                    profile=profile,
                     agent_override=agent,
                     agent_cmd_override=agent_cmd,
                     target_stage=stage,
