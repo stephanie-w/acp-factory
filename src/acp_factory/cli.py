@@ -47,6 +47,13 @@ from .runner.worktree import (
     WorktreeManager,
     ensure_workspace_git_sync,
 )
+from .scaffold import (
+    format_acpterm_readiness_hint,
+    inspect_acpterm_readiness,
+    parse_stage_agent_overrides,
+    render_multi_stage_config,
+    resolve_agent_profile,
+)
 from .task import (
     IssueBlocker,
     TaskContext,
@@ -1190,6 +1197,20 @@ def init_cmd(
             help="Overwrite existing configuration files if present.",
         ),
     ] = False,
+    agent: Annotated[
+        str | None,
+        typer.Option(
+            "--agent",
+            help="Scaffold .factory/config.toml for a single agent (defaults to opencode).",
+        ),
+    ] = None,
+    stage_agent: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--stage-agent",
+            help="Override a stage agent as <stage>=<agent> (repeatable).",
+        ),
+    ] = None,
 ) -> None:
     """Create starter acp-factory configuration (.factory/ multi-stage by default)."""
     if multi_stage and single_stage:
@@ -1198,7 +1219,22 @@ def init_cmd(
         )
         raise typer.Exit(code=1)
 
+    if single_stage and (agent is not None or stage_agent):
+        console.print(
+            "[bold red]--single-stage cannot be combined with --agent or "
+            "--stage-agent.[/bold red]"
+        )
+        raise typer.Exit(code=1)
+
     if not single_stage:
+        try:
+            stage_overrides = parse_stage_agent_overrides(stage_agent)
+            default_agent = "opencode" if agent is None else agent
+            resolve_agent_profile(default_agent)
+        except ValueError as exc:
+            console.print(f"[bold red]Invalid agent configuration:[/bold red] {exc}")
+            raise typer.Exit(code=1) from exc
+
         base_dir = (
             path.resolve()
             if path.is_dir() or not path.suffix
@@ -1226,14 +1262,26 @@ def init_cmd(
             )
             raise typer.Exit(code=1) from exc
 
+        if agent is None and not stage_overrides:
+            config_text = template_contents["config.toml"]
+            referenced_agents = ("opencode",)
+        else:
+            config_text = render_multi_stage_config(default_agent, stage_overrides)
+            referenced_agents = (default_agent, *stage_overrides.values())
+
         factory_dir.mkdir(parents=True, exist_ok=True)
-        config_toml.write_text(template_contents["config.toml"], encoding="utf-8")
+        config_toml.write_text(config_text, encoding="utf-8")
         console.print(f"[bold green]✓ Created[/bold green] {config_toml}")
 
         apm_file = base_dir / "apm.yml"
         if not apm_file.exists() or force:
             apm_file.write_text(template_contents["apm.yml"], encoding="utf-8")
             console.print(f"[bold green]✓ Created[/bold green] {apm_file}")
+
+        readiness = inspect_acpterm_readiness(referenced_agents)
+        hint = format_acpterm_readiness_hint(readiness)
+        if hint is not None:
+            console.print(hint, markup=False, soft_wrap=True)
         return
 
     target = (path / "factory.yaml").resolve() if path.is_dir() else path.resolve()

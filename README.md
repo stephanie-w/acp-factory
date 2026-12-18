@@ -115,6 +115,15 @@ This creates:
 
 Plain `init` now defaults to this multi-stage layout. For backward compatibility, `--multi-stage` remains accepted as a no-op, and `acp-factory init --single-stage` still scaffolds a simple single-file `factory.yaml`.
 
+Scaffold for a different ACP agent or a multi-agent stage mix:
+
+```bash
+acp-factory init --agent copilot
+acp-factory init --agent opencode --stage-agent spec=agy --stage-agent review=copilot
+```
+
+`--agent <name>` adapts `.factory/config.toml` to a built-in profile (`opencode`, `copilot`, `agy`, `kiro`) or custom agent, and repeatable `--stage-agent <stage>=<agent>` overrides individual stages. `init` also checks `~/.acpterm/config.json` read-only and prints any missing `"agents"` entries. See the [ACP Agent Guides](docs/agents/README.md) for per-agent configuration and capability details.
+
 ### 2. Run a GitHub Issue Workflow (or Dry-Run)
 
 Check the queue of open `factory:*` issues and local `.worktrees/`:
