@@ -2563,6 +2563,47 @@ def test_profile_precedence_allow_user_defaults_false_skips_user_global(
     assert ".config/acp-factory/profiles" not in str(excinfo.value)
 
 
+def test_profile_precedence_allow_user_defaults_false_ignores_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """AC-2: fleet target discovery ignores FACTORY_PROFILE (machine-local selector)."""
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    workspace = tmp_path / "repo"
+    (workspace / ".factory").mkdir(parents=True)
+    (workspace / ".factory" / "config.toml").write_text(
+        'version = "1"\n[agent]\nname = "base-agent"\n', encoding="utf-8"
+    )
+    monkeypatch.setenv("FACTORY_PROFILE", "work-copilot")
+
+    cfg = FactoryConfig.discover(workspace, allow_user_defaults=False)
+    assert cfg.active_profile is None
+    assert cfg.agent.name == "base-agent"
+
+
+def test_profile_precedence_explicit_selection_skips_user_config(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """AC-2: an explicit env/CLI profile does not parse unrelated user configs."""
+    home = tmp_path / "home"
+    user_dir = home / ".acp-factory"
+    user_dir.mkdir(parents=True)
+    (user_dir / "config.toml").write_text("not = [valid toml", encoding="utf-8")
+    monkeypatch.setenv("HOME", str(home))
+    workspace = tmp_path / "repo"
+    (workspace / ".factory").mkdir(parents=True)
+    (workspace / ".factory" / "config.toml").write_text(
+        'version = "1"\n', encoding="utf-8"
+    )
+    _write_repo_profile(workspace, "cli", '[agent]\nname = "cli-agent"\n')
+    _write_repo_profile(workspace, "env", '[agent]\nname = "env-agent"\n')
+
+    assert FactoryConfig.discover(workspace, profile="cli").active_profile == "cli"
+    monkeypatch.setenv("FACTORY_PROFILE", "env")
+    assert FactoryConfig.discover(workspace).active_profile == "env"
+
+
 def test_profile_lookup_order_errors_and_invalid_files(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

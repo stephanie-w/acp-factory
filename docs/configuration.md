@@ -38,6 +38,9 @@ fields inherit the base config. Explicit clearing removes inherited values: `""`
 nullable strings (`model`, `mode`, `thought_level`, `persona`, `prompt`, `stage.agent`),
 and `[]` clears inherited lists (`branches`, `checks`, `pre`, etc.). Unknown profile
 names fail fast while listing every searched path; unknown profile keys fail validation.
+Because repo-local profiles are searched before user-global ones, a tracked
+`.factory/profiles/<name>.toml` shadows a same-named user-global profile; use
+`acp-factory audit --profile <name>` to confirm which profile merged.
 
 ```toml
 # .factory/profiles/work-copilot.toml

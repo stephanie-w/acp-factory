@@ -2166,12 +2166,13 @@ class FactoryConfig(BaseModel):
                 cfg = cls()
                 cfg._config_dir = workspace.resolve()
 
-        user_default_profile = (
-            _read_user_default_profile() if allow_user_defaults else None
-        )
+        env_profile = os.environ.get("FACTORY_PROFILE")
+        user_default_profile = None
+        if allow_user_defaults and profile is None and env_profile in (None, ""):
+            user_default_profile = _read_user_default_profile()
         selected = resolve_profile_name(
             profile,
-            os.environ.get("FACTORY_PROFILE"),
+            env_profile if allow_user_defaults else None,
             user_default_profile,
             cfg.default_profile,
         )
