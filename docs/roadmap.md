@@ -1,0 +1,84 @@
+# Roadmap & Strategic Proposals
+
+High-leverage engineering proposals to evolve `acp-factory` from a single-operator orchestrator into a portable, sandboxed, self-benchmarking autonomous software factory.
+
+Proposals here are directional; empirical hypotheses live in [`docs/experimentations.md`](experimentations.md), and settled architectural decisions are recorded in [`docs/adr/`](adr/README.md).
+
+---
+
+## Summary & Suggested Order
+
+| Priority | Proposal | Primary Payoff | Related |
+| :--- | :--- | :--- | :--- |
+| **P1** | [1. Agent & Environment Profiles + Harness Audit Rules](#1-agent--environment-profiles--harness-audit-rules) | Eliminates multi-environment config drift (`opencode` / `copilot` / `kiro` / `agy`) | [`docs/agents/`](agents/README.md), [`docs/configuration.md`](configuration.md) |
+| **P2** | [2. Automated A/B Benchmark Harness](#2-automated-ab-benchmark-harness) | Turns prompt, toolset, and CLI-upgrade decisions into hard numbers | [`docs/experimentations.md`](experimentations.md), [`docs/transcript-inspection.md`](transcript-inspection.md) |
+| **P3** | [3. Low-Latency Guardrails & OS-Level Sandboxing](#3-low-latency-guardrails--os-level-sandboxing) | Cuts ~1.4s/call hook tax and enforces kernel-level `read_only` isolation | [ADR-0002](adr/0002-no-userspace-read-only-shell-allowlist.md), [`docs/guardrails.md`](guardrails.md) |
+| **P4** | [4. Codebase Navigation & Cross-Stage Handoff](#4-codebase-navigation--cross-stage-handoff) | Reduces exploration token burn on large repositories | [`docs/token-economy.md`](token-economy.md) |
+| **P5** | [5. Unattended Fleet Resilience](#5-unattended-fleet-resilience) | Enables reliable overnight/unattended runs with resume & quota fallback | [`docs/fleet-orchestration.md`](fleet-orchestration.md), [`docs/scheduling.md`](scheduling.md) |
+
+---
+
+## 1. Agent & Environment Profiles + Harness Audit Rules
+
+### Problem
+Moving between environments (e.g., personal `opencode`/`agy`, work `copilot`/`kiro`, and headless CI) currently requires maintaining separate `.factory/config.toml` copies and manually remembering per-agent `~/.acpterm/config.json` flags (`--excluded-tools`, `--workspace-trust`, isolated `COPILOT_HOME`, `read_only`, `branch_concurrency`, `mode`).
+
+### Proposed Direction
+- **Named config overlays / profiles:** Support thin agent/environment overlays (e.g., `--profile work-copilot` / `FACTORY_PROFILE=kiro`) that merge agent/stage/budget overrides on top of a repo-local, agent-agnostic `.factory/config.toml`.
+- **Proactive harness checks in `acp-factory audit`:** Extend zero-token `audit` to warn on known harness footguns before any LLM tokens are spent:
+  - Copilot alias missing `--excluded-tools skill task glob --no-ask-user` ([`docs/agents/copilot.md`](agents/copilot.md)).
+  - Kiro `v3` alias missing `--workspace-trust untrusted` ([`docs/agents/kiro.md`](agents/kiro.md)).
+  - Saved interactive approvals or conflicting global settings that silently bypass `factory-guardrails`.
+
+---
+
+## 2. Automated A/B Benchmark Harness
+
+### Problem
+Prompt refinements, tool exclusions (EXP-001), model swaps, and agent CLI upgrades (`copilot 1.0.x`, `kiro 3.11.x`) are currently evaluated via ad-hoc single runs, making regressions easy to miss until they hit a real ticket.
+
+### Proposed Direction
+- **Frozen local benchmark suite:** Curate 3–5 small, self-contained local tasks/branches (starting from `demos/pagination_api` plus 2–3 representative repo tasks) runnable offline with zero GitHub mutations.
+- **Side-by-side comparison runner:** Execute Baseline (A) vs. Variant (B) and aggregate `acp-factory stats --json` into a single comparison report covering:
+  - Validator pass rate & retry count,
+  - `inputTokens`, `outputTokens`, `cachedReadTokens`, `totalTokens`, and USD cost,
+  - Tool-call counts, guardrail denials, and wall-clock duration.
+- **First target:** Run [EXP-001](experimentations.md#exp-001-sandboxed-single-tool-bash-only-agent-execution) (`bash`-only vs. minimal allowlist vs. default toolset) on Copilot and `opencode`.
+
+---
+
+## 3. Low-Latency Guardrails & OS-Level Sandboxing
+
+### Problem
+1. **Per-call hook latency:** `factory-guardrails` currently spawns a fresh Python process (`python -m acp_factory.runner.guardrails`) on every permissioned shell call (~1.4s/call on Copilot/Kiro, adding ~15–25s per turn).
+2. **Userspace-only enforcement gaps:** Agents that skip ACP `session/request_permission` (such as `agy` or workspace-local built-in tools like Copilot's `glob`) cannot be contained by userspace permission hooks alone, and `branch_concurrency > 1` remains constrained when `read_only = false`.
+
+### Proposed Direction
+- **In-process / persistent guardrail evaluation:** Evaluate `evaluate_permission_request` in-process (when `acpterm` supports callable permission hooks) or via a single long-lived helper process per run to eliminate Python startup overhead on every tool call.
+- **First-class OS sandbox wrapper:** Support wrapping spawned ACP agents in a kernel-level sandbox (`bwrap` on Linux, container/Seatbelt, or native Copilot `--sandbox` / Kiro `3.11.1+` ACP sandbox settings) with:
+  - Read-only workspace mounts for `triage`, `spec`, `review`, `refactor-plan`, and `refactor-review`,
+  - Workspace-only read-write mounts for `build` and `refactor-apply`,
+  - Unmounted/inaccessible `.env` and `runs_dir` outside `retro`.
+
+---
+
+## 4. Codebase Navigation & Cross-Stage Handoff
+
+### Problem
+On large work repositories, a disproportionate share of tokens is spent re-exploring the same files across `triage`, `spec`, `build`, and `review`—especially when agents read 1,000+ line modules just to locate relevant classes or entrypoints.
+
+### Proposed Direction
+- **Stateless CLI symbol/outline helper (zero MCP, zero daemon):** Provide a lightweight CLI utility (Tree-sitter or language AST/ctags) invoked via `bash` that prints `file:start-end` class/function/import skeletons so agents can map large files in ~30 lines before making targeted windowed reads. Works identically across `opencode`, `copilot`, `kiro`, and `agy` even where MCP servers are disallowed.
+- **Structured cross-stage context handoff:** Carry verified `file:line` anchors, touched-symbol maps, and key invariants from `triage` → `spec` → `build` → `review` so downstream stages start directly at the relevant code instead of re-scanning the repo.
+
+---
+
+## 5. Unattended Fleet Resilience
+
+### Problem
+Interrupted, rate-limited, or timed-out runs currently require manual intervention or full stage restarts. (Persisting partial artifacts on `KeyboardInterrupt`/`CancelledError` via `#228` gives visibility, but does not yet recover progress.)
+
+### Proposed Direction
+- **Quota & rate-limit aware fallback:** Detect provider throttling or quota exhaustion and either back off cleanly or fall back to a configured secondary model/agent instead of burning retry attempts.
+- **Worktree & session resume:** Allow resuming an interrupted or timed-out `build` / `refactor-apply` stage from its preserved `.worktrees/issue-<id>` state (and ACP `session/load` when supported) rather than discarding partial edits.
+- **Fleet daily budget caps:** Add aggregate per-day / per-fleet token and cost ceilings for unattended scheduled runs ([`docs/scheduling.md`](scheduling.md)).
