@@ -11,6 +11,7 @@ Each experiment follows the reproducible A/B measurement workflow in [`docs/tran
 | ID | Experiment | Status | Target Stage(s) | Outcome / Link |
 | :--- | :--- | :--- | :--- | :--- |
 | [EXP-001](#exp-001-sandboxed-single-tool-bash-only-agent-execution) | Sandboxed Single-Tool (`bash`-Only) Agent Execution | `Proposed` | `spec`, `review`, `build` | — |
+| [EXP-002](#exp-002-cli-code-indexer-skill-for-token-efficient-exploration) | CLI Code-Indexer Skill (`code-indexer-cli`) for Exploration | `Concluded (Pivot)` | `spec` | Passive skill adoption too inconsistent; pivot to deterministic pre-injection |
 
 ---
 
@@ -68,3 +69,45 @@ Compare three variants on 3–5 identical implementation tickets:
 - Excluding just 4 built-in Copilot tools (`--excluded-tools skill task glob --no-ask-user`) eliminated `skill` lookup misfires, subagent delegation, and `.gitignore`-blind root `glob("*")` dumps (`19,921` chars / 678 `.venv` paths → `388` chars via `git ls-files`).
 - On the same 2-file review + security run, `security-auditor` dropped from `114,219` tokens to `16,223` tokens (`62,475` total across `review` + `security`), with 0 denials and Attempt 1/1 pass.
 - Next step for Phase 1/2: benchmark Copilot's `--available-tools` allowlist (`bash`-only vs. `bash` + `view` [+ `edit`/`apply_patch`]) across 3–5 real tickets per the A/B protocol above.
+
+---
+
+## EXP-002: CLI Code-Indexer Skill (`code-indexer-cli`) for Exploration
+
+- **Status**: `Concluded (Pivot)`
+- **Date**: 2026-12-18
+- **Related**: [`docs/roadmap.md`](roadmap.md) (Proposal 4), [`docs/token-economy.md`](token-economy.md), [#229](https://github.com/stephanie-w/acp-factory/issues/229)
+
+### Hypothesis
+Attaching a lightweight, non-MCP AST CLI (`code-indexer outline` / `search` / `get_source` / `find-imports`) via an inlined `code-indexer-cli` skill (`resource_dirs = ["~/DEV/code-indexer"]`) should reduce exploration tool calls and token usage on large Python modules (`cli.py`, `config.py`, `audit.py`) compared to raw `rg` + `sed` + `read`.
+
+### Setup
+- **Target**: Issue `#184` (`spec` stage, `--dry-run`, `opencode 2.3.2`, `mode = "plan"`, `read_only = false`, `[guardrails] enabled = true`).
+- **Baseline (A)**: `skills = ["spec-writer"]`.
+- **Treatment (B)**: `resource_dirs = ["/home/stephanie/DEV/code-indexer"]`, `skills = ["spec-writer", "code-indexer-cli"]` with an explicit top-level rule directing the model to prefer `code-indexer` over `rg` / full-file `read`.
+
+### Results
+
+#### `deepseek/deepseek-flash`
+| Run | Variant | `code-indexer` calls | Total calls | Wall time | Tokens | Cost |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: |
+| `4fc647` | Baseline A | 0 | 12 | 30s | 25,954 | $0.0058 |
+| `6fac8f` | Treatment B1 *(pre-`Annotated` fix)* | **1** (`outline`) | **8** | **28s** | 30,846 | $0.0066 |
+| `61ceb3` | Treatment B2 *(post-`Annotated` fix)* | **0** | 15 | 41s | 23,317 | $0.0054 |
+
+#### `deepseek/deepseek-v4-pro`
+| Run | Variant | `execute` / `code-indexer` calls | Built-in `read`/`grep`/`glob` | Wall time | Tokens | Cost |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: |
+| `a06a34` | Baseline A | 0 / 0 | 22 | 135s | 56,943 | $0.0637 |
+| `7395a4` | Treatment B | **0 / 0** | 33 | 202s | 82,860 | $0.0979 |
+
+*(Note: both `v4-pro` runs also caught a real ADR-0002 contradiction in `#184`'s `copilot-ro` acceptance hint and correctly escalated to `STATUS: NEEDS_HUMAN`, whereas `deepseek-flash` missed it.)*
+
+### Conclusions & Pivot
+1. **Passive CLI skills do not reliably override native exploration tools**:
+   - `deepseek-flash` invoked `code-indexer outline` on only 1 of 2 treatment runs (where it did cut tool calls by 33%, 12 → 8).
+   - `deepseek-v4-pro` made **0 `shell` calls** across 55 total tool calls in `mode = "plan"`, staying 100% inside OpenCode's native `read`/`grep`/`glob` tools.
+2. **Concrete engineering wins shipped from running EXP-002**:
+   - Fixed [#229](https://github.com/stephanie-w/acp-factory/issues/229) (`resource_dirs` overlays previously broke bundled `$FACTORY_SKILLS_DIR/.../validate_*.py` checks at runtime while `acp-factory audit` reported `PASS`).
+   - Fixed `code-indexer outline` signature bloat on `Annotated[T, typer.Option(...)]` by unwrapping `Annotated[T, ...]` → `T` (`cli.py` outline dropped **77%**, from 19,521 chars to 4,448 chars).
+3. **Pivot**: Do not rely on passive skills to steer agents toward CLI code-indexers when native `read`/`grep`/`glob` are enabled. Future token-economy work should instead use **deterministic orchestrator pre-injection** (e.g., auto-injecting compact `code-indexer outline` skeletons of diff-touched files into `review-prime`) or pair CLI tools with `EXP-001` (`bash`-only / reduced native toolsets).
