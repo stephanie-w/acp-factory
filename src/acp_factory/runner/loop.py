@@ -160,6 +160,7 @@ async def run_issue_stage(
     flow_override: str | None = None,
     force: bool = False,
     config_file: Path | None = None,
+    profile: str | None = None,
     dry_run: bool | None = None,
     display: FactoryDisplay | None = None,
     verbose: bool = False,
@@ -186,7 +187,9 @@ async def run_issue_stage(
     ui = display or FactoryDisplay()
     resolved_workspace = workspace.resolve()
     await ensure_workspace_git_sync(resolved_workspace, offline=offline, display=ui)
-    base_cfg = base_config or FactoryConfig.discover(resolved_workspace, config_file)
+    base_cfg = base_config or FactoryConfig.discover(
+        resolved_workspace, config_file, profile=profile
+    )
     effective_dry_run = base_cfg.dry_run if dry_run is None else dry_run
     gh = github or _LoopGitHubAdapter(blocked_by_mode=base_cfg.github.blocked_by)
 
@@ -437,6 +440,7 @@ async def run_branch_review(
     create_pr: bool = False,
     pr_title: str | None = None,
     config_file: Path | None = None,
+    profile: str | None = None,
     dry_run: bool | None = None,
     display: FactoryDisplay | None = None,
     verbose: bool = False,
@@ -450,7 +454,7 @@ async def run_branch_review(
     ui = display or FactoryDisplay()
     resolved_workspace = workspace.resolve()
     await ensure_workspace_git_sync(resolved_workspace, offline=offline, display=ui)
-    base_cfg = FactoryConfig.discover(resolved_workspace, config_file)
+    base_cfg = FactoryConfig.discover(resolved_workspace, config_file, profile=profile)
     effective_dry_run = base_cfg.dry_run if dry_run is None else dry_run
     explicit_base = validate_base_branch(base)
     effective_base = (

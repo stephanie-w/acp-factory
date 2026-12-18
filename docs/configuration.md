@@ -15,6 +15,68 @@ This guide covers how `acp-factory` discovers configuration, the key sections of
 
 > **Note:** Fleet runs (`acp-factory next --fleet`) intentionally skip user-level fallback so target repositories do not inherit personal `pre`/`checks` settings.
 
+### Named Profiles (`--profile`, `FACTORY_PROFILE`, `default_profile`)
+
+Named profiles keep `.factory/config.toml` agent-agnostic in git and overlay machine-
+or agent-specific settings at runtime. Selection precedence (highest first):
+
+1. `--profile <name>` on `run`, `issue`, `review`, `next`, `status`, or `audit`.
+2. `FACTORY_PROFILE=<name>` (empty string is treated as unset).
+3. `default_profile` in the first existing user-level config (`~/.acp-factory/config.toml`, then `~/.config/acp-factory/config.toml`) that defines it.
+4. `default_profile` in the loaded repo/base config.
+
+Profile files are looked up in order (first existing wins):
+
+1. `<workspace>/.factory/profiles/<name>.toml`
+2. `<main_repo_root>/.factory/profiles/<name>.toml` (for linked worktrees)
+3. `~/.config/acp-factory/profiles/<name>.toml`
+4. `~/.acp-factory/profiles/<name>.toml`
+
+A profile may overlay any subset of `[agent]`, `[stage_defaults]` (applied to every
+existing stage), `[stages.<name>]`, `[budget]`, `[retry]`, and `[guardrails]`. Omitted
+fields inherit the base config. Explicit clearing removes inherited values: `""` clears
+nullable strings (`model`, `mode`, `thought_level`, `persona`, `prompt`, `stage.agent`),
+and `[]` clears inherited lists (`branches`, `checks`, `pre`, etc.). Unknown profile
+names fail fast while listing every searched path; unknown profile keys fail validation.
+Because repo-local profiles are searched before user-global ones, a tracked
+`.factory/profiles/<name>.toml` shadows a same-named user-global profile; use
+`acp-factory audit --profile <name>` to confirm which profile merged.
+
+```toml
+# .factory/profiles/work-copilot.toml
+[agent]
+name = "copilot"
+model = ""
+mode = ""
+thought_level = ""
+read_only = false
+
+[stage_defaults]
+agent = "copilot"
+model = ""
+mode = ""
+thought_level = ""
+read_only = false
+
+[stages.review]
+branches = []
+branch_concurrency = 1
+checks = ["validate-review"]
+
+[budget]
+max_tokens_per_run = 250000
+max_turns = 8
+
+[guardrails]
+enabled = true
+```
+
+Run `acp-factory audit --profile work-copilot --json` to validate the merged config
+with the resolved profile agent(s) at zero tokens (preserving ADR-0002: `read_only =
+false` with `[guardrails] enabled = true`, no permission-bypass flags). Fleet target
+repos skip user-global `default_profile` and user profile directories so personal
+machine profiles never leak into fleet runs.
+
 ---
 
 ## 2. Top-Level Settings

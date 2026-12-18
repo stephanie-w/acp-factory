@@ -25,6 +25,9 @@ from acp_factory.config import (
     FactoryConfig,
     StageConfig,
     _merge_agent_config,
+    find_profile_file,
+    resolve_profile_name,
+    validate_profile_name,
 )
 
 
@@ -2410,3 +2413,511 @@ def test_resolve_repo_stage_overlays_base_branch_without_leaking(
         central.resolve_repo_stage("build", sibling, workspace=tmp_path).base_branch
         == "trunk"
     )
+
+
+# ---------------------------------------------------------------------------
+# Named config profiles (issue #231)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("name", ["work-copilot", "ci.fast_1", "Home_2"])
+def test_profile_name_accepts_valid_identifiers(name: str) -> None:
+    """AC-1: valid profile identifiers are accepted (and stripped)."""
+    assert validate_profile_name(f"  {name}  ") == name
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "",
+        "   ",
+        "a/b",
+        "a\\b",
+        "..",
+        "a..b",
+        ".hidden",
+        "-flag",
+        "has space",
+        "nul\x00byte",
+    ],
+)
+def test_profile_name_rejects_unsafe_values(name: str) -> None:
+    """AC-1: blank, traversal, separator, leading punctuation, and whitespace are rejected."""
+    with pytest.raises(ValueError, match="profile name"):
+        validate_profile_name(name)
+
+
+def _write_repo_profile(workspace: Path, name: str, content: str) -> None:
+    profiles = workspace / ".factory" / "profiles"
+    profiles.mkdir(parents=True, exist_ok=True)
+    (profiles / f"{name}.toml").write_text(content, encoding="utf-8")
+
+
+def test_profile_precedence_cli_env_user_repo_and_unset(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """AC-2: explicit --profile > FACTORY_PROFILE > user default_profile > repo default_profile."""
+    monkeypatch.delenv("FACTORY_PROFILE", raising=False)
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+
+    workspace = tmp_path / "repo"
+    (workspace / ".factory").mkdir(parents=True)
+    (workspace / ".factory" / "config.toml").write_text(
+        'version = "1"\ndefault_profile = "repo"\n'
+        '[agent]\nname = "base-agent"\nmodel = "base-model"\n',
+        encoding="utf-8",
+    )
+    for name in ("cli", "env", "user", "repo"):
+        _write_repo_profile(workspace, name, f'[agent]\nmodel = "{name}-model"\n')
+    user_dir = home / ".acp-factory"
+    user_dir.mkdir(parents=True)
+    (user_dir / "config.toml").write_text(
+        'version = "1"\ndefault_profile = "user"\n', encoding="utf-8"
+    )
+
+    monkeypatch.setenv("FACTORY_PROFILE", "env")
+    assert FactoryConfig.discover(workspace, profile="cli").active_profile == "cli"
+    assert FactoryConfig.discover(workspace, profile="cli").agent.model == "cli-model"
+    assert FactoryConfig.discover(workspace).active_profile == "env"
+    assert FactoryConfig.discover(workspace).agent.model == "env-model"
+
+    monkeypatch.delenv("FACTORY_PROFILE")
+    assert FactoryConfig.discover(workspace).active_profile == "user"
+    assert FactoryConfig.discover(workspace).agent.model == "user-model"
+
+    (user_dir / "config.toml").write_text('version = "1"\n', encoding="utf-8")
+    assert FactoryConfig.discover(workspace).active_profile == "repo"
+    assert FactoryConfig.discover(workspace).agent.model == "repo-model"
+
+    monkeypatch.setenv("FACTORY_PROFILE", "")
+    assert FactoryConfig.discover(workspace).active_profile == "repo"
+
+    (workspace / ".factory" / "config.toml").write_text(
+        'version = "1"\n[agent]\nname = "base-agent"\n', encoding="utf-8"
+    )
+    monkeypatch.delenv("FACTORY_PROFILE")
+    base = FactoryConfig.discover(workspace)
+    assert base.active_profile is None
+    assert base.agent.name == "base-agent"
+
+
+def test_profile_precedence_rejects_invalid_selections(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """AC-2: invalid explicit/env values fail fast."""
+    monkeypatch.delenv("FACTORY_PROFILE", raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    workspace = tmp_path / "repo"
+    (workspace / ".factory").mkdir(parents=True)
+    (workspace / ".factory" / "config.toml").write_text(
+        'version = "1"\n', encoding="utf-8"
+    )
+
+    with pytest.raises(ValueError, match="profile name"):
+        FactoryConfig.discover(workspace, profile="")
+    monkeypatch.setenv("FACTORY_PROFILE", "   ")
+    with pytest.raises(ValueError, match="profile name"):
+        FactoryConfig.discover(workspace)
+
+    assert resolve_profile_name("cli", "env", "user", "repo") == "cli"
+    assert resolve_profile_name(None, "env", "user", "repo") == "env"
+    assert resolve_profile_name(None, "", "user", "repo") == "user"
+    assert resolve_profile_name(None, None, None, "repo") == "repo"
+    assert resolve_profile_name(None, None, None, None) is None
+
+
+def test_profile_precedence_allow_user_defaults_false_skips_user_global(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """AC-2: fleet target discovery ignores user-global default_profile and profile dirs."""
+    monkeypatch.delenv("FACTORY_PROFILE", raising=False)
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    user_dir = home / ".acp-factory"
+    user_dir.mkdir(parents=True)
+    (user_dir / "config.toml").write_text(
+        'version = "1"\ndefault_profile = "machine"\n', encoding="utf-8"
+    )
+    profiles = home / ".config" / "acp-factory" / "profiles"
+    profiles.mkdir(parents=True)
+    (profiles / "machine.toml").write_text(
+        '[agent]\nname = "personal"\n', encoding="utf-8"
+    )
+
+    workspace = tmp_path / "repo"
+    (workspace / ".factory").mkdir(parents=True)
+    (workspace / ".factory" / "config.toml").write_text(
+        'version = "1"\ndefault_profile = "repo"\n', encoding="utf-8"
+    )
+    _write_repo_profile(workspace, "repo", '[agent]\nname = "team-agent"\n')
+
+    cfg = FactoryConfig.discover(workspace, allow_user_defaults=False)
+    assert cfg.active_profile == "repo"
+    assert cfg.agent.name == "team-agent"
+
+    with pytest.raises(FileNotFoundError) as excinfo:
+        FactoryConfig.discover(workspace, profile="machine", allow_user_defaults=False)
+    assert ".config/acp-factory/profiles" not in str(excinfo.value)
+
+
+def test_profile_precedence_allow_user_defaults_false_ignores_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """AC-2: fleet target discovery ignores FACTORY_PROFILE (machine-local selector)."""
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    workspace = tmp_path / "repo"
+    (workspace / ".factory").mkdir(parents=True)
+    (workspace / ".factory" / "config.toml").write_text(
+        'version = "1"\n[agent]\nname = "base-agent"\n', encoding="utf-8"
+    )
+    monkeypatch.setenv("FACTORY_PROFILE", "work-copilot")
+
+    cfg = FactoryConfig.discover(workspace, allow_user_defaults=False)
+    assert cfg.active_profile is None
+    assert cfg.agent.name == "base-agent"
+
+
+def test_profile_precedence_explicit_selection_skips_user_config(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """AC-2: an explicit env/CLI profile does not parse unrelated user configs."""
+    home = tmp_path / "home"
+    user_dir = home / ".acp-factory"
+    user_dir.mkdir(parents=True)
+    (user_dir / "config.toml").write_text("not = [valid toml", encoding="utf-8")
+    monkeypatch.setenv("HOME", str(home))
+    workspace = tmp_path / "repo"
+    (workspace / ".factory").mkdir(parents=True)
+    (workspace / ".factory" / "config.toml").write_text(
+        'version = "1"\n', encoding="utf-8"
+    )
+    _write_repo_profile(workspace, "cli", '[agent]\nname = "cli-agent"\n')
+    _write_repo_profile(workspace, "env", '[agent]\nname = "env-agent"\n')
+
+    assert FactoryConfig.discover(workspace, profile="cli").active_profile == "cli"
+    monkeypatch.setenv("FACTORY_PROFILE", "env")
+    assert FactoryConfig.discover(workspace).active_profile == "env"
+
+
+def test_profile_lookup_order_errors_and_invalid_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """AC-3: repo-local beats user-global; unknown/malformed profiles fail fast with paths."""
+    monkeypatch.delenv("FACTORY_PROFILE", raising=False)
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    repo_profile = workspace / ".factory" / "profiles" / "team.toml"
+    _write_repo_profile(workspace, "team", '[agent]\nmodel = "repo-model"\n')
+    xdg_profile = home / ".config" / "acp-factory" / "profiles" / "team.toml"
+    xdg_profile.parent.mkdir(parents=True)
+    xdg_profile.write_text('[agent]\nmodel = "xdg-model"\n', encoding="utf-8")
+    legacy_profile = home / ".acp-factory" / "profiles" / "legacy.toml"
+    legacy_profile.parent.mkdir(parents=True)
+    legacy_profile.write_text('[agent]\nmodel = "legacy-model"\n', encoding="utf-8")
+
+    assert find_profile_file("team", workspace) == repo_profile
+    assert find_profile_file("legacy", workspace) == legacy_profile
+
+    (home / ".config" / "acp-factory" / "profiles" / "both.toml").write_text(
+        '[agent]\nmodel = "xdg"\n', encoding="utf-8"
+    )
+    (home / ".acp-factory" / "profiles" / "both.toml").write_text(
+        '[agent]\nmodel = "legacy"\n', encoding="utf-8"
+    )
+    assert FactoryConfig.discover(workspace, profile="both").agent.model == "xdg"
+
+    with pytest.raises(FileNotFoundError) as unknown:
+        FactoryConfig.discover(workspace, profile="ghost")
+    message = str(unknown.value)
+    assert "ghost" in message
+    assert str(workspace / ".factory" / "profiles" / "ghost.toml") in message
+    assert ".config/acp-factory/profiles/ghost.toml" in message
+    assert ".acp-factory/profiles/ghost.toml" in message
+    assert message.index(workspace.as_posix()) < message.index(".config/acp-factory")
+
+    bad_extra = workspace / ".factory" / "profiles" / "typo.toml"
+    bad_extra.write_text("[agent]\nnot_a_field = true\n", encoding="utf-8")
+    with pytest.raises(ValidationError) as extra_error:
+        FactoryConfig.discover(workspace, profile="typo")
+    assert str(bad_extra) in str(extra_error.value)
+
+    bad_toml = workspace / ".factory" / "profiles" / "broken.toml"
+    bad_toml.write_text("[agent\n", encoding="utf-8")
+    with pytest.raises(ValueError) as toml_error:
+        FactoryConfig.discover(workspace, profile="broken")
+    assert str(bad_toml) in str(toml_error.value)
+
+
+def test_profile_lookup_includes_linked_worktree_main_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """AC-3: linked worktrees fall back to the main repository's .factory/profiles."""
+    monkeypatch.delenv("FACTORY_PROFILE", raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    main_repo = _make_repo(tmp_path / "main-repo")
+    _write_repo_profile(main_repo, "shared", '[agent]\nmodel = "shared-model"\n')
+    worktree = tmp_path / "wt"
+    _git(main_repo, "worktree", "add", "-q", "-b", "wt-branch", str(worktree))
+
+    cfg = FactoryConfig.discover(worktree, profile="shared")
+    assert cfg.active_profile == "shared"
+    assert cfg.agent.model == "shared-model"
+
+
+def test_profile_merge_sections_and_explicit_clearing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """AC-4: overlay sections merge in order, omitted fields inherit, ""/[] clear."""
+    monkeypatch.delenv("FACTORY_PROFILE", raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    workspace = tmp_path / "repo"
+    (workspace / ".factory" / "profiles").mkdir(parents=True)
+    (workspace / ".factory" / "config.toml").write_text(
+        """\
+version = "1"
+[agent]
+name = "opencode"
+model = "base-model"
+mode = "build"
+thought_level = "high"
+persona = "personas/base.md"
+skills = ["base-skill"]
+timeout = 300
+
+[stages.spec]
+agent = "agy"
+mode = "plan"
+thought_level = "medium"
+prompt = "prompts/spec.md"
+skills = ["spec-skill"]
+pre = ["echo prep"]
+checks = ["old-check"]
+env = { A = "1" }
+branches = [{ name = "security", prompt = "review security" }]
+branch_concurrency = 1
+
+[stages.build]
+agent = "opencode"
+command = ["opencode", "acp"]
+mode = "build"
+checks = ["build-check"]
+branch_concurrency = 1
+
+[budget]
+max_tokens_per_run = 1000
+max_cost_usd = 5.0
+max_turns = 3
+
+[retry]
+max_attempts = 4
+keep_worktree_on_failure = true
+max_output_lines = 80
+
+[guardrails]
+enabled = true
+denied_commands = ["rm -rf"]
+allowed_paths = ["/tmp/allowed"]
+""",
+        encoding="utf-8",
+    )
+    _write_repo_profile(
+        workspace,
+        "work-copilot",
+        """\
+[agent]
+name = "copilot"
+model = ""
+mode = ""
+thought_level = ""
+persona = ""
+skills = []
+timeout = 120
+
+[stage_defaults]
+agent = "copilot"
+mode = ""
+thought_level = ""
+read_only = false
+
+[stages.spec]
+mode = "plan"
+skills = ["profile-spec-skill"]
+
+[stages.review]
+agent = "copilot"
+branches = []
+branch_concurrency = 1
+checks = ["review-check"]
+prompt = "prompts/review.md"
+
+[stages.build]
+agent = ""
+command = "custom-agent --acp"
+
+[budget]
+max_tokens_per_run = 250000
+max_turns = 8
+
+[retry]
+max_attempts = 2
+
+[guardrails]
+enabled = true
+denied_commands = []
+blocked_paths = ["secrets/"]
+""",
+    )
+
+    cfg = FactoryConfig.discover(workspace, profile="work-copilot")
+    assert cfg.active_profile == "work-copilot"
+    assert cfg.config_dir == (workspace / ".factory").resolve()
+    assert cfg.agent.name == "copilot"
+    assert cfg.agent.command is None
+    assert cfg.agent.model is None
+    assert cfg.agent.mode is None
+    assert cfg.agent.thought_level is None
+    assert cfg.agent.persona is None
+    assert cfg.agent.skills == []
+    assert cfg.agent.timeout == 120
+
+    spec = cfg.stages["spec"]
+    assert spec.agent == "copilot"
+    assert spec.mode == "plan"
+    assert spec.thought_level is None
+    assert spec.read_only is False
+    assert spec.skills == ["profile-spec-skill"]
+    assert spec.pre == ["echo prep"]
+    assert spec.env == {"A": "1"}
+    assert [b.name for b in spec.branches] == ["security"]
+
+    build = cfg.stages["build"]
+    assert build.agent is None
+    assert build.command == ["custom-agent", "--acp"]
+    assert build.mode is None
+    assert build.read_only is False
+    assert build.checks == ["build-check"]
+
+    review = cfg.stages["review"]
+    assert review.agent == "copilot"
+    assert review.branches == []
+    assert review.checks == ["review-check"]
+    assert review.branch_concurrency == 1
+    assert review.prompt == "prompts/review.md"
+
+    assert cfg.budget.max_tokens_per_run == 250000
+    assert cfg.budget.max_cost_usd == 5.0
+    assert cfg.budget.max_turns == 8
+    assert cfg.retry.max_attempts == 2
+    assert cfg.retry.keep_worktree_on_failure is True
+    assert cfg.retry.max_output_lines == 80
+    assert cfg.guardrails.enabled is True
+    assert cfg.guardrails.denied_commands == []
+    assert cfg.guardrails.allowed_paths == ["/tmp/allowed"]
+    assert cfg.guardrails.blocked_paths == ["secrets/"]
+
+    resolved = cfg.resolve_stage("spec", workspace=workspace)
+    assert resolved.active_profile == "work-copilot"
+    assert resolved.agent.name == "copilot"
+    overridden = cfg.with_overrides(
+        stage="spec", agent_name="cli-agent", model="cli-model"
+    )
+    assert overridden.active_profile == "work-copilot"
+    assert overridden.agent.name == "cli-agent"
+    assert overridden.agent.model == "cli-model"
+
+
+def test_profile_merge_agent_command_derives_name_and_clears(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """AC-4: command overrides derive agent name or clear command; bad empties fail."""
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.delenv("FACTORY_PROFILE", raising=False)
+    workspace = tmp_path / "repo"
+    (workspace / ".factory").mkdir(parents=True)
+    (workspace / ".factory" / "config.toml").write_text(
+        'version = "1"\n[agent]\nname = "opencode"\ncommand = ["opencode", "acp"]\n',
+        encoding="utf-8",
+    )
+    _write_repo_profile(workspace, "cmd", '[agent]\ncommand = "kiro-cli acp"\n')
+    _write_repo_profile(workspace, "clear", '[agent]\ncommand = ""\n')
+    _write_repo_profile(workspace, "bad-name", '[agent]\nname = ""\n')
+    _write_repo_profile(workspace, "bad-level", '[agent]\nthought_level = "   "\n')
+
+    cmd_cfg = FactoryConfig.discover(workspace, profile="cmd")
+    assert cmd_cfg.agent.command == ["kiro-cli", "acp"]
+    assert cmd_cfg.agent.name == "kiro-cli"
+
+    clear_cfg = FactoryConfig.discover(workspace, profile="clear")
+    assert clear_cfg.agent.command is None
+    assert clear_cfg.agent.name == "opencode"
+
+    with pytest.raises(ValueError, match=r"\[agent\]\.name"):
+        FactoryConfig.discover(workspace, profile="bad-name")
+    with pytest.raises(ValueError, match="thought_level"):
+        FactoryConfig.discover(workspace, profile="bad-level")
+
+
+def test_profile_merge_revalidates_stage_branches_and_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """AC-4: merged stages re-run validation and env dicts merge/clear explicitly."""
+    monkeypatch.delenv("FACTORY_PROFILE", raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    workspace = tmp_path / "repo"
+    (workspace / ".factory" / "profiles").mkdir(parents=True)
+    (workspace / ".factory" / "config.toml").write_text(
+        """\
+version = "1"
+[stages.review]
+env = { KEEP = "1", OVERRIDE = "base" }
+branches = [{ name = "a", prompt = "p" }]
+""",
+        encoding="utf-8",
+    )
+    _write_repo_profile(
+        workspace,
+        "merge-env",
+        '[stages.review]\nenv = { OVERRIDE = "new", ADDED = "2" }\n',
+    )
+    _write_repo_profile(workspace, "clear-env", "[stages.review]\nenv = {}\n")
+    _write_repo_profile(
+        workspace,
+        "dup-branches",
+        '[stages.review]\nbranches = [{ name = "a", prompt = "p" }, { name = "a", prompt = "q" }]\n',
+    )
+    _write_repo_profile(workspace, "unknown", "[stages.review]\nnot_a_field = 1\n")
+
+    merged = FactoryConfig.discover(workspace, profile="merge-env")
+    assert merged.stages["review"].env == {
+        "KEEP": "1",
+        "OVERRIDE": "new",
+        "ADDED": "2",
+    }
+    cleared = FactoryConfig.discover(workspace, profile="clear-env")
+    assert cleared.stages["review"].env == {}
+    with pytest.raises(ValidationError, match="Duplicate stage branch"):
+        FactoryConfig.discover(workspace, profile="dup-branches")
+    with pytest.raises(ValidationError):
+        FactoryConfig.discover(workspace, profile="unknown")
+
+
+def test_profile_cli_wiring_for_all_commands(tmp_path: Path) -> None:
+    """AC-5: --profile is exposed on all six commands and forwarded by callers."""
+    from typer.testing import CliRunner
+
+    from acp_factory.cli import app
+
+    runner = CliRunner()
+    for command in ("run", "issue", "review", "next", "status", "audit"):
+        result = runner.invoke(app, [command, "--help"])
+        assert result.exit_code == 0
+        assert "--profile" in result.output

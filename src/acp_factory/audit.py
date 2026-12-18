@@ -200,6 +200,7 @@ class AuditReport:
     workspace: str
     config_path: str | None = None
     target_stage: str | None = None
+    profile: str | None = None
     findings: list[AuditFinding] = field(default_factory=list)
     handshakes: dict[str, HandshakeCapabilities] = field(default_factory=dict)
     probes: list[ProbeResult] = field(default_factory=list)
@@ -225,6 +226,7 @@ class AuditReport:
             "workspace": self.workspace,
             "config_path": self.config_path,
             "target_stage": self.target_stage,
+            "profile": self.profile,
             "has_failures": self.has_failures,
             "findings": [f.to_dict() for f in self.findings],
             "handshakes": {k: v.to_dict() for k, v in self.handshakes.items()},
@@ -2465,6 +2467,7 @@ async def run_audit(
     workspace: Path,
     *,
     config_path: Path | None = None,
+    profile: str | None = None,
     agent_override: str | None = None,
     agent_cmd_override: str | None = None,
     target_stage: str | None = None,
@@ -2477,7 +2480,9 @@ async def run_audit(
 ) -> AuditReport:
     """Run the full ``acp-factory audit`` workflow and return a structured ``AuditReport``."""
     resolved_workspace = workspace.resolve()
-    cfg = FactoryConfig.discover(resolved_workspace, config_path=config_path)
+    cfg = FactoryConfig.discover(
+        resolved_workspace, config_path=config_path, profile=profile
+    )
 
     discovered_config: str | None = None
     if config_path is not None:
@@ -2515,6 +2520,7 @@ async def run_audit(
         workspace=str(resolved_workspace),
         config_path=discovered_config,
         target_stage=target_stage,
+        profile=cfg.active_profile,
     )
 
     # Phase 0: workspace readiness, repo compatibility, and env isolation
@@ -2737,6 +2743,8 @@ def render_audit_report(report: AuditReport, *, out: Console | None = None) -> N
     header_lines = [f"[bold]Workspace:[/bold] {report.workspace}"]
     if report.config_path:
         header_lines.append(f"[bold]Config:[/bold] {report.config_path}")
+    if report.profile:
+        header_lines.append(f"[bold]Profile:[/bold] {report.profile}")
     if report.target_stage:
         header_lines.append(f"[bold]Stage:[/bold] {report.target_stage}")
     c.print(Panel("\n".join(header_lines), title="acp-factory audit", expand=False))
