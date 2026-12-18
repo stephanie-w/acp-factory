@@ -170,7 +170,7 @@ Each `[stages.<name>]` section accepts the following stage-specific overrides:
 | `skills` | list | inherited | Skill paths or APM skill names. |
 | `prompt` | string | inherited | Stage prompt Markdown path or inline text. |
 | `pre` | list | inherited | Pre-stage setup commands. |
-| `context_commands` | list | `[]` | Optional shell commands run before Turn 1 (30s timeout each, best-effort, strictly capped to 16,000 chars total) whose stdout is injected as `# Pre-Injected Repository Context` in unbranched, `prime`, and non-forked branch prompts (`FACTORY_BASE_BRANCH` and `FACTORY_BASE_REF` are exposed). |
+| `context_commands` | list of string or table | `[]` | Optional shell commands (plain strings or `[[stages.<name>.context_commands]]` with `cmd`/`command`, optional `name` and `description`) run before Turn 1 (30s timeout each, best-effort, strictly capped to 16,000 chars total) whose stdout is injected as `# Pre-Injected Repository Context` in unbranched, `prime`, and non-forked branch prompts (`FACTORY_BASE_BRANCH` and `FACTORY_BASE_REF` are exposed). |
 | `checks` | list | inherited | Check names or inline check definitions. |
 | `timeout` | int | inherited | Per-turn timeout in seconds. |
 | `env` | table | inherited | Stage-specific environment variables. |

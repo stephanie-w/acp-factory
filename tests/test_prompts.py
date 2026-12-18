@@ -217,3 +217,25 @@ async def test_run_factory_branched_context_commands_forked_vs_fresh(
     # Fresh agent-overridden branch (agent 2) does not inherit prime — receives it
     assert "# Pre-Injected Repository Context" in spawner.agents[2].prompts[0]
     assert "L1-9 def target()" in spawner.agents[2].prompts[0]
+
+
+async def test_collect_context_commands_structured_name_and_description(
+    tmp_path: Path,
+) -> None:
+    """Structured ContextCommandConfig renders custom heading + description and accepts `command` alias."""
+    from acp_factory.config import ContextCommandConfig
+    from acp_factory.runner.orchestrator import _collect_context_commands
+
+    entry = ContextCommandConfig.model_validate(
+        {
+            "name": "Changed Python outlines",
+            "description": "Use these line ranges for targeted reads.",
+            "command": "printf 'L1-4 def foo()\\n'",
+        }
+    )
+    result = await _collect_context_commands([entry], tmp_path, max_total_chars=500)
+    assert result is not None
+    assert result.startswith(
+        "## Changed Python outlines\nUse these line ranges for targeted reads.\n```\nL1-4 def foo()\n```"
+    )
+    assert len(result) <= 500

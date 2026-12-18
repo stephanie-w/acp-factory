@@ -13,6 +13,7 @@ from typing import Annotated, Any, Literal
 
 import yaml
 from pydantic import (
+    AliasChoices,
     BaseModel,
     BeforeValidator,
     Field,
@@ -240,6 +241,24 @@ def _merge_agent_config(
         merged.timeout = timeout
 
     return merged
+
+
+class ContextCommandConfig(BaseModel):
+    """A pre-Turn-1 shell command whose bounded stdout is injected into the prompt."""
+
+    cmd: str = Field(
+        min_length=1,
+        validation_alias=AliasChoices("cmd", "command"),
+        description="Shell command to execute before Turn 1.",
+    )
+    name: str | None = Field(
+        default=None,
+        description="Optional section heading for the injected output.",
+    )
+    description: str | None = Field(
+        default=None,
+        description="Optional guidance displayed above the command output explaining how to use it.",
+    )
 
 
 class CheckConfig(BaseModel):
@@ -505,12 +524,11 @@ class StageConfig(BaseModel):
         default_factory=list,
         description="Pre-stage setup commands (e.g. ['apm install --frozen', 'uv sync'])",
     )
-    context_commands: list[str] = Field(
+    context_commands: list[str | ContextCommandConfig] = Field(
         default_factory=list,
         description=(
-            "Optional shell commands run before Turn 1 whose bounded stdout is "
-            "pre-injected into the initial prompt as repository context "
-            "(e.g. ['code-indexer outline src/app/cli.py'])."
+            "Optional shell commands (plain strings or ContextCommandConfig tables) "
+            "run before Turn 1 whose bounded stdout is pre-injected into the initial prompt."
         ),
     )
     checks: list[str | CheckConfig] = Field(
@@ -1307,11 +1325,11 @@ class FactoryConfig(BaseModel):
     )
     agent: AgentConfig = Field(default_factory=AgentConfig)
     setup: list[str] = Field(default_factory=list)
-    context_commands: list[str] = Field(
+    context_commands: list[str | ContextCommandConfig] = Field(
         default_factory=list,
         description=(
-            "Optional shell commands run before Turn 1 whose bounded stdout is "
-            "pre-injected into the initial prompt as repository context."
+            "Optional shell commands (plain strings or ContextCommandConfig tables) "
+            "run before Turn 1 whose bounded stdout is pre-injected into the initial prompt."
         ),
     )
     task: str = Field(default="")

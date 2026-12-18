@@ -23,6 +23,7 @@ from ..config import (
     AgentConfig,
     BudgetConfig,
     CheckConfig,
+    ContextCommandConfig,
     FactoryConfig,
     StageBranchConfig,
     validate_base_branch,
@@ -978,7 +979,7 @@ _DEFAULT_CONTEXT_CMD_TIMEOUT = 30
 
 
 async def _collect_context_commands(
-    commands: Sequence[str],
+    commands: Sequence[str | ContextCommandConfig],
     cwd: Path,
     *,
     max_total_chars: int = _DEFAULT_CONTEXT_MAX_CHARS,
@@ -991,9 +992,25 @@ async def _collect_context_commands(
     sections: list[str] = []
     remaining = max_total_chars
     trunc_marker = "\n... [truncated]"
-    for cmd in commands:
+    for entry in commands:
+        if isinstance(entry, ContextCommandConfig):
+            cmd = entry.cmd
+            heading = (
+                f"## {entry.name.strip()}"
+                if entry.name and entry.name.strip()
+                else f"## Context: `{cmd}`"
+            )
+            desc = (
+                f"{entry.description.strip()}\n"
+                if entry.description and entry.description.strip()
+                else ""
+            )
+        else:
+            cmd = entry
+            heading = f"## Context: `{cmd}`"
+            desc = ""
         sep_len = 2 if sections else 0
-        prefix = f"## Context: `{cmd}`\n```\n"
+        prefix = f"{heading}\n{desc}```\n"
         suffix = "\n```"
         overhead = sep_len + len(prefix) + len(suffix)
         if remaining <= overhead:

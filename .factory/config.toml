@@ -51,13 +51,15 @@ model = "deepseek/deepseek-v4-pro"
 read_only = false
 require_clean_worktree = true
 branch_concurrency = 2
-context_commands = [
-  "command -v code-indexer >/dev/null 2>&1 && git diff --name-only \"${FACTORY_BASE_REF:-main}\"...HEAD -- '*.py' | while IFS= read -r f; do [ -f \"$f\" ] && code-indexer outline \"$f\"; done || true",
-]
 persona = "agents/reviewer.agent.md"
 prompt = "prompts/review-prime.md"
 checks = []
 thought_max_chars = 100
+
+[[stages.review.context_commands]]
+name = "Changed Python file outlines"
+description = "Compact AST signatures and exact line ranges for every Python file modified in this branch. Use these line ranges for targeted reads instead of scanning whole files."
+cmd = "command -v code-indexer >/dev/null 2>&1 && git diff --name-only \"${FACTORY_BASE_REF:-main}\"...HEAD -- '*.py' | while IFS= read -r f; do [ -f \"$f\" ] && code-indexer outline \"$f\"; done || true"
 
 [[stages.review.branches]]
 name = "code-reviewer"
@@ -119,14 +121,16 @@ worktree = true
 require_clean_worktree = true
 delta_review = true
 inject_prior_notes_from = "refactor-apply"
-context_commands = [
-  "command -v code-indexer >/dev/null 2>&1 && git diff --name-only \"${FACTORY_BASE_REF:-main}\"...HEAD -- '*.py' | while IFS= read -r f; do [ -f \"$f\" ] && code-indexer outline \"$f\"; done || true",
-]
 persona = "agents/reviewer.agent.md"
 skills = ["refactor-reviewer"]
 prompt = "prompts/refactor-review.md"
 checks = ["validate-review"]
 thought_max_chars = 100
+
+[[stages.refactor-review.context_commands]]
+name = "Changed Python file outlines"
+description = "Compact AST signatures and exact line ranges for every Python file modified in this branch. Use these line ranges for targeted reads instead of scanning whole files."
+cmd = "command -v code-indexer >/dev/null 2>&1 && git diff --name-only \"${FACTORY_BASE_REF:-main}\"...HEAD -- '*.py' | while IFS= read -r f; do [ -f \"$f\" ] && code-indexer outline \"$f\"; done || true"
 
 [checks.validate-triage]
 command = "uv run --frozen python \"$FACTORY_SKILLS_DIR/issue-triage/scripts/validate_triage.py\" \"$FACTORY_RESPONSE_FILE\""

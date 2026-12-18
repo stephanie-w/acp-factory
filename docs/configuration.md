@@ -82,13 +82,13 @@ Key stage fields:
 
 ### Pre-Injected Repository Context (`context_commands`)
 
-Any stage can declare `context_commands` — a list of shell commands executed once before Turn 1 whose stdout (strictly bounded to 16,000 chars total, 30s timeout per command, best-effort on non-zero exit) is injected into the initial prompt as `# Pre-Injected Repository Context`:
+Any stage can declare `context_commands` — plain command strings or structured `[[stages.<name>.context_commands]]` tables (`cmd`/`command`, optional `name` and `description`) executed once before Turn 1 whose stdout (strictly bounded to 16,000 chars total, 30s timeout per command, best-effort on non-zero exit) is injected into the initial prompt as `# Pre-Injected Repository Context`:
 
 ```toml
-[stages.review]
-context_commands = [
-  "git diff --name-only \"${FACTORY_BASE_REF:-main}\"...HEAD -- '*.py' | while IFS= read -r f; do [ -f \"$f\" ] && code-indexer outline \"$f\"; done",
-]
+[[stages.review.context_commands]]
+name = "Changed Python file outlines"
+description = "Compact AST signatures and exact line ranges for modified Python files. Use these line ranges for targeted reads instead of scanning whole files."
+cmd = "command -v code-indexer >/dev/null 2>&1 && git diff --name-only \"${FACTORY_BASE_REF:-main}\"...HEAD -- '*.py' | while IFS= read -r f; do [ -f \"$f\" ] && code-indexer outline \"$f\"; done || true"
 ```
 
 `FACTORY_BASE_BRANCH` and `FACTORY_BASE_REF` are available in the command environment. In branched stages, the context is injected into `prime` (inherited by forked branches without duplication) and into any non-forked/fresh branch sessions.
