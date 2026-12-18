@@ -80,6 +80,19 @@ Key stage fields:
 
 ---
 
+### Pre-Injected Repository Context (`context_commands`)
+
+Any stage can declare `context_commands` — a list of shell commands executed once before Turn 1 whose stdout (strictly bounded to 16,000 chars total, 30s timeout per command, best-effort on non-zero exit) is injected into the initial prompt as `# Pre-Injected Repository Context`:
+
+```toml
+[stages.review]
+context_commands = [
+  "git diff --name-only \"${FACTORY_BASE_REF:-main}\"...HEAD -- '*.py' | while IFS= read -r f; do [ -f \"$f\" ] && code-indexer outline \"$f\"; done",
+]
+```
+
+`FACTORY_BASE_BRANCH` and `FACTORY_BASE_REF` are available in the command environment. In branched stages, the context is injected into `prime` (inherited by forked branches without duplication) and into any non-forked/fresh branch sessions.
+
 ## 4. Review Stage Patterns (Parallel vs. Sequential vs. Copilot)
 
 ### A. Parallel Branched Review (Fork-Capable Agents like `opencode`)

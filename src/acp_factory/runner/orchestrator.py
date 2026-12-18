@@ -463,7 +463,7 @@ async def _run_session_loop(
                 report_only=report_only,
                 prime=prime,
                 workspace=active_cwd,
-                pre_injected_context=pre_injected_context,
+                pre_injected_context=None if forked else pre_injected_context,
             )
 
             try:
@@ -825,6 +825,7 @@ async def _execute_branch(
     stop_on_denial: bool = False,
     strict_denials: bool = False,
     on_partial: Callable[[BranchRunOutcome], None] | None = None,
+    pre_injected_context: str | None = None,
 ) -> _BranchExecutionResult:
     """Execute one configured branch session and project its run outcome.
 
@@ -899,6 +900,7 @@ async def _execute_branch(
             stop_on_denial=stop_on_denial,
             strict_denials=strict_denials,
             outcome=branch_session,
+            pre_injected_context=pre_injected_context,
         )
     except (asyncio.CancelledError, KeyboardInterrupt) as exc:
         branch_session.succeeded = False
@@ -985,11 +987,16 @@ async def _collect_context_commands(
     strip_env: list[str] | set[str] | tuple[str, ...] | None = None,
     keep_env: list[str] | set[str] | tuple[str, ...] | None = None,
 ) -> str | None:
-    """Run ``context_commands`` and return bounded stdout formatted for Turn 1 injection."""
+    """Run ``context_commands`` and return strictly bounded stdout for Turn 1 injection."""
     sections: list[str] = []
     remaining = max_total_chars
+    trunc_marker = "\n... [truncated]"
     for cmd in commands:
-        if remaining <= 0:
+        sep_len = 2 if sections else 0
+        prefix = f"## Context: `{cmd}`\n```\n"
+        suffix = "\n```"
+        overhead = sep_len + len(prefix) + len(suffix)
+        if remaining <= overhead:
             break
         rc, output, _duration = await run_shell_command(
             cmd,
@@ -1007,10 +1014,17 @@ async def _collect_context_commands(
         cleaned = output.strip()
         if not cleaned:
             continue
-        if len(cleaned) > remaining:
-            cleaned = cleaned[:remaining].rstrip() + "\n... [truncated]"
-        remaining -= len(cleaned)
-        sections.append(f"## Context: `{cmd}`\n```\n{cleaned}\n```")
+        body_budget = remaining - overhead
+        if len(cleaned) > body_budget:
+            if body_budget <= len(trunc_marker):
+                cleaned = cleaned[:body_budget]
+            else:
+                cleaned = (
+                    cleaned[: body_budget - len(trunc_marker)].rstrip() + trunc_marker
+                )
+        section = f"{prefix}{cleaned}{suffix}"
+        remaining -= sep_len + len(section)
+        sections.append(section)
     return "\n\n".join(sections) if sections else None
 
 
@@ -1356,6 +1370,7 @@ async def run_factory(
                             stop_on_denial=stop_on_denial,
                             strict_denials=strict_denials,
                             on_partial=_record_partial,
+                            pre_injected_context=pre_injected_context,
                         )
 
                     if effective_concurrency == 1:

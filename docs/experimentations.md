@@ -12,6 +12,7 @@ Each experiment follows the reproducible A/B measurement workflow in [`docs/tran
 | :--- | :--- | :--- | :--- | :--- |
 | [EXP-001](#exp-001-sandboxed-single-tool-bash-only-agent-execution) | Sandboxed Single-Tool (`bash`-Only) Agent Execution | `Proposed` | `spec`, `review`, `build` | — |
 | [EXP-002](#exp-002-cli-code-indexer-skill-for-token-efficient-exploration) | CLI Code-Indexer Skill (`code-indexer-cli`) for Exploration | `Concluded (Pivot)` | `spec` | Passive skill adoption too inconsistent; pivot to deterministic pre-injection |
+| [EXP-003](#exp-003-deterministic-turn-1-outline-pre-injection-context_commands) | Deterministic Turn-1 Outline Pre-Injection (`context_commands`) | `Validated` | `spec`, `review` | Shipped via [#230](https://github.com/stephanie-w/acp-factory/issues/230) (`spec` -25% tokens/-38% time; `review` -6.2% tokens/-7.5% cost) |
 
 ---
 
@@ -115,3 +116,31 @@ Attaching a lightweight, non-MCP AST CLI (`code-indexer outline` / `search` / `g
    - Fixed [#229](https://github.com/stephanie-w/acp-factory/issues/229) (`resource_dirs` overlays previously broke bundled `$FACTORY_SKILLS_DIR/.../validate_*.py` checks at runtime while `acp-factory audit` reported `PASS`).
    - Fixed `code-indexer outline` signature bloat on `Annotated[T, typer.Option(...)]` by unwrapping `Annotated[T, ...]` → `T` (`cli.py` outline dropped **77%**, from 19,521 chars to 4,448 chars).
 3. **Pivot**: Do not rely on passive skills to steer agents toward CLI code-indexers when native `read`/`grep`/`glob` are enabled. Future token-economy work should instead use **deterministic orchestrator pre-injection** (e.g., auto-injecting compact `code-indexer outline` skeletons of diff-touched files into `review-prime`) or pair CLI tools with `EXP-001` (`bash`-only / reduced native toolsets).
+
+---
+
+## EXP-003: Deterministic Turn-1 Outline Pre-Injection (`context_commands`)
+
+- **Status**: `Validated`
+- **Date**: 2026-12-18
+- **Related**: [EXP-002](#exp-002-cli-code-indexer-skill-for-token-efficient-exploration), [#230](https://github.com/stephanie-w/acp-factory/issues/230), [`docs/roadmap.md`](roadmap.md) (Proposal 4)
+
+### Hypothesis
+Running bounded, operator-configured `context_commands` (such as `code-indexer outline` on target or diff-touched files) before Turn 1 and injecting their stdout as `# Pre-Injected Repository Context` eliminates passive-skill adoption failures and reduces tokens, cost, and wall-clock time on both `spec` and `review`.
+
+### Results (`opencode 2.3.2`, `deepseek/deepseek-v4-pro`, `--dry-run`)
+
+#### `spec` (`#184`, `cli.py` + `config.py` outlines ≈ 10 KB)
+| Run | Variant | Wall time | Tokens | Cost | Delta vs Baseline |
+| :--- | :--- | ---: | ---: | ---: | :--- |
+| `a06a34` | Baseline (all tools) | 135s | 56,943 | $0.0637 | — |
+| `8e45a8` | **`context_commands` pre-injection** | **84s** | **42,785** | **$0.0470** | **-25% tokens, -38% time, -26% cost** |
+
+#### `review` (`exp/outline-preinjection` vs `main`, 4 diff-touched `.py` files ≈ 11.7 KB, branched `prime` + `code-reviewer` + `security-auditor`)
+| Run | Variant | `prime` tokens | `code-reviewer` tokens | Total tokens | Total cost | Delta vs Baseline |
+| :--- | :--- | ---: | ---: | ---: | ---: | :--- |
+| `5f0751` | Baseline | 13,855 | 29,262 | 57,411 | $0.0741 | — |
+| `dd9714` | **`context_commands` pre-injection** | **11,279** (-18.6%) | **27,612** (-5.6%) | **53,843** | **$0.0686** | **-6.2% tokens, -7.5% cost** |
+
+### Outcome
+Validated and shipped as generic, language-agnostic `StageConfig.context_commands` / `FactoryConfig.context_commands` in [#230](https://github.com/stephanie-w/acp-factory/issues/230) (strictly capped at 16,000 chars total, 30s timeout per command, injected into unbranched, `prime`, and non-forked branch sessions).

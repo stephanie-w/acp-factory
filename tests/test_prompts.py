@@ -159,3 +159,61 @@ async def test_run_factory_pre_injects_context_commands(tmp_path: Path) -> None:
     assert len(spawner.agents) == 1
     assert "# Pre-Injected Repository Context" in spawner.agents[0].prompts[0]
     assert "L1-5 def hello()" in spawner.agents[0].prompts[0]
+
+
+async def test_collect_context_commands_strict_budget_and_skips_failures(
+    tmp_path: Path,
+) -> None:
+    """_collect_context_commands skips failing commands and strictly enforces max_total_chars."""
+    from acp_factory.runner.orchestrator import _collect_context_commands
+
+    result = await _collect_context_commands(
+        ["exit 1", "printf '%0.sA' {1..200}"],
+        tmp_path,
+        max_total_chars=80,
+    )
+    assert result is not None
+    assert len(result) <= 80
+    assert "... [truncated]" in result
+
+
+async def test_run_factory_branched_context_commands_forked_vs_fresh(
+    tmp_path: Path,
+) -> None:
+    """Prime and fresh (non-forked) branches receive context_commands; forked branches inherit it once."""
+    from _fakes import FakeACPSpawner
+
+    from acp_factory.config import (
+        AgentConfig,
+        FactoryConfig,
+        RetryConfig,
+        StageBranchConfig,
+    )
+    from acp_factory.runner.orchestrator import run_factory
+
+    cfg = FactoryConfig(
+        task="Review diff",
+        agent=AgentConfig(name="opencode", read_only=True),
+        context_commands=["printf 'L1-9 def target()\\n'"],
+        branches=[
+            StageBranchConfig(name="forked-reviewer", prompt="Review code."),
+            StageBranchConfig(
+                name="fresh-auditor", agent="other-agent", prompt="Audit security."
+            ),
+        ],
+        retry=RetryConfig(max_attempts=1),
+    )
+    spawner = FakeACPSpawner(lambda _prompt: ("done", {"total_tokens": 1}))
+
+    outcome = await run_factory(cfg, tmp_path, spawner=spawner)
+
+    assert outcome.succeeded is True
+    assert len(spawner.agents) == 3
+    # Prime (agent 0) receives pre-injected context
+    assert "# Pre-Injected Repository Context" in spawner.agents[0].prompts[0]
+    assert "L1-9 def target()" in spawner.agents[0].prompts[0]
+    # Forked branch (agent 1) inherits prime context — does not duplicate it
+    assert "# Pre-Injected Repository Context" not in spawner.agents[1].prompts[0]
+    # Fresh agent-overridden branch (agent 2) does not inherit prime — receives it
+    assert "# Pre-Injected Repository Context" in spawner.agents[2].prompts[0]
+    assert "L1-9 def target()" in spawner.agents[2].prompts[0]
