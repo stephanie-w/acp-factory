@@ -190,12 +190,12 @@ checks = ["validate-security"]
 
 ### B. Unbranched Review (Agents Without `session/fork`, e.g. `copilot`)
 
-If your agent does not support `session/fork`, omit `[[stages.review.branches]]` so no prime turn is wasted, and attach `security` as a prompt check instead:
+If your agent does not support `session/fork`, omit `[[stages.review.branches]]` so no prime turn is wasted, and attach `security` as a prompt check instead. Per [ADR-0002](adr/0002-no-userspace-read-only-shell-allowlist.md), use `read_only = false` with `[guardrails] enabled = true` so read-only shell commands (`git diff`, `rg`, `fd`) work while writes and forbidden commands stay blocked:
 
 ```toml
 [stages.review]
-agent = "copilot-ro"
-read_only = true
+agent = "copilot"
+read_only = false
 persona = "agents/reviewer.agent.md"
 skills = ["code-reviewer"]
 prompt = "prompts/review.md"
@@ -205,17 +205,20 @@ checks = ["validate-review", "security"]
 persona = "agents/security.agent.md"
 skills = ["security-auditor"]
 prompt = "prompts/security.md"
+
+[guardrails]
+enabled = true
 ```
 
-### C. Read-Only Agent Alias for Strict ACP Agents (`~/.acpterm/config.json`)
+### C. Recommended `~/.acpterm/config.json` Aliases (Isolation Without Permission Bypasses)
 
-Strict agents like `copilot` send `session/request_permission` for every shell command, which `acpterm` denies in `read_only = true`. Define a dedicated read-only alias once in `~/.acpterm/config.json` (see [`docs/agents/copilot.md`](agents/copilot.md) and [`docs/guardrails.md`](guardrails.md#strict-acp-agents-in-read-only-stages-eg-github-copilot)):
+Avoid `--allow-tool` / `--allow-all` (Copilot) or `--trust-all-tools` (Kiro) in `~/.acpterm/config.json` — they bypass ACP `session/request_permission` and `factory-guardrails`, and trigger a `FAIL` in `acp-factory audit`. Instead, use isolated aliases with `[guardrails] enabled = true` (see [`docs/agents/copilot.md`](agents/copilot.md), [`docs/agents/kiro.md`](agents/kiro.md), and [`docs/guardrails.md`](guardrails.md)):
 
 ```json
 {
   "agents": {
-    "copilot": "copilot --acp",
-    "copilot-ro": "copilot --acp --allow-tool 'shell(git diff:*)' --allow-tool 'shell(git log:*)' --allow-tool 'shell(git status:*)' --allow-tool 'shell(git show:*)' --allow-tool 'shell(rg:*)' --allow-tool 'shell(fd:*)' --allow-tool 'shell(jq:*)' --allow-tool 'shell(gh issue list:*)' --allow-tool 'shell(gh issue view:*)' --allow-tool 'shell(gh pr list:*)' --allow-tool 'shell(gh pr view:*)' --allow-tool 'shell(gh pr diff:*)'"
+    "copilot": "env COPILOT_HOME=/home/<user>/.copilot-factory copilot --acp --excluded-tools skill task glob --no-ask-user",
+    "kiro": "kiro-cli acp --workspace-trust untrusted"
   }
 }
 ```
@@ -346,17 +349,20 @@ timeout = 600
 max_attempts = 3
 keep_worktree_on_failure = true
 
+[guardrails]
+enabled = true
+
 [stages.triage]
-agent = "copilot-ro"
-read_only = true
+agent = "copilot"
+read_only = false
 persona = "agents/triage.agent.md"
 skills = ["issue-triage"]
 prompt = "prompts/triage.md"
 checks = ["validate-triage"]
 
 [stages.spec]
-agent = "copilot-ro"
-read_only = true
+agent = "copilot"
+read_only = false
 persona = "agents/architect.agent.md"
 skills = ["spec-writer"]
 prompt = "prompts/spec.md"
@@ -372,8 +378,8 @@ prompt = "prompts/build.md"
 checks = ["pre-commit", "audit", "test"]
 
 [stages.review]
-agent = "copilot-ro"
-read_only = true
+agent = "copilot"
+read_only = false
 persona = "agents/reviewer.agent.md"
 skills = ["code-reviewer"]
 prompt = "prompts/review.md"

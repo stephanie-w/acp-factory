@@ -14,15 +14,18 @@ Never debug agent or config issues by running full multi-turn issue workflows fi
 1. **Layer 1 — Zero-token audit (`acp-factory audit`)**:
    ```bash
    acp-factory audit --agent <agent>
-   # Or validate the full repo config / a specific stage:
+   # Or validate the full repo config, a named profile, or a specific stage:
    acp-factory audit --config .factory/config.toml
+   acp-factory audit --profile work-copilot --json
    acp-factory audit --stage review
    ```
-   Captures `initialize` + `session/new` + `session/close` with **0 model tokens**, verifies alias hygiene (no `--allow-all`/`--allow-tool` bypasses), checks `env.py` credential/proxy stripping (`NODE_OPTIONS`, `*TOKEN*`), and cross-checks `.factory/config.toml` stages against advertised capabilities (`session/fork`, `modes`, `models`, `thought_level`).
+   Captures `initialize` + `session/new` + `session/close` with **0 model tokens**, verifies alias hygiene (no `--allow-all`/`--allow-tool` bypasses), checks `env.py` credential/proxy stripping (`NODE_OPTIONS`, `*TOKEN*`), confirms which named profile merged (when `--profile`, `FACTORY_PROFILE`, or `default_profile` is active), and cross-checks `.factory/config.toml` stages against advertised capabilities (`session/fork`, `modes`, `models`, `thought_level`).
 
 2. **Layer 2 — Deterministic toolchain check (`--check-pre`, 0 tokens)**:
    ```bash
    acp-factory audit --stage build --check-pre
+   # With a named profile:
+   acp-factory audit --profile work-copilot --stage build --check-pre
    ```
    Runs `[stages.<name>].pre` commands inside `acp-factory`'s real `build_workspace_env` to catch virtualenv, lockfile, or corporate proxy/TLS issues before spending any LLM quota.
 
@@ -30,8 +33,9 @@ Never debug agent or config issues by running full multi-turn issue workflows fi
    ```bash
    # Generic 2-turn guardrails + read-only matrix:
    acp-factory audit --agent <agent> --live
-   # Or 1-turn probe using a specific stage's exact resolved config:
+   # Or 1-turn probe using a specific stage's exact resolved config (optionally with --profile):
    acp-factory audit --stage review --live
+   acp-factory audit --profile work-copilot --stage review --live
    ```
    Use `--json` when comparing capability diffs across CLI versions or archiving evidence.
 

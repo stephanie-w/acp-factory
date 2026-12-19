@@ -26,18 +26,20 @@ Read only the high-signal top-level files that exist in the workspace:
   - Go: `go.mod`
 
 ### Step 2: Run Baseline Zero-Token Audit
-Run `acp-factory audit` to see what already works vs. what is missing on the host and in `.factory/config.toml`:
+Run `acp-factory audit` (adding `--profile <name>` if validating against a named agent/environment profile) to see what already works vs. what is missing on the host and in `.factory/config.toml`:
 ```bash
 acp-factory audit
+# Or with a named profile:
+acp-factory audit --profile <name>
 ```
 Check the report for:
 - **`workspace` findings:** git repo, `base_branch` resolution, `rg` / `gh` / `gh auth status`.
 - **`repo` findings:** missing executables on `PATH`, manifest mismatches (`pyproject.toml`/`uv.lock`/`package.json`/`Cargo.toml`), and `$FACTORY_SKILLS_DIR` validator script resolution.
 - **`env` findings:** `NODE_OPTIONS` or credential vars stripped by `env.py` that may require `keep_env`.
-- **`handshake` & `stage:*` findings:** `session/fork` support, advertised `modes`/`models`/`thought_level`, and `[guardrails]`/`read_only` alignment.
+- **`handshake` & `stage:*` findings:** `session/fork` support, advertised `modes`/`models`/`thought_level`, saved Copilot `permissions-config.json` approvals, and `[guardrails]`/`read_only` alignment.
 
 ### Step 3: Create or Adapt `.factory/config.toml`
-If `.factory/config.toml` does not exist, initialize it with `acp-factory init` (or write a minimal config), then tailor:
+If `.factory/config.toml` does not exist, initialize it with `acp-factory init` — pass `--agent <agent>` (`opencode`, `copilot`, `agy`, `kiro`, or a custom name) and repeatable `--stage-agent <stage>=<agent>` to scaffold agent-aware defaults (and inspect missing `~/.acpterm/config.json` aliases). Keep tracked `.factory/config.toml` agent-agnostic when developers share a repo across environments, and put machine-specific overrides in named profiles (`~/.acp-factory/profiles/<name>.toml` or `.factory/profiles/<name>.toml`, selected via `--profile`, `FACTORY_PROFILE`, or `default_profile`). Then tailor:
 1. **`base_branch`:** Set explicitly if the repo uses `develop` or another non-`main` default branch.
 2. **`[stages.build].pre` & `[stages.refactor-apply].pre`:** Wire the repo's fast, deterministic dependency-sync and baseline lint/typecheck commands (e.g., `uv sync --frozen` + `ruff` + `ty`, or `pnpm install --frozen-lockfile` + `pnpm typecheck`, or `cargo check`).
 3. **`[checks.lint]` & `[checks.test]`:** Match the repo's fast test/lint commands (prefer targeted or fast test subsets for quick retry loops).
@@ -48,6 +50,8 @@ If `.factory/config.toml` does not exist, initialize it with `acp-factory init` 
 Run both pre-checks and standalone shell checks inside `acp-factory`'s real isolated environment (`build_workspace_env`):
 ```bash
 acp-factory audit --check-pre --check-shell
+# Or with a named profile:
+acp-factory audit --profile <name> --check-pre --check-shell
 ```
 Fix any failing `pre`, `lint`, `test`, or `keep_env` issues until `acp-factory audit --check-pre --check-shell` exits `0` with no hard failures.
 

@@ -56,18 +56,28 @@ Verify your installation:
 acp-factory --help
 ```
 
-### Step 3: Configure Agent Registry (`~/.acpterm/config.json`)
-`acp-factory` connects to agents via `acpterm`. Ensure your desired agent CLI (e.g. `opencode`, `agy`, `copilot`, or `kiro`) is installed and registered as a command string in your `~/.acpterm/config.json` (see [`docs/agents/README.md`](agents/README.md) for per-agent guides):
+### Step 3: Configure Agent Registry & Optional Profile (`~/.acpterm/config.json`)
+`acp-factory` connects to agents via `acpterm`. Ensure your desired agent CLI (e.g. `opencode`, `agy`, `copilot`, or `kiro`) is installed and registered as a command string in your `~/.acpterm/config.json` (see [`docs/agents/README.md`](agents/README.md) for per-agent guides and recommended isolation flags):
 
 ```json
 {
   "default_agent": "opencode",
   "agents": {
     "opencode": "opencode acp",
-    "agy": "agy acp"
+    "agy": "agy acp",
+    "copilot": "env COPILOT_HOME=/home/<user>/.copilot-factory copilot --acp --excluded-tools skill task glob --no-ask-user",
+    "kiro": "kiro-cli acp --workspace-trust untrusted"
   }
 }
 ```
+
+When scaffolding a new repo, pass `--agent` (and optional `--stage-agent <stage>=<agent>`) to generate an agent-aware `.factory/config.toml`:
+
+```bash
+acp-factory init --agent copilot
+```
+
+If teammates share one repo across different machines/agents, keep `.factory/config.toml` agent-agnostic and put machine-specific overrides in a named profile (`~/.acp-factory/profiles/<name>.toml`, selected via `--profile <name>`, `FACTORY_PROFILE=<name>`, or `default_profile` in `~/.acp-factory/config.toml`; see [`docs/configuration.md`](configuration.md#named-profiles---profile-factory_profile-default_profile)). Verify your setup at zero tokens with `acp-factory audit` (or `acp-factory audit --profile <name>`).
 
 ### Step 4: Optional External Prompts, Policies & Domain Catalogs
 Core orchestration personas, stage prompts, and stage skills/validators (`issue-triage`, `spec-writer`, `tdd-builder`, `code-reviewer`, `security-auditor`, `retro`) are **bundled inside `acp-factory`** and work out-of-the-box.
@@ -173,12 +183,13 @@ acp-factory issue <id> --stage review
 | Task | Command |
 | :--- | :--- |
 | **View pipeline status** | `acp-factory status` |
-| **Run next pending task automatically** | `acp-factory next` |
-| **Run a specific issue through its current stage** | `acp-factory issue <id>` |
+| **Validate config, aliases & profile (0 tokens)** | `acp-factory audit [--profile <name>]` |
+| **Run next pending task automatically** | `acp-factory next [--profile <name>]` |
+| **Run a specific issue through its current stage** | `acp-factory issue <id> [--profile <name>]` |
 | **Force a specific stage** | `acp-factory issue <id> --stage <triage\|spec\|build\|review\|done> --force` (bypasses the stage/state sanity check) |
 | **Preview without mutating GitHub or git** | `acp-factory issue <id> --dry-run` |
-| **Review any local branch against main** | `acp-factory review` |
-| **Inspect past run logs & transcripts** | Check `.factory/runs/<run-id>/` |
+| **Review any local branch against main** | `acp-factory review [--profile <name>]` |
+| **Inspect past run logs & transcripts** | `acp-factory history` / `acp-factory inspect` / `acp-factory stats` |
 
 ---
 
