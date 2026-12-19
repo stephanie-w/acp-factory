@@ -11,11 +11,11 @@ Proposals here are directional; empirical hypotheses live in [`docs/experimentat
 | Priority | Proposal | Status | Primary Payoff | Related |
 | :--- | :--- | :--- | :--- | :--- |
 | **P1** | [1. Agent & Environment Profiles + Harness Audit Rules](#1-agent--environment-profiles--harness-audit-rules) | `In Progress` *(profiles, agent-aware `init`, and Copilot `permissions-config.json` audit shipped; [#234](https://github.com/stephanie-w/acp-factory/issues/234) closes P1)* | Eliminates multi-environment config drift (`opencode` / `copilot` / `kiro` / `agy`) | [`docs/agents/`](agents/README.md), [`docs/configuration.md`](configuration.md) |
-| **P2** | [2. Low-Latency Guardrails & Native Sandboxing](#2-low-latency-guardrails--native-sandboxing) | `Planned` | Cuts ~1.4s/call hook tax via in-process guardrails and leverages native agent sandboxes | [ADR-0002](adr/0002-no-userspace-read-only-shell-allowlist.md), [`docs/guardrails.md`](guardrails.md) |
-| **P3** | [3. Codebase Navigation & Cross-Stage Handoff](#3-codebase-navigation--cross-stage-handoff) | `In Progress` *(`context_commands` shipped)* | Reduces exploration token burn via Turn-0 outlines & template symbol anchors | [`docs/token-economy.md`](token-economy.md) |
+| **P2** | [2. Rate-Limit & Quota Resilience](#2-rate-limit--quota-resilience) | `Planned` *([#235](https://github.com/stephanie-w/acp-factory/issues/235))* | Fails fast on 429/quota errors without corrupting issue labels into `factory:needs-human` | [`docs/fleet-orchestration.md`](fleet-orchestration.md), [`docs/scheduling.md`](scheduling.md) |
+| **P3** | [3. Low-Latency Guardrails & Native Sandboxing](#3-low-latency-guardrails--native-sandboxing) | `Planned` | Cuts ~1.4s/call hook tax via in-process guardrails and leverages native agent sandboxes | [ADR-0002](adr/0002-no-userspace-read-only-shell-allowlist.md), [`docs/guardrails.md`](guardrails.md) |
 | **P4** | [4. Optional Per-Stage MCP Servers](#4-optional-per-stage-mcp-servers) | `Proposed` | Thin ACP `mcpServers` pass-through for reliable ad-hoc mid-turn tool use in unconstrained environments | [`docs/acp-schema.json`](acp-schema.json), [EXP-002](experimentations.md#exp-002-cli-code-indexer-skill-for-token-efficient-exploration) |
-| **P5** | [5. Unattended Fleet Resilience](#5-unattended-fleet-resilience) | `Planned` | Rate-limit/quota backoff & clean worktree continuation for unattended runs | [`docs/fleet-orchestration.md`](fleet-orchestration.md), [`docs/scheduling.md`](scheduling.md) |
-| **P6** | [6. Lightweight A/B Stats Comparison Helper](#6-lightweight-ab-stats-comparison-helper) | `Low Priority` *(workflow covered by `factory-experiment` skill)* | Optional standalone script to diff `acp-factory stats --json` across `--profile` runs without adding core code | [`docs/experimentations.md`](experimentations.md), [`docs/transcript-inspection.md`](transcript-inspection.md) |
+| **P5** | [5. Lightweight A/B Stats Comparison Helper](#5-lightweight-ab-stats-comparison-helper) | `Low Priority` *(workflow covered by `factory-experiment` skill)* | Optional standalone script to diff `acp-factory stats --json` across `--profile` runs without adding core code | [`docs/experimentations.md`](experimentations.md), [`docs/transcript-inspection.md`](transcript-inspection.md) |
+| **Done** | Codebase Navigation (`context_commands`) | `Done` *([#230](https://github.com/stephanie-w/acp-factory/issues/230), [EXP-003](experimentations.md#exp-003-deterministic-turn-1-outline-pre-injection-context_commands))* | Deterministic Turn-0 repository context & diff-touched outlines with zero MCP overhead | [`docs/configuration.md`](configuration.md), [`docs/token-economy.md`](token-economy.md) |
 
 ---
 
@@ -33,7 +33,19 @@ Moving between environments (e.g., personal `opencode`/`agy`, work `copilot`/`ki
 
 ---
 
-## 2. Low-Latency Guardrails & Native Sandboxing
+## 2. Rate-Limit & Quota Resilience
+
+### Problem
+When a provider rate limit (HTTP 429) or hard quota cap hits, `acp-factory` currently retries without backoff, unconditionally flips the issue label to `factory:needs-human` (without writing the reason into the issue body), and in fleet mode keeps advancing across other repos—potentially kicking multiple healthy tickets to `factory:needs-human`.
+
+### Proposed Direction ([#235](https://github.com/stephanie-w/acp-factory/issues/235))
+- **Distinguish transient 429 vs. hard quota exhaustion:** Classify provider throttling and quota errors cleanly on `FactoryRunOutcome`.
+- **Fail fast without corrupting labels:** Never transition an issue to `factory:needs-human` on rate-limit/quota errors—leave its current `factory:*` label intact for the next run, abort remaining retries on hard quota exhaustion, and stop the current `next --fleet` pass early so other repos aren't hit. *(Worktree reuse is already handled in place by `WorktreeManager`, and spend stays bounded via per-run `[budget]` + `acp-factory next -n <N>`.)*
+- **Optional explicit fallback:** Only switch to a secondary profile/agent if explicitly configured.
+
+---
+
+## 3. Low-Latency Guardrails & Native Sandboxing
 
 ### Problem
 1. **Per-call hook latency:** `factory-guardrails` currently spawns a fresh Python process (`python -m acp_factory.runner.guardrails`) on every permissioned shell call (~1.4s/call on Copilot/Kiro, adding ~15–25s per turn).
@@ -42,17 +54,6 @@ Moving between environments (e.g., personal `opencode`/`agy`, work `copilot`/`ki
 ### Proposed Direction
 - **In-process guardrail evaluation (primary payoff):** Evaluate `evaluate_permission_request` in-process via a callable `acpterm` permission hook (or single long-lived helper per run) to eliminate Python startup overhead on every tool call.
 - **Native agent sandbox integration:** Prefer passing through each agent's own OS sandbox flags/settings (e.g., Copilot `--sandbox`, Kiro `3.11.1+` ACP sandbox) via aliases/profiles rather than building and maintaining a custom cross-OS `bwrap`/Seatbelt/container mount layer inside `acp-factory`.
-
----
-
-## 3. Codebase Navigation & Cross-Stage Handoff
-
-### Problem
-On large work repositories, a disproportionate share of tokens is spent re-exploring the same files across `triage`, `spec`, `build`, and `review`—especially when agents read 1,000+ line modules just to locate relevant classes or entrypoints.
-
-### Proposed Direction
-- **Deterministic Turn-0 pre-injection (`Shipped` — [#230](https://github.com/stephanie-w/acp-factory/issues/230), [EXP-003](experimentations.md#exp-003-deterministic-turn-1-outline-pre-injection-context_commands)):** Stage `context_commands` (including diff-touched `code-indexer outline` skeletons in review stages) inject bounded repository context before Turn 1 with zero MCP/daemon overhead.
-- **Template-only cross-stage symbol handoff (`Planned`):** Carry stable symbol anchors (`path/to/file` + `Class.method` / `function_name`, avoiding brittle line numbers that drift across parallel PRs) and key invariants in `triage`/`spec`/`build` templates—zero orchestrator Markdown scraping required.
 
 ---
 
@@ -68,18 +69,7 @@ On large work repositories, a disproportionate share of tokens is spent re-explo
 
 ---
 
-## 5. Unattended Fleet Resilience
-
-### Problem
-Interrupted, rate-limited, or timed-out runs currently waste retry attempts or escalate to `factory:needs-human` instead of backing off cleanly. (Persisting partial artifacts on `KeyboardInterrupt`/`CancelledError` via `#228` gives visibility, but does not handle provider throttling.)
-
-### Proposed Direction
-- **Quota & rate-limit aware backoff/fallback:** Detect provider throttling (429 / quota exhaustion) and either back off cleanly or fall back to a configured secondary model/agent instead of burning retry attempts.
-- **Clean worktree continuation (stateless):** Rely on a fresh `build` turn inspecting `git status` / `git diff` in the preserved `.worktrees/issue-<id>` rather than flaky ACP `session/load` resume, and keep spend bounded via per-run `[budget]` + `acp-factory next -n <N>` rather than adding a stateful daily budget ledger.
-
----
-
-## 6. Lightweight A/B Stats Comparison Helper
+## 5. Lightweight A/B Stats Comparison Helper
 
 ### Problem
 When running occasional experiments ([`docs/experimentations.md`](experimentations.md)) across `--profile`s, model swaps, or CLI upgrades (`copilot 1.0.x`, `kiro 3.11.x`), aggregating `acp-factory stats <run-id> --json` into a Markdown table is currently manual. However, a full benchmark framework or synthetic fixture suite inside `src/acp_factory/` is unnecessary overhead given that `--profile`, `FACTORY_RUNS_DIR`, and `stats --json` already exist and real tickets give better signal.
