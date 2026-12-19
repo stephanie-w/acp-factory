@@ -22,6 +22,11 @@ Use this skill during the `refactor-plan` stage to turn a structural refactoring
 3. **Read Economically (Bounded Slices)**:
    - Locate symbols with `rg -n` (or `rg -n "^(def |async def |class )" <file>`), then read bounded line ranges (`<=150` lines).
    - Never read full files over ~200 lines or re-read lines already inspected in the same turn.
+4. **Challenge the Proposed Refactor Against Runtime Contracts & Repo Invariants**:
+   - Treat any proposed module split or seam in the ticket as a hypothesis, not a binding design.
+   - **Check stale premises & architectural invariants**: Verify whether parts of the refactor are already extracted, and check `docs/adr/README.md` (when present) and repo guardrails/invariants (e.g., stage isolation, restricted directories, statelessness) so the contract does not contradict a settled decision.
+   - **Internal test doubles are not immutable contracts**: synthetic unit-test mocks/stubs (e.g. `SimpleNamespace` or private monkeypatch targets) may be migrated cleanly alongside internal callers. Do not retain or invent a production compatibility wrapper solely to avoid updating internal test fixtures unless public/external callers depend on it.
+   - **Escalate premise & invariant contradictions early**: if inspection reveals that the ticket's premise is mostly stale, conflicts with an existing guardrail/ADR, or has a materially cleaner seam that contradicts the ticket's explicit proposal, do **not** silently defer to the ticket, do **not** record an unapproved choice under `## Decisions` (`## Decisions` is only for choices already settled by a human or parent issue), and do **not** author a full contract for a disputed premise. Emit a **concise escalation** (`# Refactor Contract`, `## Problem & Motivation`, `## Open Questions` with 2–3 concrete options and your recommendation, and `STATUS: NEEDS_HUMAN`).
 
 ## 2. Sizing Heuristic (Seam Cohesion, Not Diff Line Count)
 
@@ -39,8 +44,9 @@ Unlike feature PRs, a pure structural move (e.g., extracting a cohesive module o
 
 - **Two-way door** (internal module layout, private helper naming, local import organization):
   - Record under `## Assumptions` (`STATUS: READY`).
-- **One-way door** (breaking public API/CLI/config contracts, dropping backward-compatible re-exports used externally, changing persisted artifact schemas, or adding new dependencies):
-  - Escalate under `## Open Questions` (`STATUS: NEEDS_HUMAN`) with **2–3 concrete options** and your **recommended option**.
+  - **Not a free pass**: Introducing cross-subsystem indirection or tensioning an existing isolation, security, or statelessness invariant is **not** a two-way door.
+- **One-way door** (breaking public API/CLI/config contracts, dropping backward-compatible re-exports used externally, changing persisted artifact schemas, adding new dependencies, or materially contradicting a ticket's explicit proposal when the premise is stale or conflicts with an invariant/ADR):
+  - Escalate under `## Open Questions` (`STATUS: NEEDS_HUMAN`) with **2–3 concrete options** and your **recommended option** with a one-line rationale. When the premise itself is in doubt, stop after `## Problem & Motivation` + `## Open Questions` + `STATUS: NEEDS_HUMAN` instead of writing a full contract.
 - **Fold Answered Questions into `## Decisions`**:
   - When human comments settle a prior open question, record the decision and rationale under `## Decisions` and remove `## Open Questions`.
 

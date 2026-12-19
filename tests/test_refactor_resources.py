@@ -99,6 +99,8 @@ def test_bundled_refactor_resources_exist_and_resolve(
         assert (bundled / "prompts" / prompt_name).is_file()
         assert load_bundled_text(f"prompts/{prompt_name}").strip()
 
+    assert "Incremental Revision Mode" in load_bundled_text("prompts/refactor-plan.md")
+
     refactor_skills = ["refactor-planner", "refactor-builder", "refactor-reviewer"]
     resolved = resolve_resources(
         persona="agents/architect.agent.md",
@@ -194,11 +196,30 @@ def test_validate_refactor_plan_accepts_split_needed_and_needs_human() -> None:
         ),
         (
             VALID_READY_CONTRACT.replace("## Assumptions", "## Open Questions"),
-            "STATUS is READY, but '## Open Questions' is present",
+            "STATUS is READY, but '## Open Questions' (or unresolved questions) are present",
         ),
         (
             VALID_READY_CONTRACT.replace("## Invariant\n", ""),
             "Missing required section '## Invariant'",
+        ),
+        (
+            VALID_READY_CONTRACT.replace("## Decisions\n", ""),
+            "Missing required section '## Decisions'",
+        ),
+        (
+            VALID_READY_CONTRACT.replace("## Assumptions\n", ""),
+            "Missing required section '## Assumptions'",
+        ),
+        (
+            VALID_READY_CONTRACT.replace(
+                "- Keep helper names identical.",
+                "[1] Where should the helper live?",
+            ),
+            "unresolved questions",
+        ),
+        (
+            "[1] Where should the helper live?\n\nSTATUS: NEEDS_HUMAN\n",
+            "unformatted questions",
         ),
         (
             VALID_READY_CONTRACT + "\nSee /home/alice/repo/file.py\nSTATUS: READY\n",

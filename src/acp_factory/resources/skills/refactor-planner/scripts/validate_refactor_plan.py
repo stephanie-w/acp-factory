@@ -20,6 +20,8 @@ REQUIRED_READY_SECTIONS = (
     "Compatibility & Re-export Policy",
     "Files to Touch",
     "Baseline & Seam Tests",
+    "Decisions",
+    "Assumptions",
     "Out of Scope",
 )
 
@@ -35,6 +37,10 @@ _PLAN_START_RE = re.compile(
 _OPEN_QUESTIONS_HEADING_RE = re.compile(
     r"^##+\s+Open\s+Questions\b",
     re.IGNORECASE | re.MULTILINE,
+)
+_UNFORMATTED_QUESTIONS_RE = re.compile(
+    r"(?i)(?:\b\(Answer:\s*\d+=[a-z]|\*\*\[\d+\]\*\*|^\s*\[\d+\]\s+(?:Where|What|How|Which))",
+    re.MULTILINE,
 )
 _PROPOSED_SPLIT_HEADING_RE = re.compile(
     r"^##+\s+Proposed\s+Split\b",
@@ -74,10 +80,15 @@ def validate_refactor_plan_text(raw_text: str) -> tuple[list[str], str]:
 
     start_match = _PLAN_START_RE.search(masked)
     if not start_match:
-        errors.append(
-            "Missing required heading ('# Refactor Contract' or '## Invariant'). "
-            "Follow skills/refactor-planner/templates/refactor-plan.md."
-        )
+        if _UNFORMATTED_QUESTIONS_RE.search(masked):
+            errors.append(
+                "Found unformatted questions without a '# Refactor Contract' / '## Open Questions' heading and 'STATUS: NEEDS_HUMAN'."
+            )
+        else:
+            errors.append(
+                "Missing required heading ('# Refactor Contract' or '## Invariant'). "
+                "Follow skills/refactor-planner/templates/refactor-plan.md."
+            )
         body = (
             raw_text[: terminal_match.start()].strip()
             if terminal_match
@@ -91,6 +102,7 @@ def validate_refactor_plan_text(raw_text: str) -> tuple[list[str], str]:
     masked_body = _mask_code_blocks(body)
 
     has_open_q = bool(_OPEN_QUESTIONS_HEADING_RE.search(masked_body))
+    has_unformatted_q = bool(_UNFORMATTED_QUESTIONS_RE.search(masked_body))
     has_split = bool(_PROPOSED_SPLIT_HEADING_RE.search(masked_body))
 
     if status_token == "NEEDS_HUMAN":
@@ -106,9 +118,9 @@ def validate_refactor_plan_text(raw_text: str) -> tuple[list[str], str]:
                 "listing ordered, independently mergeable sub-refactors."
             )
     elif status_token == "READY":
-        if has_open_q:
+        if has_open_q or has_unformatted_q:
             errors.append(
-                "STATUS is READY, but '## Open Questions' is present. "
+                "STATUS is READY, but '## Open Questions' (or unresolved questions) are present. "
                 "Either resolve them under '## Assumptions' or set 'STATUS: NEEDS_HUMAN'."
             )
         for sec in REQUIRED_READY_SECTIONS:

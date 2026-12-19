@@ -9,13 +9,13 @@ Use this skill during the `refactor-apply` stage to execute an approved Refactor
 
 ## Resources in This Skill Package
 - **Template**: `templates/refactor-notes.md` — concise refactor summary skeleton.
-- **Scope Guardrail**: reuse `tdd-builder/scripts/check_build_scope.py` (when available) to ensure no local host paths leak into the diff.
+- **Scope Guardrail**: reuse `$FACTORY_SKILLS_DIR/tdd-builder/scripts/check_build_scope.py` (when available) to ensure no local host paths leak into the diff.
 
 ## 1. Execution Workflow
 
 1. **Read First**:
    - Read `AGENTS.md` / `CLAUDE.md` and the approved Refactor Contract (`## Invariant`, `## Target Seam & Dependency Direction`, `## Compatibility & Re-export Policy`, `## Files to Touch`, `## Baseline & Seam Tests`, `## Decisions`).
-   - If `## Latest PR Review Findings`, `## PR Review Feedback`, or `## Human Review Comments` are present, fix every actionable finding (`[blocking]`, `[major]`, and `[minor]`) at its root cause.
+   - If `## Latest PR Review Findings`, `## PR Review Feedback`, or `## Human Review Comments` are present, fix every actionable finding (`[blocking]`, `[major]`, and `[minor]`) at its root cause plus obvious variants.
 2. **Baseline Green First**:
    - Before editing production code, run the baseline verification command from `## Baseline & Seam Tests` (e.g., `just typecheck && just test-fast`) and record the exact passing summary.
    - If baseline tests are missing coverage for a seam you are about to move, add characterization tests FIRST and verify they pass on the unmodified code.
@@ -30,7 +30,7 @@ Use this skill during the `refactor-apply` stage to execute an approved Refactor
 5. **Sync Documentation Pointers**:
    - Update every documentation pointer affected by the move (such as `AGENTS.md` codebase maps or module paths in `docs/`).
 6. **Self-Review & Local Commit**:
-   - Inspect `git diff` to confirm:
+   - Inspect `git diff` to confirm (and run `python3 "$FACTORY_SKILLS_DIR/tdd-builder/scripts/check_build_scope.py" "$FACTORY_BASE_REF"` if needed):
      - Zero unintended behavior changes.
      - No dead code, orphaned imports, or shallow pass-through wrappers.
      - No leaked local host paths (`/home/...`, `/Users/...`).
@@ -44,6 +44,9 @@ The reviewer (`refactor-reviewer`) will audit your diff against:
 2. **Seam Depth**: The extracted module owns a real, cohesive responsibility with a clean interface — not a thin forwarding wrapper.
 3. **Acyclic Dependencies**: Dependency direction matches the contract with zero circular imports.
 4. **Compatibility & Cleanliness**: Declared re-exports are intact; dead code and unused imports are removed.
-5. **Test Integrity**: Existing behavior assertions remain intact; new seam tests are concise, parametrized where appropriate, and test through public interfaces.
+5. **Test Integrity**:
+   - Existing behavior assertions remain intact; new seam tests are concise, parametrized where appropriate, and test through public interfaces.
+   - **No Tautological Assertions**: Verify against independent, known-good literals or contract fixtures rather than recomputing expected values with the implementation's own logic.
+   - **Mock at System Boundaries Only**: Mock external network APIs, clocks/time, or random sources—never mock internal collaborators or helpers just to make seam tests pass.
 6. **Doc Sync**: `AGENTS.md` and affected documentation pointers reflect the new layout.
 7. **Security & Privacy**: No hardcoded secrets, tokens, or local host paths.
