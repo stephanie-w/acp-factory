@@ -1023,12 +1023,19 @@ async def _run_session_loop(
                         f"Check '{failed.name}' failed on attempt {attempt}"
                     )
                     if attempt < effective_max_attempts:
+                        prior_denials = [
+                            p
+                            for p in getattr(turn_res.summary, "permissions", ())
+                            if p.get("outcome") == "denied"
+                        ]
                         prompt = build_retry_prompt(
                             session_task,
                             attempt=attempt + 1,
                             max_attempts=effective_max_attempts,
                             check_results=results,
                             captured_response=outcome.last_response_text,
+                            workspace=active_cwd,
+                            denied_permissions=prior_denials or None,
                         )
 
                 # Resolve the title before the client context closes and the

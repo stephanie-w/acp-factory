@@ -711,10 +711,28 @@ class FactoryACPClient:
                 instr_lines.append(self._format_resource_entry(ip, kind="instruction"))
             sections.append("\n".join(instr_lines))
         if attached_skills:
+            skill_intro = (
+                "Follow the skill instructions below. When a skill body is already "
+                "included inline, do NOT invoke a built-in skill-loader tool or "
+                "re-read its SKILL.md; read referenced templates or scripts only "
+                "when needed:"
+            )
+            if any(
+                not sp.resolve().is_relative_to(self.workspace)
+                for sp in attached_skills
+            ):
+                skill_intro = (
+                    f"{skill_intro}\n"
+                    f"Important: the skill paths below live outside your active "
+                    f"workspace (`{self.workspace}`). Never copy their directory "
+                    f"prefix when reading or searching repository files—always use "
+                    f"workspace-relative paths (e.g. `src/...`, `tests/...`) or "
+                    f"`{self.workspace}/...`."
+                )
             sections.append(
                 self._format_skill_block(
                     "# Active Skills",
-                    "Follow the skill instructions below. When a skill body is already included inline, do NOT invoke a built-in skill-loader tool or re-read its SKILL.md; read referenced templates or scripts only when needed:",
+                    skill_intro,
                     attached_skills,
                     inlined_paths=self.inlined_skill_paths,
                 )

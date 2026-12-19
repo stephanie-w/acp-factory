@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 from ..config import BudgetConfig, CheckConfig
 from ..task import TaskContext, extract_factory_findings
 from .checks import CheckResult
+from .redact import redact_secrets
 
 EMPTY_OUTPUT_FAILURE_REASON = "Agent produced no output (session aborted or failed)"
 
@@ -164,6 +166,8 @@ def build_retry_prompt(
     check_results: list[CheckResult],
     *,
     captured_response: str | None = None,
+    workspace: Path | None = None,
+    denied_permissions: Sequence[Mapping[str, str]] | None = None,
 ) -> str:
     """Construct a structured feedback prompt when a check fails."""
     failed_check = check_results[-1]
@@ -209,6 +213,39 @@ def build_retry_prompt(
         lines.append("````markdown")
         lines.append(_format_response_excerpt(captured_response) or "(empty)")
         lines.append("````")
+        lines.append("")
+
+    denied_items: list[tuple[str, str]] = []
+    seen_denied: set[tuple[str, str]] = set()
+    for entry in denied_permissions or ():
+        if entry.get("outcome", "denied") != "denied":
+            continue
+        kind = str(entry.get("kind") or "tool")
+        title = redact_secrets(str(entry.get("title") or "")).strip()
+        if not title:
+            continue
+        key = (kind, title)
+        if key not in seen_denied:
+            seen_denied.add(key)
+            denied_items.append(key)
+            if len(denied_items) >= 10:
+                break
+
+    if denied_items:
+        lines.append("## Guardrail Denials from Previous Attempt")
+        lines.append(
+            "The following tool call(s) were denied by `factory-guardrails` on the previous attempt "
+            "(which may have aborted the turn). Do NOT repeat them:"
+        )
+        for kind, title in denied_items:
+            lines.append(f"- `{kind}`: `{title}`")
+        if workspace is not None:
+            resolved_ws = workspace.resolve()
+            lines.append(
+                f"- Active workspace: `{resolved_ws}`. Use workspace-relative paths "
+                f"(e.g. `src/...`, `tests/...`) or `{resolved_ws}/...` for all repository files—"
+                "never copy a parent-repository path prefix from `# Active Skills`."
+            )
         lines.append("")
 
     lines.append("## Instructions")

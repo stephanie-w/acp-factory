@@ -331,6 +331,41 @@ def test_client_lazy_loads_frontmatter_summaries_and_resources(tmp_path: Path) -
     assert "INSTR_BODY_DO_NOT_INLINE" not in decorated
 
 
+def test_active_skills_warns_when_skill_lives_outside_workspace(tmp_path: Path) -> None:
+    """External skill paths (e.g. bundled/parent repo) emit a worktree path-prefix warning."""
+    ws = tmp_path / "repo" / ".worktrees" / "issue-237"
+    ws.mkdir(parents=True)
+
+    # Bundled skill lives outside the worktree -> warning must appear.
+    ext_client = FactoryACPClient(
+        workspace=ws,
+        agent_config=AgentConfig(skills=["security-auditor"]),
+        resource_dirs=[],
+    )
+    ext_decorated = ext_client._decorate_first_turn_prompt(
+        "Audit diff", ext_client.explicit_skill_paths
+    )
+    assert "live outside your active workspace" in ext_decorated
+    assert str(ws.resolve()) in ext_decorated
+    assert "Never copy their directory prefix" in ext_decorated
+
+    # Local skill inside the workspace -> warning must NOT appear.
+    local_skill = ws / ".factory" / "skills" / "local-only" / "SKILL.md"
+    local_skill.parent.mkdir(parents=True)
+    local_skill.write_text(
+        "---\nname: local-only\n---\n# Local Skill", encoding="utf-8"
+    )
+    local_client = FactoryACPClient(
+        workspace=ws,
+        agent_config=AgentConfig(skills=["local-only"]),
+        resource_dirs=[],
+    )
+    local_decorated = local_client._decorate_first_turn_prompt(
+        "Run task", local_client.explicit_skill_paths
+    )
+    assert "live outside your active workspace" not in local_decorated
+
+
 async def test_send_prompt_turn_resources_omits_discovered_skills_and_templates(
     tmp_path: Path,
 ) -> None:
