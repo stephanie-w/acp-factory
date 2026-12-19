@@ -318,6 +318,8 @@ command = "uv run --frozen python \"$FACTORY_SKILLS_DIR/security-auditor/scripts
 [retry]
 max_attempts = 3
 keep_worktree_on_failure = true
+rate_limit_max_retries = 1
+rate_limit_backoff_seconds = 5.0
 
 [budget]
 max_tokens_per_run = 150000
@@ -330,6 +332,9 @@ allowed_paths = []
 blocked_paths = ["dist", ".venv"]
 denied_commands = []
 ```
+
+- `rate_limit_max_retries` (default `1`, `>= 0`): maximum bounded-backoff retries on transient provider rate limits (HTTP 429 / RPM or TPM throttling) before the run defers. `0` defers immediately.
+- `rate_limit_backoff_seconds` (default `5.0`, `>= 0`): base exponential backoff delay (`min(base * 2**retry_idx, 60.0)`, or `min(retry_after, 60.0)` when the provider supplies `Retry-After`). Hard quota/credit exhaustion always aborts with `0` retries without mutating issue labels.
 
 See [`docs/token-economy.md`](token-economy.md) and [`docs/guardrails.md`](guardrails.md) for full details.
 

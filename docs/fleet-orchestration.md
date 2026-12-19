@@ -94,6 +94,7 @@ Not all stages contend on `main`. `acp-factory next --fleet` applies a **stage-a
    - As a result, every new `build` branches off a freshly fast-forwarded `origin/main` that already includes the prior ticket's merged changes—eliminating merge-conflict cascades by construction.
 4. **Per-Repo Error Isolation**:
    - Each repository pass runs inside an isolated exception boundary; failures are logged in the fleet summary table without aborting subsequent repositories.
+   - **Provider Rate-Limit / Quota Deferral**: When an ACP agent fails due to transient rate limiting (HTTP 429 / throttling) or hard quota/credit exhaustion, the run is marked deferred instead of failed: the issue's current `factory:*` label is preserved (never escalated to `factory:needs-human`), remaining issues in the repository are skipped, and the current fleet pass stops early so other repositories are not hit by the same throttled provider. The deferral kind and reason are recorded in `run.json` and reported in the fleet summary with a non-zero exit code.
 
 #### Blocker-Gated Admission Across All Runnable Stages
 

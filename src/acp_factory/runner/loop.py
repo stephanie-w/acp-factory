@@ -30,11 +30,11 @@ from ..task import (
     parse_review_round,
     resolve_open_blockers,
 )
-from ..ui.display import FactoryDisplay
+from ..ui.display import FactoryDisplay, _safe_markup
 from ..verdict import _clean_markdown_stage_body, parse_stage_verdict
 from .artifacts import RunArtifactStore
 from .integrity import ReviewSnapshot, check_review_integrity, snapshot_review_tree
-from .orchestrator import FactoryRunOutcome, run_factory
+from .orchestrator import FactoryRunOutcome, FailureKind, run_factory
 
 # Prompt builders move with run_factory; keep re-exporting them for callers
 # importing from this module (see tests/test_prompts.py).
@@ -657,6 +657,9 @@ class FleetRepoResult:
     issues_processed: int = 0
     error: str | None = None
     admission: RepoAdmission | None = None
+    deferred_kind: FailureKind | None = None
+    deferred_reason: str | None = None
+    deferred_agent: str | None = None
 
 
 @dataclass
@@ -667,6 +670,16 @@ class FleetRepoStatus:
     tasks: list[TaskContext] = field(default_factory=list)
     error: str | None = None
     admission: RepoAdmission | None = None
+
+
+def _record_fleet_deferral(result: FleetRepoResult, outcome: FactoryRunOutcome) -> bool:
+    """Record provider deferral state on a fleet repo result, returning True if deferred."""
+    if not outcome.is_provider_deferred:
+        return False
+    result.deferred_kind = outcome.failure_kind
+    result.deferred_reason = outcome.failure_reason
+    result.deferred_agent = outcome.agent_name
+    return True
 
 
 def _fleet_repos(config: FactoryConfig) -> dict[str, str]:
@@ -729,6 +742,8 @@ async def _advance_fleet_repo(
             )
             if outcome.exit_code == 0:
                 result.issues_processed += 1
+            if _record_fleet_deferral(result, outcome):
+                return result
 
         # Re-fetch actionable state after cleanup.
         tasks = await list_actionable_issues(
@@ -775,6 +790,8 @@ async def _advance_fleet_repo(
             )
             if outcome.exit_code == 0:
                 result.issues_processed += 1
+            if _record_fleet_deferral(result, outcome):
+                return result
 
         if limit is not None and result.issues_processed >= limit:
             return result
@@ -817,6 +834,8 @@ async def _advance_fleet_repo(
             )
             if outcome.exit_code == 0:
                 result.issues_processed += 1
+            if _record_fleet_deferral(result, outcome):
+                return result
     except Exception as exc:
         result.error = f"{type(exc).__name__}: {exc}"
 
@@ -856,6 +875,14 @@ async def run_fleet_next(
         )
         results.append(result)
         total_processed += result.issues_processed
+        if result.deferred_kind is not None:
+            reason = result.deferred_reason or "Provider deferred"
+            ui.console.print(
+                f"[bold yellow]⚠ Fleet pass deferred ({_safe_markup(str(result.deferred_kind))}) "
+                f"in {repo_slug}: {_safe_markup(reason)}. "
+                "Remaining repositories were skipped.[/bold yellow]"
+            )
+            break
         if limit is not None and total_processed >= limit:
             break
     return results

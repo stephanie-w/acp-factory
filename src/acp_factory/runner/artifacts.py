@@ -47,6 +47,7 @@ class PrimeArtifacts:
     succeeded: bool = False
     attempts_used: int = 0
     failure_reason: str | None = None
+    failure_kind: str | None = None
     turn_transcripts: list[str] = field(default_factory=list)
     turn_summaries: list[dict[str, Any]] = field(default_factory=list)
     turn_condensed: list[dict[str, Any]] = field(default_factory=list)
@@ -69,6 +70,7 @@ class BranchRunOutcome:
     parent_session_id: str | None = None
     forked: bool = False
     failure_reason: str | None = None
+    failure_kind: str | None = None
     turn_transcripts: list[str] = field(default_factory=list)
     turn_summaries: list[dict[str, Any]] = field(default_factory=list)
     turn_condensed: list[dict[str, Any]] = field(default_factory=list)
@@ -463,6 +465,7 @@ class RunArtifactStore:
         turn_transcripts: list[str],
         check_history: list[list[CheckResult]],
         failure_reason: str | None,
+        failure_kind: str | None = None,
         usage: UsageTotals | None = None,
         turn_summaries: list[dict[str, Any]] | None = None,
         turn_condensed: list[dict[str, Any]] | None = None,
@@ -588,6 +591,7 @@ class RunArtifactStore:
             "max_attempts": config.retry.max_attempts,
             "duration_seconds": round(total_duration, 3),
             "failure_reason": failure_reason,
+            "failure_kind": (str(failure_kind) if failure_kind is not None else None),
             "budget": {
                 "max_tokens_per_run": config.budget.max_tokens_per_run,
                 "max_cost_usd": config.budget.max_cost_usd,

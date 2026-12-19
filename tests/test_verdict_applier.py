@@ -1026,3 +1026,98 @@ async def test_orchestrator_stage_dry_run_skips_lifecycle_summary(
     assert fake.transitions == []
     mock_remove.assert_not_awaited()
     assert "Lifecycle Summary" not in output
+
+
+@pytest.mark.parametrize(
+    ("failure_kind", "dry_run"),
+    [
+        ("rate_limited", False),
+        ("quota_exhausted", False),
+        ("rate_limited", True),
+        ("quota_exhausted", True),
+    ],
+)
+async def test_apply_stage_outcome_provider_deferred_preserves_labels(
+    tmp_path: Path, failure_kind: str, dry_run: bool
+) -> None:
+    from acp_factory.runner.orchestrator import FailureKind
+
+    task = TaskContext(issue_number=21, title="Throttled", labels=[LABEL_BUILD])
+    fake = _FakeGitHubAdapter(task)
+    buffer = StringIO()
+    display = FactoryDisplay(Console(file=buffer, width=200, highlight=False))
+    outcome = FactoryRunOutcome(
+        succeeded=False,
+        exit_code=1,
+        attempts_used=1,
+        total_duration_seconds=0.1,
+        failure_reason=f"Provider failure: {failure_kind}",
+        failure_kind=FailureKind(failure_kind),
+        agent_name="opencode",
+    )
+
+    result = await apply_stage_outcome(
+        task=task,
+        stage="build",
+        flow_name="pr",
+        flow=FactoryConfig().get_flow("pr"),
+        outcome=outcome,
+        caps=FactoryConfig().stage_capabilities("build"),
+        cfg=FactoryConfig(),
+        base_cfg=FactoryConfig(),
+        workspace=tmp_path,
+        issue_number=21,
+        repo_slug=None,
+        dry_run=dry_run,
+        display=display,
+        github=fake,
+        pre_review_sha=None,
+        review_snapshot=None,
+        review_wt_path=None,
+    )
+
+    assert result is outcome
+    assert result.exit_code == 1
+    assert result.dry_run_plan is None
+    assert fake.transitions == []
+    assert fake.updated_blocks == []
+    output = buffer.getvalue()
+    assert failure_kind in output
+    assert "label" in output.lower()
+    assert "unchanged" in output.lower()
+
+
+async def test_apply_stage_outcome_non_deferred_still_escalates(
+    tmp_path: Path,
+) -> None:
+    task = TaskContext(issue_number=22, title="Hard failure", labels=[LABEL_BUILD])
+    fake = _FakeGitHubAdapter(task)
+    outcome = FactoryRunOutcome(
+        succeeded=False,
+        exit_code=1,
+        attempts_used=1,
+        total_duration_seconds=0.1,
+        failure_reason="Agent crashed",
+    )
+
+    await apply_stage_outcome(
+        task=task,
+        stage="build",
+        flow_name="pr",
+        flow=FactoryConfig().get_flow("pr"),
+        outcome=outcome,
+        caps=FactoryConfig().stage_capabilities("build"),
+        cfg=FactoryConfig(),
+        base_cfg=FactoryConfig(),
+        workspace=tmp_path,
+        issue_number=22,
+        repo_slug=None,
+        dry_run=False,
+        display=FactoryDisplay(quiet=True),
+        github=fake,
+        pre_review_sha=None,
+        review_snapshot=None,
+        review_wt_path=None,
+    )
+
+    assert fake.transitions == [LABEL_NEEDS_HUMAN]

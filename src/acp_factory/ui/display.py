@@ -292,6 +292,7 @@ class FactoryDisplay:
         failure_reason: str | None = None,
         report_path: Path | None = None,
         build_notes_path: Path | None = None,
+        failure_kind: str | None = None,
     ) -> None:
         """Display the final outcome panel at the end of the factory run."""
         self.console.print()
@@ -299,16 +300,31 @@ class FactoryDisplay:
         grid.add_column(style="bold", justify="right")
         grid.add_column()
 
-        status_text = (
-            "[bold green]SUCCESS (All Checks Passed)[/bold green]"
-            if succeeded
-            else "[bold red]FAILED[/bold red]"
+        deferred_kind = str(failure_kind) if failure_kind is not None else None
+        deferred = not succeeded and deferred_kind in (
+            "rate_limited",
+            "quota_exhausted",
         )
+        if succeeded:
+            status_text = "[bold green]SUCCESS (All Checks Passed)[/bold green]"
+        elif deferred:
+            label = (
+                "DEFERRED (Provider Rate Limit)"
+                if deferred_kind == "rate_limited"
+                else "DEFERRED (Provider Quota Exhausted)"
+            )
+            status_text = f"[bold yellow]{label}[/bold yellow]"
+        else:
+            status_text = "[bold red]FAILED[/bold red]"
         grid.add_row("Status:", status_text)
         grid.add_row("Attempts:", f"{attempts_used} / {max_attempts}")
         grid.add_row("Total Time:", f"{total_duration:.2f}s")
         if failure_reason:
-            grid.add_row("Reason:", f"[red]{_safe_markup(failure_reason)}[/red]")
+            reason_style = "yellow" if deferred else "red"
+            grid.add_row(
+                "Reason:",
+                f"[{reason_style}]{_safe_markup(failure_reason)}[/{reason_style}]",
+            )
         if kept_worktree_path:
             grid.add_row("Worktree Saved:", f"[yellow]{kept_worktree_path}[/yellow]")
         if report_path:
@@ -316,12 +332,15 @@ class FactoryDisplay:
         if build_notes_path:
             grid.add_row("Build Notes:", f"[cyan]{build_notes_path}[/cyan]")
 
-        border = "green" if succeeded else "red"
-        title = (
-            "[bold green]Factory Run Complete[/bold green]"
-            if succeeded
-            else "[bold red]Factory Run Failed[/bold red]"
-        )
+        if succeeded:
+            border = "green"
+            title = "[bold green]Factory Run Complete[/bold green]"
+        elif deferred:
+            border = "yellow"
+            title = "[bold yellow]Factory Run Deferred[/bold yellow]"
+        else:
+            border = "red"
+            title = "[bold red]Factory Run Failed[/bold red]"
         self.console.print(Panel(grid, title=title, border_style=border, expand=False))
 
     def show_issue_lifecycle_summary(self, summary: IssueLifecycleSummary) -> None:
