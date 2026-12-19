@@ -18,10 +18,12 @@ All engineering work flows through two distinct cognitive postures:
 ## Retrospective Procedure
 
 ### Step 1: Read Primary Session Sources
-Inspect the session logs, transcripts, check histories, or issue/PR review rounds specified by the user or stage prompt (e.g., `.factory/runs/<run-id>/`, `~/.pi/agent/sessions/`, or the current session history). Focus on:
+Inspect the session logs, transcripts, check histories, or issue/PR review rounds specified by the user or stage prompt—prefer deterministic CLI commands (`acp-factory history`, `acp-factory stats <run-id> --json`, `acp-factory inspect <run-id> --failed` / `--calls`) over hunting for raw run directories on disk. Focus on:
 - Runs that required multiple retry attempts (`attempts_used > 1`) or failed validation checks.
 - Issues that required multiple review rounds (`review_round > 1`) or human escalations (`NEEDS_HUMAN`).
-- Turns with excessive file searches, failed shell commands, or high token usage.
+- Turns with excessive file searches, failed/denied tool calls, or high token usage.
+
+**Scope & stop discipline:** Stay strictly within the workspace and CLI telemetry—never probe host paths outside the workspace (`~/`, `~/.config/`, `~/.opencode/`, `~/.acpterm/`), which trigger `factory-guardrails` denials. Once you have concrete evidence for your top findings, stop investigating and emit the ranked report.
 
 ### Step 2: Evaluate Across 7 Environment Categories
 
