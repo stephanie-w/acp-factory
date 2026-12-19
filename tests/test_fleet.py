@@ -1850,3 +1850,137 @@ async def test_run_issue_stage_resolves_fleet_base_branch(tmp_path: Path) -> Non
     assert mock_run_factory.call_args.kwargs["base_branch"] == "develop"
     resolved = mock_run_factory.call_args.args[0]
     assert "- **Base Branch:** `develop`" in resolved.task
+
+
+async def test_run_fleet_next_provider_deferred_stops_fleet_and_remaining_issues(
+    tmp_path: Path,
+) -> None:
+    from acp_factory.runner.loop import run_fleet_next
+    from acp_factory.runner.orchestrator import FailureKind
+    from acp_factory.ui.display import FactoryDisplay
+
+    cfg = FactoryConfig.model_validate(
+        {
+            "fleet": {
+                "repositories": {
+                    "acme/a": str(tmp_path / "a"),
+                    "acme/b": str(tmp_path / "b"),
+                }
+            }
+        }
+    )
+    deferred = FactoryRunOutcome(
+        succeeded=False,
+        exit_code=1,
+        attempts_used=1,
+        total_duration_seconds=0.1,
+        failure_reason="Provider quota exhausted: insufficient credits",
+        failure_kind=FailureKind.QUOTA_EXHAUSTED,
+        agent_name="opencode",
+    )
+    spec_tasks = [
+        _task(1, LABEL_SPEC),
+        _task(2, LABEL_SPEC),
+    ]
+    run_stage = AsyncMock(return_value=deferred)
+    buffer = StringIO()
+    display = FactoryDisplay(
+        Console(file=buffer, width=200, highlight=False), quiet=True
+    )
+
+    with (
+        patch(
+            "acp_factory.runner.loop.ensure_fleet_repo_checkout",
+            new=AsyncMock(return_value=tmp_path),
+        ) as mock_checkout,
+        patch(
+            "acp_factory.runner.loop.list_actionable_issues",
+            new=AsyncMock(return_value=spec_tasks),
+        ),
+        patch("acp_factory.runner.loop.run_issue_stage", new=run_stage),
+    ):
+        results = await run_fleet_next(cfg, display=display)
+
+    assert [r.repo_slug for r in results] == ["acme/a"]
+    assert results[0].deferred_kind is FailureKind.QUOTA_EXHAUSTED
+    assert results[0].deferred_reason == deferred.failure_reason
+    assert results[0].deferred_agent == "opencode"
+    assert results[0].error is None
+    assert run_stage.await_count == 1
+    assert mock_checkout.await_count == 1
+    assert "deferred" in buffer.getvalue().lower()
+
+
+@pytest.mark.parametrize(
+    "next_args",
+    [["--all"], ["-n", "2"]],
+    ids=["all", "limit"],
+)
+def test_next_stops_on_provider_deferred(tmp_path: Path, next_args: list[str]) -> None:
+    from typer.testing import CliRunner
+
+    from acp_factory.cli import app
+    from acp_factory.runner.orchestrator import FailureKind
+
+    tasks = [_task(10, LABEL_SPEC), _task(11, LABEL_SPEC)]
+    deferred = FactoryRunOutcome(
+        succeeded=False,
+        exit_code=1,
+        attempts_used=1,
+        total_duration_seconds=0.1,
+        failure_reason="Provider rate limit: too many requests",
+        failure_kind=FailureKind.RATE_LIMITED,
+        agent_name="opencode",
+    )
+    run_stage = AsyncMock(return_value=deferred)
+
+    with (
+        patch(
+            "acp_factory.cli.list_actionable_issues",
+            new=AsyncMock(return_value=tasks),
+        ),
+        patch("acp_factory.cli.run_issue_stage", new=run_stage),
+    ):
+        result = CliRunner().invoke(
+            app, ["next", "--workspace", str(tmp_path), *next_args]
+        )
+
+    assert result.exit_code == 1, result.output
+    assert run_stage.await_count == 1
+    output = " ".join(result.output.split()).lower()
+    assert "defer" in output
+    assert "rate_limited" in output
+    assert "skipped" in output
+    assert "preserved" in output
+
+
+def test_next_fleet_summary_reports_provider_deferred(tmp_path: Path) -> None:
+    from typer.testing import CliRunner
+
+    from acp_factory.cli import app
+    from acp_factory.runner.loop import FleetRepoResult
+    from acp_factory.runner.orchestrator import FailureKind
+
+    cfg = FactoryConfig.model_validate(
+        {"fleet": {"repositories": {"acme/a": str(tmp_path)}}}
+    )
+    deferred_result = FleetRepoResult(
+        repo_slug="acme/a",
+        deferred_kind=FailureKind.QUOTA_EXHAUSTED,
+        deferred_reason="Provider quota exhausted: no credits remaining",
+        deferred_agent="opencode",
+    )
+
+    with (
+        patch("acp_factory.config.FactoryConfig.discover", return_value=cfg),
+        patch(
+            "acp_factory.runner.loop.run_fleet_next",
+            new=AsyncMock(return_value=[deferred_result]),
+        ),
+    ):
+        result = CliRunner().invoke(app, ["next", "--fleet"])
+
+    assert result.exit_code == 1, result.output
+    output = " ".join(result.output.split())
+    assert "acme/a: deferred (quota_exhausted)" in output
+    assert "Provider quota exhausted" in output

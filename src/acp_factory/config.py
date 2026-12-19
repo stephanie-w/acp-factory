@@ -1181,6 +1181,23 @@ class RetryConfig(BaseModel):
         ge=10,
         description="Maximum lines of check output to include in retry feedback prompts",
     )
+    rate_limit_max_retries: int = Field(
+        default=1,
+        ge=0,
+        description=(
+            "Maximum bounded-backoff retries on transient provider rate limits "
+            "before deferring the run"
+        ),
+    )
+    rate_limit_backoff_seconds: float = Field(
+        default=5.0,
+        ge=0.0,
+        allow_inf_nan=False,
+        description=(
+            "Base exponential backoff delay in seconds for transient provider "
+            "rate limits (capped at 60s per retry)"
+        ),
+    )
 
 
 class GuardrailsConfig(BaseModel):
@@ -1277,6 +1294,10 @@ class RetryProfileConfig(BaseModel):
     keep_worktree_on_failure: bool | None = None
     keep_worktree_on_success: bool | None = None
     max_output_lines: int | None = Field(default=None, ge=10)
+    rate_limit_max_retries: int | None = Field(default=None, ge=0)
+    rate_limit_backoff_seconds: float | None = Field(
+        default=None, ge=0.0, allow_inf_nan=False
+    )
 
 
 class GuardrailsProfileConfig(BaseModel):

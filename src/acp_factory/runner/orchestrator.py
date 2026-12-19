@@ -5,13 +5,15 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import math
 import re
 import tempfile
 import time
 import uuid
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
+from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
@@ -31,7 +33,7 @@ from ..config import (
 from ..github import DryRunPlan
 from ..resources import get_bundled_resources_dir
 from ..task import format_dirty_files_block
-from ..ui.display import FactoryDisplay
+from ..ui.display import FactoryDisplay, _safe_markup
 from ..verdict import BranchReport, StageVerdict, aggregate_branch_responses
 from .artifacts import (
     BranchRunOutcome,
@@ -62,6 +64,249 @@ from .worktree import (
 
 logger = logging.getLogger(__name__)
 
+MAX_RATE_LIMIT_BACKOFF_SECONDS = 60.0
+_MAX_PROVIDER_ERROR_CHAIN_DEPTH = 5
+_MAX_PROVIDER_DETAIL_CHARS = 500
+_MAX_PROVIDER_FAILURE_TEXT_CHARS = 600
+
+_QUOTA_PATTERN = re.compile(
+    r"insufficient_quota"
+    r"|quota[_ -]exceeded"
+    r"|exceeded\s+your\s+current\s+quota"
+    r"|usage\s+limit\s+reached"
+    r"|usage\s+cap\s+reached"
+    r"|billing_hard_limit_reached"
+    r"|credit\s+balance\s+is\s+too\s+low"
+    r"|out\s+of\s+credits"
+    r"|insufficient\s+credits"
+    r"|no\s+credits\s+remaining"
+    r"|billing\s+limit"
+    r"|plan\s+limit\s+reached"
+    r"|(?:monthly|daily)\s+quota",
+    re.IGNORECASE,
+)
+_RATE_LIMIT_PATTERN = re.compile(
+    r"rate_limit_exceeded"
+    r"|rate[_ -]limit(?:ed)?"
+    r"|too\s+many\s+requests"
+    r"|throttl(?:ed|ing)"
+    r"|requests\s+per\s+minute"
+    r"|tokens\s+per\s+minute"
+    r"|\brpm\b"
+    r"|\btpm\b"
+    r"|resource_exhausted"
+    r"|overloaded_error"
+    r"|\b429\b",
+    re.IGNORECASE,
+)
+_RETRY_AFTER_PATTERN = re.compile(
+    r"retry[-_ ]after\b\s*[:=]?\s*(\d+(?:\.\d+)?)", re.IGNORECASE
+)
+_MARKDOWN_HEADING_PATTERN = re.compile(r"(?m)^#{1,6}\s")
+_TERMINAL_STAGE_MARKER_PATTERN = re.compile(r"(?m)^\s*(?:STATUS|VERDICT)\s*:")
+_HTTP_STATUS_KEYS = frozenset({"status", "status_code", "http_status", "code"})
+_RETRY_AFTER_KEYS = frozenset({"retry_after", "retryafter"})
+
+
+class FailureKind(StrEnum):
+    """Provider failure classification used to defer runs cleanly."""
+
+    RATE_LIMITED = "rate_limited"
+    QUOTA_EXHAUSTED = "quota_exhausted"
+
+
+def _format_provider_failure(kind: FailureKind, detail: str) -> str:
+    """Return a concise operator-facing diagnostic for a provider failure."""
+    if kind is FailureKind.QUOTA_EXHAUSTED:
+        return f"Provider quota exhausted: {detail}"
+    return f"Provider rate limit: {detail}"
+
+
+def _parse_retry_after_value(value: object) -> float | None:
+    """Parse a non-negative finite retry-after value, ignoring bools and junk."""
+    if isinstance(value, bool) or value is None:
+        return None
+    parsed: float
+    if isinstance(value, (int, float)):
+        parsed = float(value)
+    elif isinstance(value, str):
+        stripped = value.strip()
+        if not stripped:
+            return None
+        try:
+            parsed = float(stripped)
+        except ValueError:
+            return None
+    else:
+        return None
+    if not math.isfinite(parsed) or parsed < 0:
+        return None
+    return parsed
+
+
+def _is_http_429(value: object) -> bool:
+    """Return True when a status-like value represents HTTP 429."""
+    if isinstance(value, bool) or value is None:
+        return False
+    if isinstance(value, (int, float)):
+        return math.isfinite(float(value)) and float(value) == 429.0
+    if isinstance(value, str):
+        return bool(re.search(r"\b429\b", value))
+    return False
+
+
+def _inspect_provider_data(
+    value: object, *, depth: int = 0
+) -> tuple[list[str], bool, float | None]:
+    """Flatten provider error data while extracting status 429 and retry-after."""
+    if depth > 8:
+        return [], False, None
+    leaves: list[str] = []
+    has_429 = False
+    retry_after: float | None = None
+    if isinstance(value, Mapping):
+        for raw_key, child in value.items():
+            key = str(raw_key).strip().lower()
+            if key in _RETRY_AFTER_KEYS:
+                parsed = _parse_retry_after_value(child)
+                if parsed is not None:
+                    retry_after = parsed
+            if key in _HTTP_STATUS_KEYS and _is_http_429(child):
+                has_429 = True
+            child_leaves, child_429, child_retry = _inspect_provider_data(
+                child, depth=depth + 1
+            )
+            leaves.extend(child_leaves)
+            has_429 = has_429 or child_429
+            if retry_after is None:
+                retry_after = child_retry
+        return leaves, has_429, retry_after
+    if isinstance(value, (list, tuple)):
+        for child in value:
+            child_leaves, child_429, child_retry = _inspect_provider_data(
+                child, depth=depth + 1
+            )
+            leaves.extend(child_leaves)
+            has_429 = has_429 or child_429
+            if retry_after is None:
+                retry_after = child_retry
+        return leaves, has_429, retry_after
+    if isinstance(value, bool) or value is None:
+        return leaves, has_429, retry_after
+    if isinstance(value, (int, float, str)):
+        return [str(value)], has_429, retry_after
+    return [str(value)], has_429, retry_after
+
+
+def _classify_provider_haystack(text: str, *, has_http_429: bool) -> FailureKind | None:
+    """Classify text with hard quota exhaustion taking precedence over throttling."""
+    if _QUOTA_PATTERN.search(text):
+        return FailureKind.QUOTA_EXHAUSTED
+    if has_http_429 or _RATE_LIMIT_PATTERN.search(text):
+        return FailureKind.RATE_LIMITED
+    return None
+
+
+def _redacted_provider_detail(text: str) -> str:
+    """Redact secrets and bound provider diagnostic detail length."""
+    sanitized = redact_secrets(text.strip())
+    if len(sanitized) > _MAX_PROVIDER_DETAIL_CHARS:
+        return sanitized[: _MAX_PROVIDER_DETAIL_CHARS - 3].rstrip() + "..."
+    return sanitized
+
+
+def classify_provider_failure(
+    exc: BaseException,
+) -> tuple[FailureKind, str, float | None] | None:
+    """Classify an exception chain as a provider rate-limit or quota failure.
+
+    Returns ``(kind, redacted_detail, retry_after_seconds)`` when the exception
+    (or one of its causes/contexts) looks like provider throttling or quota
+    exhaustion, otherwise ``None``.
+    """
+    text_parts: list[str] = []
+    detail_parts: list[str] = []
+    has_429 = False
+    retry_after: float | None = None
+    seen: set[int] = set()
+    pending: list[BaseException] = [exc]
+    inspected = 0
+    while pending and inspected < _MAX_PROVIDER_ERROR_CHAIN_DEPTH:
+        current = pending.pop(0)
+        if id(current) in seen:
+            continue
+        seen.add(id(current))
+        inspected += 1
+        message = str(current).strip()
+        if message:
+            text_parts.append(message)
+            detail_parts.append(message)
+        for attr in ("status_code", "status", "http_status"):
+            if _is_http_429(getattr(current, attr, None)):
+                has_429 = True
+        code = getattr(current, "code", None)
+        if code is not None:
+            if _is_http_429(code):
+                has_429 = True
+            if isinstance(code, str) and code.strip():
+                text_parts.append(code)
+                detail_parts.append(code)
+        data = getattr(current, "data", None)
+        if data is not None:
+            leaves, data_429, data_retry = _inspect_provider_data(data)
+            has_429 = has_429 or data_429
+            if retry_after is None:
+                retry_after = data_retry
+            if leaves:
+                data_text = " ".join(leaf for leaf in leaves if leaf.strip())
+                if data_text:
+                    text_parts.append(data_text)
+                    if data_text != message:
+                        detail_parts.append(data_text)
+        for linked in (current.__cause__, current.__context__):
+            if isinstance(linked, BaseException) and id(linked) not in seen:
+                pending.append(linked)
+
+    if not text_parts and not has_429:
+        return None
+    haystack = " ".join(text_parts)
+    if retry_after is None:
+        retry_match = _RETRY_AFTER_PATTERN.search(haystack)
+        if retry_match is not None:
+            retry_after = _parse_retry_after_value(retry_match.group(1))
+    kind = _classify_provider_haystack(haystack, has_http_429=has_429)
+    if kind is None:
+        return None
+    raw_detail = " | ".join(dict.fromkeys(p for p in detail_parts if p))
+    detail = _redacted_provider_detail(raw_detail or type(exc).__name__)
+    return kind, detail, retry_after
+
+
+def classify_provider_failure_text(
+    text: str,
+) -> tuple[FailureKind, str, float | None] | None:
+    """Classify a short standalone provider-error turn response.
+
+    Full reports, specs, or verdicts that merely discuss HTTP 429 or quota
+    handling are rejected by requiring short error-only text without Markdown
+    headings or terminal stage markers.
+    """
+    stripped = text.strip()
+    if not stripped or len(stripped) > _MAX_PROVIDER_FAILURE_TEXT_CHARS:
+        return None
+    if _MARKDOWN_HEADING_PATTERN.search(stripped) or (
+        _TERMINAL_STAGE_MARKER_PATTERN.search(stripped)
+    ):
+        return None
+    retry_after: float | None = None
+    retry_match = _RETRY_AFTER_PATTERN.search(stripped)
+    if retry_match is not None:
+        retry_after = _parse_retry_after_value(retry_match.group(1))
+    kind = _classify_provider_haystack(stripped, has_http_429=False)
+    if kind is None:
+        return None
+    return kind, _redacted_provider_detail(stripped), retry_after
+
 
 @dataclass
 class FactoryRunOutcome:
@@ -76,6 +321,8 @@ class FactoryRunOutcome:
     check_history: list[list[CheckResult]] = field(default_factory=list)
     preserved_worktree: Path | None = None
     failure_reason: str | None = None
+    failure_kind: FailureKind | None = None
+    agent_name: str | None = None
     stage_verdict: StageVerdict | None = None
     dry_run_plan: DryRunPlan | None = None
     usage: UsageTotals = field(default_factory=UsageTotals)
@@ -85,6 +332,14 @@ class FactoryRunOutcome:
     build_notes_path: Path | None = None
     branch_outcomes: list[BranchRunOutcome] = field(default_factory=list)
     permission_denial: PermissionEvent | None = None
+
+    @property
+    def is_provider_deferred(self) -> bool:
+        """Return True when the run deferred due to provider throttling/quota."""
+        return self.failure_kind in (
+            FailureKind.RATE_LIMITED,
+            FailureKind.QUOTA_EXHAUSTED,
+        )
 
 
 @dataclass
@@ -96,6 +351,7 @@ class _SessionLoopOutcome:
     last_response_text: str = ""
     check_history: list[list[CheckResult]] = field(default_factory=list)
     failure_reason: str | None = None
+    failure_kind: FailureKind | None = None
     budget_breached: bool = False
     usage: UsageTotals = field(default_factory=UsageTotals)
     turns_used: int = 0
@@ -467,6 +723,45 @@ async def _run_session_loop(
                 pre_injected_context=None if forked else pre_injected_context,
             )
 
+            rate_limit_retries_used = 0
+
+            async def _handle_provider_failure(
+                kind: FailureKind,
+                detail: str,
+                retry_after: float | None,
+                attempt: int,
+            ) -> bool:
+                """Retry transient rate limits with bounded backoff or defer."""
+                nonlocal rate_limit_retries_used
+                if (
+                    kind is FailureKind.RATE_LIMITED
+                    and rate_limit_retries_used < config.retry.rate_limit_max_retries
+                    and attempt < effective_max_attempts
+                ):
+                    if retry_after is not None and retry_after >= 0:
+                        delay = min(retry_after, MAX_RATE_LIMIT_BACKOFF_SECONDS)
+                    else:
+                        delay = min(
+                            config.retry.rate_limit_backoff_seconds
+                            * (2**rate_limit_retries_used),
+                            MAX_RATE_LIMIT_BACKOFF_SECONDS,
+                        )
+                    rate_limit_retries_used += 1
+                    warning = (
+                        f"Provider rate limited on attempt "
+                        f"{attempt}/{effective_max_attempts}; retrying in "
+                        f"{delay:.1f}s ({rate_limit_retries_used}/"
+                        f"{config.retry.rate_limit_max_retries}): {detail}"
+                    )
+                    logger.warning(warning)
+                    ui.console.print(f"[yellow]{_safe_markup(warning)}[/yellow]")
+                    await asyncio.sleep(delay)
+                    return True
+                outcome.failure_kind = kind
+                outcome.failure_reason = _format_provider_failure(kind, detail)
+                outcome.succeeded = False
+                return False
+
             try:
                 for attempt in range(1, effective_max_attempts + 1):
                     # Pre-turn budget check: halt before dispatching another turn once the
@@ -540,6 +835,16 @@ async def _run_session_loop(
                                     timeout=agent_config.timeout,
                                     budget_check=budget_check,
                                 )
+                    except Exception as exc:
+                        provider_failure = classify_provider_failure(exc)
+                        if provider_failure is None:
+                            raise
+                        kind, detail, retry_after = provider_failure
+                        if await _handle_provider_failure(
+                            kind, detail, retry_after, attempt
+                        ):
+                            continue
+                        break
                     finally:
                         if (
                             budget_coordinator is not None
@@ -596,6 +901,17 @@ async def _run_session_loop(
                     if usage_breach is not None:
                         outcome.failure_reason = usage_breach
                         outcome.budget_breached = True
+                        break
+
+                    text_failure = classify_provider_failure_text(
+                        outcome.last_response_text
+                    )
+                    if text_failure is not None:
+                        kind, detail, retry_after = text_failure
+                        if await _handle_provider_failure(
+                            kind, detail, retry_after, attempt
+                        ):
+                            continue
                         break
 
                     if not checks:
@@ -779,7 +1095,14 @@ async def _run_session_loop(
             f"ACP agent turn timed out after {agent_config.timeout}s ({exc})"
         )
     except Exception as exc:
-        outcome.failure_reason = f"Unhandled error: {exc}"
+        provider_failure = classify_provider_failure(exc)
+        if provider_failure is not None:
+            kind, detail, _retry_after = provider_failure
+            outcome.failure_kind = kind
+            outcome.failure_reason = _format_provider_failure(kind, detail)
+            outcome.succeeded = False
+        else:
+            outcome.failure_reason = f"Unhandled error: {exc}"
 
     return outcome
 
@@ -801,6 +1124,7 @@ class _BranchExecutionResult:
     turns_used: int
     budget_breached: bool
     permission_denial: PermissionEvent | None = None
+    failure_kind: FailureKind | None = None
 
 
 async def _execute_branch(
@@ -865,6 +1189,11 @@ async def _execute_branch(
             parent_session_id=base_session_id if branch_session.forked else None,
             forked=branch_session.forked,
             failure_reason=branch_session.failure_reason,
+            failure_kind=(
+                str(branch_session.failure_kind)
+                if branch_session.failure_kind is not None
+                else None
+            ),
             turn_transcripts=branch_session.turn_transcripts,
             turn_summaries=branch_session.turn_summaries,
             turn_condensed=branch_session.turn_condensed,
@@ -920,6 +1249,7 @@ async def _execute_branch(
         turns_used=branch_session.turns_used,
         budget_breached=branch_session.budget_breached,
         permission_denial=branch_session.permission_denial,
+        failure_kind=branch_session.failure_kind,
     )
 
 
@@ -1097,6 +1427,7 @@ async def run_factory(
     run_turns_used = 0
     last_response_text = ""
     failure_reason: str | None = None
+    failure_kind: FailureKind | None = None
     budget_breached = False
     run_usage = UsageTotals()
     cumulative_usage = (
@@ -1190,6 +1521,9 @@ async def run_factory(
                         total_duration=total_duration,
                         kept_worktree_path=preserved_wt,
                         failure_reason=failure_reason,
+                        failure_kind=(
+                            str(failure_kind) if failure_kind is not None else None
+                        ),
                     )
                     return FactoryRunOutcome(
                         succeeded=False,
@@ -1199,6 +1533,8 @@ async def run_factory(
                         run_dir=run_dir,
                         preserved_worktree=preserved_wt,
                         failure_reason=failure_reason,
+                        failure_kind=failure_kind,
+                        agent_name=config.agent.name,
                         usage=cumulative_usage,
                         run_usage=run_usage,
                     )
@@ -1258,6 +1594,7 @@ async def run_factory(
             last_response_text = session.last_response_text
             check_history = session.check_history
             failure_reason = session.failure_reason
+            failure_kind = session.failure_kind
             budget_breached = session.budget_breached
             permission_denial = session.permission_denial
             if permission_denial is not None:
@@ -1326,6 +1663,11 @@ async def run_factory(
                         succeeded=prime.succeeded,
                         attempts_used=prime.attempts_used,
                         failure_reason=prime.failure_reason,
+                        failure_kind=(
+                            str(prime.failure_kind)
+                            if prime.failure_kind is not None
+                            else None
+                        ),
                         turn_transcripts=prime.turn_transcripts,
                         turn_summaries=prime.turn_summaries,
                         turn_condensed=prime.turn_condensed,
@@ -1338,9 +1680,24 @@ async def run_factory(
                         failure_reason = prime.failure_reason
                         budget_breached = True
                     elif not prime.succeeded:
-                        failure_reason = f"Prime turn failed: {prime.failure_reason}"
+                        if prime.failure_kind is not None:
+                            failure_kind = prime.failure_kind
+                            failure_reason = (
+                                prime.failure_reason
+                                or _format_provider_failure(
+                                    prime.failure_kind, "Provider deferred"
+                                )
+                            )
+                        else:
+                            failure_reason = (
+                                f"Prime turn failed: {prime.failure_reason}"
+                            )
 
-                if not budget_breached and prime_failure_reason is None:
+                if (
+                    not budget_breached
+                    and prime_failure_reason is None
+                    and failure_kind is None
+                ):
                     coordinator = _RunBudgetCoordinator(
                         config.budget,
                         run_usage,
@@ -1351,6 +1708,37 @@ async def run_factory(
                     is_concurrent_ui = (
                         effective_concurrency > 1 and len(config.branches) > 1
                     )
+
+                    def _result_failure_kind(
+                        branch_result: _BranchExecutionResult,
+                    ) -> FailureKind | None:
+                        if branch_result.failure_kind is not None:
+                            return branch_result.failure_kind
+                        raw = branch_result.outcome.failure_kind
+                        if raw is None:
+                            return None
+                        try:
+                            return FailureKind(raw)
+                        except ValueError:
+                            return None
+
+                    def _record_provider_failure(
+                        kind: FailureKind | None, reason: str | None
+                    ) -> None:
+                        nonlocal failure_kind, failure_reason
+                        if kind is None:
+                            return
+                        if failure_kind is FailureKind.QUOTA_EXHAUSTED:
+                            return
+                        if (
+                            failure_kind is FailureKind.RATE_LIMITED
+                            and kind is FailureKind.RATE_LIMITED
+                        ):
+                            return
+                        failure_kind = kind
+                        failure_reason = reason or _format_provider_failure(
+                            kind, "Provider deferred"
+                        )
 
                     async def _dispatch_branch(
                         branch_index: int,
@@ -1411,6 +1799,13 @@ async def run_factory(
                                 )
                                 budget_breached = True
                                 break
+                            branch_failure_kind = _result_failure_kind(branch_result)
+                            if branch_failure_kind is not None:
+                                _record_provider_failure(
+                                    branch_failure_kind,
+                                    branch_result.outcome.failure_reason,
+                                )
+                                break
                             if branch_result.permission_denial is not None:
                                 permission_denial = branch_result.permission_denial
                                 denial_diagnostic = branch_result.outcome.failure_reason
@@ -1431,12 +1826,19 @@ async def run_factory(
                                 branch_index: int, stage_branch: StageBranchConfig
                             ) -> None:
                                 nonlocal permission_denial, denial_diagnostic
-                                # Check before and after waiting so a breach tripped by
-                                # a sibling suppresses this branch while it is queued.
-                                if coordinator.breach_reason is not None:
+                                # Check before and after waiting so a breach or
+                                # provider deferral tripped by a sibling suppresses
+                                # this branch while it is queued.
+                                if (
+                                    coordinator.breach_reason is not None
+                                    or failure_kind is not None
+                                ):
                                     return
                                 async with semaphore:
-                                    if coordinator.breach_reason is not None:
+                                    if (
+                                        coordinator.breach_reason is not None
+                                        or failure_kind is not None
+                                    ):
                                         return
                                     branch_display = (
                                         branch_ui.for_branch(stage_branch.name)
@@ -1467,6 +1869,26 @@ async def run_factory(
                                         for task in tasks:
                                             if task is not current and not task.done():
                                                 task.cancel()
+                                    else:
+                                        branch_failure_kind = _result_failure_kind(
+                                            branch_result
+                                        )
+                                        if branch_failure_kind is not None:
+                                            _record_provider_failure(
+                                                branch_failure_kind,
+                                                branch_result.outcome.failure_reason,
+                                            )
+                                            # Give already-runnable siblings one tick
+                                            # to record a higher-priority quota failure
+                                            # before canceling the rest.
+                                            await asyncio.sleep(0)
+                                            current = asyncio.current_task()
+                                            for task in tasks:
+                                                if (
+                                                    task is not current
+                                                    and not task.done()
+                                                ):
+                                                    task.cancel()
 
                             tasks = [
                                 asyncio.create_task(_run_one(index, stage_branch))
@@ -1498,6 +1920,11 @@ async def run_factory(
             )
             if budget_breached:
                 succeeded = False
+            if failure_kind is not None:
+                succeeded = False
+                failure_reason = failure_reason or _format_provider_failure(
+                    failure_kind, "Provider deferred"
+                )
             if permission_denial is not None:
                 # Surface the redacted denial diagnostic directly instead of the
                 # generic "Prime turn failed"/"Branch 'x' failed" wrapper.
@@ -1530,6 +1957,10 @@ async def run_factory(
                     failure_reason = (
                         failure_reason
                         or "Budget cap breached before all branches completed"
+                    )
+                elif failure_kind is not None:
+                    failure_reason = failure_reason or _format_provider_failure(
+                        failure_kind, "Provider deferred"
                     )
                 elif permission_denial is None and failed_branches:
                     failure_reason = "; ".join(
@@ -1607,6 +2038,9 @@ async def run_factory(
                     turn_transcripts=turn_transcripts,
                     check_history=check_history,
                     failure_reason=failure_reason,
+                    failure_kind=(
+                        str(failure_kind) if failure_kind is not None else None
+                    ),
                     usage=run_usage,
                     turn_summaries=turn_summaries,
                     turn_condensed=turn_condensed,
@@ -1655,6 +2089,9 @@ async def run_factory(
         turn_transcripts=turn_transcripts,
         check_history=check_history,
         failure_reason=None if succeeded else failure_reason,
+        failure_kind=(
+            str(failure_kind) if not succeeded and failure_kind is not None else None
+        ),
         usage=run_usage,
         turn_summaries=turn_summaries,
         turn_condensed=turn_condensed,
@@ -1701,6 +2138,9 @@ async def run_factory(
         failure_reason=None if succeeded else failure_reason,
         report_path=report_path,
         build_notes_path=build_notes_path,
+        failure_kind=(
+            str(failure_kind) if not succeeded and failure_kind is not None else None
+        ),
     )
     return FactoryRunOutcome(
         succeeded=succeeded,
@@ -1712,6 +2152,8 @@ async def run_factory(
         check_history=check_history,
         preserved_worktree=preserved_wt,
         failure_reason=None if succeeded else failure_reason,
+        failure_kind=None if succeeded else failure_kind,
+        agent_name=config.agent.name,
         usage=cumulative_usage,
         run_usage=run_usage,
         budget_breached=budget_breached,

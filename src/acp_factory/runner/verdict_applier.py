@@ -28,7 +28,7 @@ from ..task import (
     set_factory_meta,
     strip_factory_findings,
 )
-from ..ui.display import FactoryDisplay
+from ..ui.display import FactoryDisplay, _safe_markup
 from ..verdict import (
     BranchReport,
     StageVerdict,
@@ -309,6 +309,26 @@ async def apply_stage_outcome(
 ) -> FactoryRunOutcome:
     """Apply failure escalation and success verdicts to GitHub and local worktree state."""
     if not outcome.succeeded:
+        if outcome.is_provider_deferred:
+            kind = (
+                str(outcome.failure_kind)
+                if outcome.failure_kind is not None
+                else "provider_deferred"
+            )
+            reason = outcome.failure_reason or "Provider deferred"
+            logger.warning(
+                "Provider deferral (%s) for Issue #%s; preserving current "
+                "factory:* label: %s",
+                kind,
+                issue_number,
+                reason,
+            )
+            display.console.print(
+                f"[bold yellow]Provider deferral ({_safe_markup(kind)}) for "
+                f"Issue #{issue_number}: {_safe_markup(reason)}.[/bold yellow] "
+                "Current factory:* label was left unchanged for the next run."
+            )
+            return outcome
         if outcome.budget_breached:
             escalation = render_budget_escalation(
                 reason=outcome.failure_reason or "Budget cap breached",

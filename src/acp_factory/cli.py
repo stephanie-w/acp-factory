@@ -883,6 +883,14 @@ def next_cmd(
                         f"[bold red]✗ {res.repo_slug}[/bold red]: {res.error}"
                     )
                     exit_code = 1
+                elif res.deferred_kind is not None:
+                    console.print(
+                        f"[yellow]⚠ {res.repo_slug}: deferred "
+                        f"({_safe_markup(str(res.deferred_kind))}) — "
+                        f"{_safe_markup(res.deferred_reason or 'provider deferred')}"
+                        "[/yellow]"
+                    )
+                    exit_code = 1
                 else:
                     console.print(
                         f"[bold green]✓ {res.repo_slug}[/bold green]: "
@@ -963,6 +971,21 @@ def next_cmd(
                 console.print(
                     f"[bold cyan]Build Notes:[/bold cyan] {outcome.build_notes_path}"
                 )
+            if outcome.is_provider_deferred:
+                kind = (
+                    str(outcome.failure_kind)
+                    if outcome.failure_kind is not None
+                    else "provider_deferred"
+                )
+                console.print(
+                    f"[bold yellow]Provider deferral ({_safe_markup(kind)}) on "
+                    f"Issue #{t.issue_number}: "
+                    f"{_safe_markup(outcome.failure_reason or 'provider deferred')}. "
+                    "Issue label was preserved; remaining queued issues were "
+                    "skipped.[/bold yellow]"
+                )
+                exit_code = 1
+                break
             if outcome.exit_code != 0:
                 exit_code = outcome.exit_code
                 if not all_issues and limit is None:

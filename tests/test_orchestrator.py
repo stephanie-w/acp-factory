@@ -1367,3 +1367,449 @@ async def test_client_aexit_skips_hanging_close_session_on_cancel(
     )
     assert events == ["stop"]
     assert client._agent is None
+
+
+# --- Provider rate-limit / quota deferral (#235) ---
+
+
+def test_classify_provider_failure_request_error_nested_429() -> None:
+    from acp.exceptions import RequestError
+
+    from acp_factory.runner.orchestrator import (
+        FailureKind,
+        classify_provider_failure,
+    )
+
+    exc = RequestError(-32000, "Internal error", {"status": 429, "retry_after": 2.5})
+
+    result = classify_provider_failure(exc)
+    assert result is not None
+    kind, detail, retry_after = result
+
+    assert kind is FailureKind.RATE_LIMITED
+    assert retry_after == 2.5
+    assert "Internal error" in detail
+    assert "429" in detail
+
+
+@pytest.mark.parametrize(
+    ("exc_factory", "expected_kind", "expected_retry"),
+    [
+        (
+            lambda: __import__(
+                "acp.exceptions", fromlist=["RequestError"]
+            ).RequestError(
+                -32000,
+                "Internal error",
+                {"status": 429, "error": {"code": "insufficient_quota"}},
+            ),
+            "quota_exhausted",
+            None,
+        ),
+        (
+            lambda: RuntimeError(
+                "Resource exhausted: rate limit exceeded; retry-after: 3"
+            ),
+            "rate_limited",
+            3.0,
+        ),
+        (
+            lambda: RuntimeError("credit balance is too low"),
+            "quota_exhausted",
+            None,
+        ),
+        (
+            lambda: RuntimeError("HTTP 429 Too Many Requests"),
+            "rate_limited",
+            None,
+        ),
+        (
+            lambda: RuntimeError("plain unrelated failure"),
+            None,
+            None,
+        ),
+    ],
+    ids=[
+        "quota_wins_over_429",
+        "resource_exhausted_text_retry_after",
+        "credit_balance",
+        "http_429_text",
+        "unrelated",
+    ],
+)
+def test_classify_provider_failure_variants(
+    exc_factory: Any, expected_kind: str | None, expected_retry: float | None
+) -> None:
+    from acp_factory.runner.orchestrator import classify_provider_failure
+
+    result = classify_provider_failure(exc_factory())
+    if expected_kind is None:
+        assert result is None
+        return
+    assert result is not None
+    kind, detail, retry_after = result
+    assert kind == expected_kind
+    assert retry_after == expected_retry
+    assert detail
+
+
+def test_classify_provider_failure_inspects_causes_and_status_data() -> None:
+    from acp.exceptions import RequestError
+
+    from acp_factory.runner.orchestrator import (
+        FailureKind,
+        classify_provider_failure,
+    )
+
+    nested = RequestError(
+        -32000, "Internal error", {"status_code": "429", "retryAfter": "1.5"}
+    )
+    outer = RuntimeError("wrapper")
+    outer.__cause__ = nested
+
+    result = classify_provider_failure(outer)
+
+    assert result is not None
+    kind, detail, retry_after = result
+    assert kind is FailureKind.RATE_LIMITED
+    assert retry_after == 1.5
+    assert "wrapper" in detail
+    assert "Internal error" in detail
+
+    bad_retry = RequestError(
+        -32000, "Internal error", {"status": 429, "retry_after": -5}
+    )
+    bad_result = classify_provider_failure(bad_retry)
+    assert bad_result is not None
+    assert bad_result[2] is None
+
+
+@pytest.mark.parametrize(
+    ("text", "expected_kind", "expected_retry"),
+    [
+        ("Error: HTTP 429 Too Many Requests (retry-after: 4)", "rate_limited", 4.0),
+        (
+            "insufficient_quota: exceeded your current quota",
+            "quota_exhausted",
+            None,
+        ),
+        ("throttled: requests per minute limit exceeded", "rate_limited", None),
+        ("", None, None),
+        ("   \n\t", None, None),
+        (
+            "## Review\nHTTP 429 and quota exceeded handling look correct.",
+            None,
+            None,
+        ),
+        ("Handle HTTP 429 carefully.\nSTATUS: PASS", None, None),
+        (
+            "HTTP 429 quota exceeded details " + ("x" * 650),
+            None,
+            None,
+        ),
+    ],
+    ids=[
+        "rate_429_retry_after",
+        "quota",
+        "rpm_throttle",
+        "empty",
+        "whitespace",
+        "markdown_heading_report",
+        "status_marker",
+        "too_long",
+    ],
+)
+def test_classify_provider_failure_text(
+    text: str, expected_kind: str | None, expected_retry: float | None
+) -> None:
+    from acp_factory.runner.orchestrator import classify_provider_failure_text
+
+    result = classify_provider_failure_text(text)
+    if expected_kind is None:
+        assert result is None
+        return
+    assert result is not None
+    kind, detail, retry_after = result
+    assert kind == expected_kind
+    assert retry_after == expected_retry
+    assert detail
+
+
+def _provider_client(
+    *,
+    error_factory: Any | None = None,
+    responses: Sequence[str] | None = None,
+) -> tuple[type, dict[str, Any]]:
+    recorded: dict[str, Any] = {"prompts": [], "calls": 0}
+    response_queue = list(responses or [])
+
+    class _FakeProviderClient:
+        def __init__(self, **kwargs: Any) -> None:
+            self.kwargs = kwargs
+            self.session_id = "fake-session"
+            self.forked = False
+            self.tracker = type("Tracker", (), {"history": []})()
+
+        async def __aenter__(self) -> _FakeProviderClient:
+            return self
+
+        async def __aexit__(self, *args: object) -> None:
+            return None
+
+        async def send_prompt(
+            self,
+            prompt: str,
+            *,
+            timeout: float | None = None,
+            budget_check: Any = None,
+        ) -> TurnResult:
+            recorded["prompts"].append(prompt)
+            recorded["calls"] += 1
+            if error_factory is not None:
+                raise error_factory()
+            text = response_queue.pop(0) if response_queue else "done"
+            summary = TurnSummary(
+                prompt=prompt,
+                response_text=text,
+                thought_text="",
+                stop_reason="end_turn",
+                duration_seconds=0.01,
+                tool_call_count=0,
+                usage={},
+            )
+            return TurnResult(stop_reason="end_turn", summary=summary)
+
+    return _FakeProviderClient, recorded
+
+
+@pytest.mark.parametrize("mode", ["exception", "text"])
+async def test_run_factory_quota_exhausted_aborts_without_retries(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, mode: str
+) -> None:
+    from acp.exceptions import RequestError
+
+    from acp_factory.runner.orchestrator import FailureKind
+
+    if mode == "exception":
+        fake_client, recorded = _provider_client(
+            error_factory=lambda: RequestError(
+                -32000,
+                "Internal error",
+                {"status": 429, "error": {"code": "insufficient_quota"}},
+            )
+        )
+    else:
+        fake_client, recorded = _provider_client(
+            responses=["insufficient_quota: exceeded your current quota"]
+        )
+    monkeypatch.setattr(orchestrator, "FactoryACPClient", fake_client)
+
+    cfg = FactoryConfig.model_validate(
+        {"task": "do work", "retry": {"max_attempts": 3}}
+    )
+    outcome = await run_factory(cfg, tmp_path, display=FactoryDisplay(quiet=True))
+
+    assert recorded["calls"] == 1
+    assert outcome.succeeded is False
+    assert outcome.exit_code == 1
+    assert outcome.attempts_used == 1
+    assert outcome.failure_kind is FailureKind.QUOTA_EXHAUSTED
+    assert outcome.is_provider_deferred is True
+    assert outcome.failure_reason
+    assert outcome.run_dir is not None
+    run_meta = json.loads((outcome.run_dir / "run.json").read_text(encoding="utf-8"))
+    assert run_meta["failure_kind"] == "quota_exhausted"
+    assert run_meta["failure_reason"]
+
+
+async def test_run_factory_rate_limited_retries_with_backoff_and_recovers(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from acp.exceptions import RequestError
+
+    delays: list[float] = []
+
+    async def fake_sleep(delay: float) -> None:
+        delays.append(delay)
+
+    monkeypatch.setattr(orchestrator.asyncio, "sleep", fake_sleep)
+    calls = [0]
+    prompts: list[str] = []
+
+    class _Client:
+        def __init__(self, **kwargs: Any) -> None:
+            self.session_id = "s"
+            self.forked = False
+            self.tracker = type("Tracker", (), {"history": []})()
+
+        async def __aenter__(self) -> _Client:
+            return self
+
+        async def __aexit__(self, *args: object) -> None:
+            return None
+
+        async def send_prompt(
+            self,
+            prompt: str,
+            *,
+            timeout: float | None = None,
+            budget_check: Any = None,
+        ) -> TurnResult:
+            calls[0] += 1
+            prompts.append(prompt)
+            if calls[0] == 1:
+                raise RequestError(
+                    -32000,
+                    "Internal error",
+                    {"status": 429, "retry_after": 2.5},
+                )
+            summary = TurnSummary(
+                prompt=prompt,
+                response_text="done",
+                thought_text="",
+                stop_reason="end_turn",
+                duration_seconds=0.01,
+                tool_call_count=0,
+                usage={},
+            )
+            return TurnResult(stop_reason="end_turn", summary=summary)
+
+    monkeypatch.setattr(orchestrator, "FactoryACPClient", _Client)
+    checks_calls: list[int] = []
+
+    async def record_checks(
+        *args: Any, **kwargs: Any
+    ) -> tuple[bool, list[CheckResult]]:
+        checks_calls.append(1)
+        return True, [_check_result("unused")]
+
+    monkeypatch.setattr(orchestrator, "run_checks_sequential", record_checks)
+    cfg = FactoryConfig.model_validate(
+        {
+            "task": "do work",
+            "checks": [{"name": "unused", "cmd": "true"}],
+            "retry": {"max_attempts": 3, "rate_limit_max_retries": 1},
+        }
+    )
+    outcome = await run_factory(cfg, tmp_path, display=FactoryDisplay(quiet=True))
+
+    assert calls[0] == 2
+    assert delays == [2.5]
+    assert prompts[0] == prompts[1]
+    assert checks_calls == [1]
+    assert outcome.succeeded is True
+    assert outcome.failure_kind is None
+    assert outcome.attempts_used == 2
+    assert outcome.is_provider_deferred is False
+    assert outcome.exit_code == 0
+
+
+async def test_run_factory_rate_limited_defers_after_bounded_retries(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from acp_factory.runner.orchestrator import FailureKind
+
+    delays: list[float] = []
+
+    async def fake_sleep(delay: float) -> None:
+        delays.append(delay)
+
+    monkeypatch.setattr(orchestrator.asyncio, "sleep", fake_sleep)
+    fake_client, recorded = _provider_client(
+        responses=[
+            "Error: rate limit exceeded (retry-after: 999)",
+            "Error: rate limit exceeded",
+            "Error: rate limit exceeded",
+        ]
+    )
+    monkeypatch.setattr(orchestrator, "FactoryACPClient", fake_client)
+    cfg = FactoryConfig.model_validate(
+        {
+            "task": "do work",
+            "retry": {
+                "max_attempts": 4,
+                "rate_limit_max_retries": 2,
+                "rate_limit_backoff_seconds": 5.0,
+            },
+        }
+    )
+    outcome = await run_factory(cfg, tmp_path, display=FactoryDisplay(quiet=True))
+
+    assert recorded["calls"] == 3
+    assert delays == [60.0, 10.0]
+    assert outcome.succeeded is False
+    assert outcome.attempts_used == 3
+    assert outcome.failure_kind is FailureKind.RATE_LIMITED
+    assert outcome.is_provider_deferred is True
+    assert recorded["prompts"][0] == recorded["prompts"][1] == recorded["prompts"][2]
+    assert outcome.run_dir is not None
+    run_meta = json.loads((outcome.run_dir / "run.json").read_text(encoding="utf-8"))
+    assert run_meta["failure_kind"] == "rate_limited"
+    assert run_meta["failure_reason"]
+
+
+@pytest.mark.parametrize("kind", ["rate_limited", "quota_exhausted"])
+async def test_branched_provider_deferral_in_prime_skips_branches(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, kind: str
+) -> None:
+    from acp_factory.runner.orchestrator import FailureKind
+
+    chosen = FailureKind(kind)
+    calls: list[str] = []
+
+    async def fake_session_loop(**kwargs: Any) -> _SessionLoopOutcome:
+        calls.append(kwargs["context_tag"])
+        return _SessionLoopOutcome(
+            succeeded=False,
+            attempts_used=1,
+            failure_reason=f"Provider failure: {kind}",
+            failure_kind=chosen,
+            turns_used=1,
+        )
+
+    monkeypatch.setattr(orchestrator, "_run_session_loop", fake_session_loop)
+    cfg = _concurrent_branch_config(
+        StageBranchConfig(name="branch-1", prompt="Review one."), concurrency=1
+    )
+    outcome = await run_factory(cfg, tmp_path, display=FactoryDisplay(quiet=True))
+
+    assert len(calls) == 1
+    assert outcome.succeeded is False
+    assert outcome.failure_kind is chosen
+    assert outcome.is_provider_deferred is True
+    assert outcome.run_dir is not None
+    run_meta = json.loads((outcome.run_dir / "run.json").read_text(encoding="utf-8"))
+    assert run_meta["failure_kind"] == kind
+
+
+async def test_branched_provider_deferral_in_branch_stops_remaining_branches(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from acp_factory.runner.orchestrator import FailureKind
+
+    dispatched: list[str] = []
+
+    async def handler(name: str, kwargs: dict[str, Any]) -> _SessionLoopOutcome:
+        dispatched.append(name)
+        return _SessionLoopOutcome(
+            succeeded=False,
+            attempts_used=1,
+            failure_reason="Provider rate limit: too many requests",
+            failure_kind=FailureKind.RATE_LIMITED,
+            turns_used=1,
+        )
+
+    _install_branch_session_loop(monkeypatch, handler)
+    cfg = _concurrent_branch_config(
+        StageBranchConfig(name="branch-1", prompt="Review one."),
+        StageBranchConfig(name="branch-2", prompt="Review two."),
+        concurrency=1,
+    )
+    outcome = await run_factory(cfg, tmp_path, display=FactoryDisplay(quiet=True))
+
+    assert dispatched == ["branch-1"]
+    assert outcome.succeeded is False
+    assert outcome.failure_kind is FailureKind.RATE_LIMITED
+    assert outcome.run_dir is not None
+    run_meta = json.loads((outcome.run_dir / "run.json").read_text(encoding="utf-8"))
+    assert run_meta["failure_kind"] == "rate_limited"
