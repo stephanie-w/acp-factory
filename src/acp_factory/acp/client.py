@@ -324,6 +324,7 @@ class FactoryACPClient:
             additional_directories=self.additional_directories or None,
             enable_elicitation=False,
             enable_fs=self.enable_fs,
+            stream_observer=self._compose_stream_observer(),
         )
 
         spec = SpawnSpec(
@@ -338,7 +339,6 @@ class FactoryACPClient:
             model_override=self.agent_config.model,
             mode_override=self.agent_config.mode,
             timeout=self.agent_config.timeout,
-            stream_observer=self._compose_stream_observer(),
         )
 
         try:

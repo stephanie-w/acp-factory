@@ -1191,30 +1191,44 @@ def test_copilot_permissions_malformed_unreadable_warns(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_spawner_stream_observer_installs_and_restores_globals(
+async def test_spawner_stream_observer_uses_public_create_agent_wiring(
     tmp_path: Path,
 ) -> None:
     spawner = AcptermProcessSpawner()
     original_obs = acpterm_agent_mod._verbose_stream_observer
     seen: list[Any] = []
 
+    def observer(event: Any) -> None:
+        seen.append(event)
+
+    created = spawner.create_agent(
+        workspace=tmp_path,
+        agent_binary="fake",
+        session_name="test-session",
+        auto_approve=True,
+        verbose=False,
+        read_only=True,
+        silent=True,
+        transcript_recorder=None,
+        permission_hooks=[],
+        stream_observer=observer,
+    )
+    assert created._stream_observer is observer
+
     class FakeAgent:
-        def __init__(self) -> None:
-            self._verbose = False
+        _verbose = False
 
         async def start(self, **_kwargs: Any) -> None:
-            assert self._verbose is True
-            cast(Any, acpterm_agent_mod._verbose_stream_observer)("synthetic-event")
+            assert self._verbose is False
+            assert acpterm_agent_mod._verbose_stream_observer is original_obs
 
     agent = FakeAgent()
     spec = SpawnSpec(
         command=[sys.executable, "--acp"],
         workspace=tmp_path,
-        stream_observer=seen.append,
     )
     await spawner.start(cast(Any, agent), spec)
 
-    assert seen == ["synthetic-event"]
     assert agent._verbose is False
     assert acpterm_agent_mod._verbose_stream_observer is original_obs
 
@@ -1266,7 +1280,8 @@ async def test_run_audit_zero_token_and_live_with_fake_spawner(tmp_path: Path) -
             _ = agent_cfg
             return [sys.executable, "--acp"]
 
-        def create_agent(self, **_kwargs: Any) -> Any:
+        def create_agent(self, **kwargs: Any) -> Any:
+            self._observer_ref[0] = kwargs.get("stream_observer")
             return FakeLiveAgent(self._observer_ref)
 
         def build_env(self, spec: SpawnSpec) -> dict[str, str]:
@@ -1274,11 +1289,11 @@ async def test_run_audit_zero_token_and_live_with_fake_spawner(tmp_path: Path) -
             return {}
 
         async def start(self, agent: Any, spec: SpawnSpec) -> SpawnHandshake:
-            _ = agent
-            self._observer_ref[0] = spec.stream_observer
-            if spec.stream_observer is not None:
-                spec.stream_observer(_ev("outgoing", {"id": 1, "method": "initialize"}))
-                spec.stream_observer(
+            _ = agent, spec
+            obs = self._observer_ref[0]
+            if obs is not None:
+                obs(_ev("outgoing", {"id": 1, "method": "initialize"}))
+                obs(
                     _ev(
                         "incoming",
                         {
@@ -1293,12 +1308,8 @@ async def test_run_audit_zero_token_and_live_with_fake_spawner(tmp_path: Path) -
                         },
                     )
                 )
-                spec.stream_observer(
-                    _ev("outgoing", {"id": 2, "method": "session/new"})
-                )
-                spec.stream_observer(
-                    _ev("incoming", {"id": 2, "result": {"sessionId": "sess-audit"}})
-                )
+                obs(_ev("outgoing", {"id": 2, "method": "session/new"}))
+                obs(_ev("incoming", {"id": 2, "result": {"sessionId": "sess-audit"}}))
             return SpawnHandshake(observed=True, config_options=[])
 
     spawner = FakeSpawner()
@@ -1384,7 +1395,8 @@ class _FakeStageSpawner:
     def resolve_command(self, agent_cfg: AgentConfig) -> list[str]:
         return list(agent_cfg.command or [sys.executable, "--acp"])
 
-    def create_agent(self, **_kwargs: Any) -> Any:
+    def create_agent(self, **kwargs: Any) -> Any:
+        self._observer_ref[0] = kwargs.get("stream_observer")
         return _FakeStageAgent(self._observer_ref)
 
     def build_env(self, spec: SpawnSpec) -> dict[str, str]:
@@ -1392,11 +1404,11 @@ class _FakeStageSpawner:
         return {}
 
     async def start(self, agent: Any, spec: SpawnSpec) -> SpawnHandshake:
-        _ = agent
-        self._observer_ref[0] = spec.stream_observer
-        if spec.stream_observer is not None:
-            spec.stream_observer(_ev("outgoing", {"id": 1, "method": "initialize"}))
-            spec.stream_observer(
+        _ = agent, spec
+        obs = self._observer_ref[0]
+        if obs is not None:
+            obs(_ev("outgoing", {"id": 1, "method": "initialize"}))
+            obs(
                 _ev(
                     "incoming",
                     {
@@ -1411,10 +1423,8 @@ class _FakeStageSpawner:
                     },
                 )
             )
-            spec.stream_observer(_ev("outgoing", {"id": 2, "method": "session/new"}))
-            spec.stream_observer(
-                _ev("incoming", {"id": 2, "result": {"sessionId": "sess-audit"}})
-            )
+            obs(_ev("outgoing", {"id": 2, "method": "session/new"}))
+            obs(_ev("incoming", {"id": 2, "result": {"sessionId": "sess-audit"}}))
         return SpawnHandshake(observed=True, config_options=[])
 
 

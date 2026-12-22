@@ -11,6 +11,7 @@ from typing import Any, cast
 import acpterm.acp_agent as acpterm_agent_mod
 import pytest
 from _fakes import FakeACPSpawner
+from acp.connection import StreamDirection, StreamEvent
 from acp.schema import (
     AgentCapabilities,
     ForkSessionResponse,
@@ -431,6 +432,125 @@ def test_create_agent_forwards_enable_fs(
 
 
 @pytest.mark.parametrize(
+    "explicit", [False, True], ids=["default-none", "explicit-callable"]
+)
+def test_create_agent_forwards_stream_observer(tmp_path: Path, explicit: bool) -> None:
+    """AcptermProcessSpawner forwards stream_observer directly to ACPAgent."""
+    seen: list[StreamEvent] = []
+
+    def observer(event: StreamEvent) -> None:
+        seen.append(event)
+
+    expected = observer if explicit else None
+    overrides: dict[str, Any] = {"stream_observer": expected} if explicit else {}
+
+    agent = AcptermProcessSpawner().create_agent(
+        workspace=tmp_path,
+        agent_binary="opencode",
+        session_name="test-session",
+        auto_approve=True,
+        verbose=False,
+        read_only=True,
+        silent=True,
+        transcript_recorder=None,
+        permission_hooks=[],
+        **overrides,
+    )
+
+    assert agent._stream_observer is expected
+
+
+@pytest.mark.parametrize("verbose", [False, True], ids=["non-verbose", "verbose"])
+async def test_create_agent_stream_observer_delivers_without_private_state_mutation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    verbose: bool,
+) -> None:
+    """A public stream_observer receives StreamEvents for both verbose modes."""
+    from unittest.mock import AsyncMock
+
+    from acpterm import config as acpterm_config
+    from acpterm import session_store as acpterm_session_store
+
+    original_observer = acpterm_agent_mod._verbose_stream_observer
+    seen: list[StreamEvent] = []
+    agent = AcptermProcessSpawner().create_agent(
+        workspace=tmp_path,
+        agent_binary="kiro",
+        session_name="test-session",
+        auto_approve=True,
+        verbose=verbose,
+        read_only=True,
+        silent=True,
+        transcript_recorder=None,
+        permission_hooks=[],
+        stream_observer=seen.append,
+    )
+
+    init_resp = InitializeResponse(
+        protocol_version=1,
+        agent_capabilities=AgentCapabilities(
+            session_capabilities=SessionCapabilities(
+                additional_directories=None, fork=None, resume=None
+            ),
+            load_session=False,
+        ),
+    )
+    new_session_resp = NewSessionResponse(
+        session_id="sess-observer", config_options=None, modes=None
+    )
+    registered: list[Any] = []
+    fake_conn = SimpleNamespace(
+        _conn=SimpleNamespace(add_observer=registered.append),
+        initialize=AsyncMock(return_value=init_resp),
+        new_session=AsyncMock(return_value=new_session_resp),
+    )
+
+    monkeypatch.setattr(
+        acpterm_agent_mod,
+        "ClientSideConnection",
+        lambda _client, _writer, _reader: fake_conn,
+    )
+    monkeypatch.setattr(acpterm_agent_cache, "store", lambda *_a, **_kw: None)
+    monkeypatch.setattr(acpterm_session_store, "remove", lambda *_a, **_kw: None)
+    monkeypatch.setattr(
+        acpterm_config.Config,
+        "load",
+        classmethod(
+            lambda _cls: SimpleNamespace(
+                get_default_model=lambda _name: None,
+                get_default_mode=lambda _name: None,
+            )
+        ),
+    )
+
+    await agent._initialize_session(
+        cast(Any, object()),
+        cast(Any, None),
+        cast(Any, None),
+        cast(Any, object()),
+        target=None,
+        load_existing=False,
+        create_if_missing=True,
+        fork_from=None,
+        model_override=None,
+        mode_override=None,
+    )
+
+    event = StreamEvent(
+        direction=StreamDirection.OUTGOING,
+        message={"id": 1, "method": "initialize"},
+    )
+    for observer in registered:
+        observer(event)
+
+    assert seen == [event]
+    assert agent._verbose is verbose
+    assert acpterm_agent_mod._verbose_stream_observer is original_observer
+    assert len(registered) == (2 if verbose else 1)
+
+
+@pytest.mark.parametrize(
     ("agent_enable_fs", "override", "expected"),
     [
         (True, None, True),
@@ -725,6 +845,7 @@ async def test_start_propagates_override_errors_without_fork_translation(
         acpterm_agent_mod.resolve_agent_spawn,
         acpterm_agent_mod.spawn_stdio_transport,
         acpterm_agent_cache.store,
+        acpterm_agent_mod._verbose_stream_observer,
     )
     observed: dict[str, Any] = {}
 
@@ -733,7 +854,7 @@ async def test_start_propagates_override_errors_without_fork_translation(
 
         async def start(self, **kwargs: Any) -> None:
             observed.update(kwargs)
-            assert self._verbose is True
+            assert self._verbose is False
             raise exc_type(message)
 
     agent = FailingAgent()
@@ -743,7 +864,6 @@ async def test_start_propagates_override_errors_without_fork_translation(
         fork_from=fork_from,
         model_override="gpt-5-tyop",
         mode_override="plan-tyop",
-        stream_observer=lambda _event: None,
         timeout=5,
     )
 
@@ -759,6 +879,7 @@ async def test_start_propagates_override_errors_without_fork_translation(
         acpterm_agent_mod.resolve_agent_spawn,
         acpterm_agent_mod.spawn_stdio_transport,
         acpterm_agent_cache.store,
+        acpterm_agent_mod._verbose_stream_observer,
     ) == originals
 
 

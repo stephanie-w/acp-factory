@@ -65,7 +65,6 @@ class SpawnSpec:
     model_override: str | None = None
     mode_override: str | None = None
     timeout: int = 600
-    stream_observer: Callable[[StreamEvent], None] | None = None
 
 
 @dataclass(frozen=True)
@@ -98,6 +97,7 @@ class ProcessSpawner(Protocol):
         additional_directories: Sequence[Path] | None = None,
         enable_elicitation: bool = False,
         enable_fs: bool = True,
+        stream_observer: Callable[[StreamEvent], None] | None = None,
     ) -> ACPAgent:
         """Construct the agent object that will own the spawned process."""
         ...
@@ -142,7 +142,6 @@ def _installed_spawn_globals(
     resolve_spawn: object,
     spawn: object,
     store: object,
-    stream_observer: object = None,
 ) -> Generator[None]:
     """Temporarily install the factory spawn overrides, then restore acpterm's own.
 
@@ -154,12 +153,6 @@ def _installed_spawn_globals(
         (acpterm_agent_mod, "spawn_stdio_transport", spawn),
         (acpterm_agent_cache, "store", store),
     ]
-    if stream_observer is not None and hasattr(
-        acpterm_agent_mod, "_verbose_stream_observer"
-    ):
-        overrides.append(
-            (acpterm_agent_mod, "_verbose_stream_observer", stream_observer)
-        )
     originals = [
         (module, name, getattr(module, name)) for module, name, _value in overrides
     ]
@@ -194,6 +187,7 @@ class AcptermProcessSpawner:
         additional_directories: Sequence[Path] | None = None,
         enable_elicitation: bool = False,
         enable_fs: bool = True,
+        stream_observer: Callable[[StreamEvent], None] | None = None,
     ) -> ACPAgent:
         """Construct an ``ACPAgent`` configured from factory settings."""
         return ACPAgent(
@@ -209,6 +203,7 @@ class AcptermProcessSpawner:
             additional_directories=additional_directories,
             enable_elicitation=enable_elicitation,
             enable_fs=enable_fs,
+            stream_observer=stream_observer,
         )
 
     def build_env(self, spec: SpawnSpec) -> dict[str, str]:
@@ -230,19 +225,6 @@ class AcptermProcessSpawner:
         observed_config_options: Sequence[ConfigOption] | None = None
         original_spawn = acpterm_agent_mod.spawn_stdio_transport
         original_store = acpterm_agent_cache.store
-        original_observer = getattr(acpterm_agent_mod, "_verbose_stream_observer", None)
-        orig_verbose = bool(getattr(agent, "_verbose", False))
-
-        wrapped_observer: Callable[[StreamEvent], None] | None = None
-        if spec.stream_observer is not None:
-            user_observer = spec.stream_observer
-
-            def _observed_stream(event: StreamEvent) -> None:
-                user_observer(event)
-                if orig_verbose and callable(original_observer):
-                    original_observer(event)
-
-            wrapped_observer = _observed_stream
 
         def _spawn_in_workspace(
             command: str,
@@ -287,8 +269,6 @@ class AcptermProcessSpawner:
             )
 
         try:
-            if wrapped_observer is not None:
-                agent._verbose = True
             with _installed_spawn_globals(
                 resolve_spawn=lambda _name, _base_env=None: (
                     list(spec.command),
@@ -296,7 +276,6 @@ class AcptermProcessSpawner:
                 ),
                 spawn=_spawn_in_workspace,
                 store=_capture_store,
-                stream_observer=wrapped_observer,
             ):
                 await asyncio.wait_for(
                     agent.start(
@@ -316,9 +295,6 @@ class AcptermProcessSpawner:
             if spec.fork_from is not None and _is_fork_unsupported_error(exc):
                 raise ForkUnsupportedError(str(exc)) from exc
             raise
-        finally:
-            if wrapped_observer is not None:
-                agent._verbose = orig_verbose
 
         return SpawnHandshake(
             observed=observed,
