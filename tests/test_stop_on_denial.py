@@ -368,13 +368,15 @@ class _ObservingSpawner:
 
     def __init__(self, agent: _BlockingAgent) -> None:
         self.agent = agent
-        self.specs: list[SpawnSpec] = []
+        self.create_agent_kwargs: list[dict[str, Any]] = []
 
     def resolve_command(self, agent_cfg: AgentConfig) -> list[str]:
         return ["fake-agent", agent_cfg.name]
 
     def create_agent(self, **kwargs: Any) -> _BlockingAgent:
+        self.create_agent_kwargs.append(kwargs)
         self.agent.recorder = kwargs["transcript_recorder"]
+        self.agent._observer = kwargs.get("stream_observer")
         return self.agent
 
     def build_env(self, spec: SpawnSpec) -> dict[str, str]:
@@ -382,8 +384,6 @@ class _ObservingSpawner:
         return {}
 
     async def start(self, agent: _BlockingAgent, spec: SpawnSpec) -> SpawnHandshake:
-        self.specs.append(spec)
-        agent._observer = spec.stream_observer
         await agent.start(fork_from=spec.fork_from)
         return SpawnHandshake()
 
@@ -464,7 +464,7 @@ async def test_default_mode_installs_no_observer_and_does_not_cancel(
 
     result = await client.send_prompt("do work", timeout=5)
 
-    assert spawner.specs[0].stream_observer is None
+    assert spawner.create_agent_kwargs[0]["stream_observer"] is None
     assert result.permission_denial is None
     assert agent.cancel_calls == 0
 
@@ -548,7 +548,7 @@ async def test_run_factory_default_keeps_retry_behavior(tmp_path: Path) -> None:
     assert outcome.succeeded is True
     assert outcome.exit_code == 0
     assert outcome.permission_denial is None
-    assert spawner.specs[0].stream_observer is None
+    assert spawner.create_agent_kwargs[0]["stream_observer"] is None
     assert (tmp_path / "must-not-run-marker.txt").exists()
 
 
@@ -1519,8 +1519,10 @@ async def test_run_factory_branched_denial_surfaces_unwrapped_diagnostic(
             super().__init__(prime_agent)
 
         def create_agent(self, **kwargs: Any) -> _BlockingAgent:
+            self.create_agent_kwargs.append(kwargs)
             current = next(agents)
             current.recorder = kwargs["transcript_recorder"]
+            current._observer = kwargs.get("stream_observer")
             return current
 
     cfg = FactoryConfig(
