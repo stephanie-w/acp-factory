@@ -117,12 +117,14 @@ Define defaults under `[agent]` and override per stage under `[stages.<name>]` (
 [agent]
 name = "opencode"
 timeout = 600
+enable_fs = true
 
 [stages.build]
 agent = "opencode"
 mode = "build"
 model = "deepseek/deepseek-flash"
 read_only = false
+enable_fs = true
 pre = [
     "uv sync --frozen",
     "uv run --frozen ruff check",
@@ -136,6 +138,7 @@ checks = ["lint", "test"]
 
 Key stage fields:
 - `read_only`: `true` for inspection stages (`triage`, `spec`, `review`, `retro`, `refactor-plan`, `refactor-review`); `false` for mutating stages (`build`, `refactor-apply`).
+- `enable_fs`: Default `true` under `[agent]`; overridable per stage under `[stages.<name>]` and in named-profile `[agent]`, `[stage_defaults]`, and `[stages.<name>]` overlays. Setting `enable_fs = false` disables the client `fs/read_text_file` and `fs/write_text_file` capabilities advertised at ACP `initialize` time.
 - `pre`: Deterministic shell commands executed **before** the agent starts. If any `pre` command fails, the run aborts immediately with zero LLM tokens spent.
 - `checks`: Ordered list of named checks (`[checks.<name>]`) run after each agent attempt. The first failure loops back into the retry prompt.
 - `thought_level`: Optional ACP reasoning level (e.g. `"medium"`, `"high"`) applied via ACP `set_config_option` when supported by the agent.

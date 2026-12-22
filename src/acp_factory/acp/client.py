@@ -101,6 +101,7 @@ class FactoryACPClient:
         verbose: bool = False,
         silent: bool = False,
         read_only: bool | None = None,
+        enable_fs: bool | None = None,
         extra_env: dict[str, str] | None = None,
         strip_env: list[str] | set[str] | tuple[str, ...] | None = None,
         keep_env: list[str] | set[str] | tuple[str, ...] | None = None,
@@ -141,6 +142,7 @@ class FactoryACPClient:
         self.verbose = verbose
         self.silent = silent
         self.read_only = agent_config.read_only if read_only is None else read_only
+        self.enable_fs = agent_config.enable_fs if enable_fs is None else enable_fs
         self.extra_env = extra_env
         self.strip_env = strip_env
         self.keep_env = keep_env
@@ -321,6 +323,7 @@ class FactoryACPClient:
             permission_hooks=hooks,
             additional_directories=self.additional_directories or None,
             enable_elicitation=False,
+            enable_fs=self.enable_fs,
         )
 
         spec = SpawnSpec(
