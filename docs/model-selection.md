@@ -184,6 +184,7 @@ If you choose to run models with extended reasoning in implementation stages:
    thought_level = "high"            # Deeper critique
    ```
    `thought_level` controls the model's actual reasoning effort. It is unrelated to `thought_max_chars`, which only truncates or omits recorded thoughts in `transcript.md` / `transcript.summary.json`. Unsupported agents and unrecognized values warn and continue.
+   By contrast, explicit `model` and `mode` overrides fail fast at session startup when the agent does not recognize or rejects them. The error includes `acpterm` diagnostics such as `Did you mean '...'?` or `Available models:` / `Available modes:` so configuration mistakes surface immediately instead of silently running the wrong model or mode.
 3. **Use effort suffixes where supported**:
    Gateways like OpenRouter or LiteLLM allow specifying reasoning intensity directly in the model ID:
    ```toml

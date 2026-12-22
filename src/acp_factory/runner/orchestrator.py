@@ -673,33 +673,40 @@ async def _run_session_loop(
             )
             deny_writes = bool(stage_caps and stage_caps.require_clean_worktree)
             client_stack = exit_stack if exit_stack is not None else local_stack
-            acp_client = await client_stack.enter_async_context(
-                FactoryACPClient(
-                    workspace=active_cwd,
-                    agent_config=agent_config,
-                    config_dir=config.config_dir,
-                    resource_dirs=resolved_res_dirs,
-                    instructions=merged_instructions,
-                    discover_apm_resources=effective_discover,
-                    guardrails=config.guardrails,
-                    session_title=session_title,
-                    runs_dir=config.resolve_runs_dir(active_cwd),
-                    deny_runs=bool(config.active_stage and not is_retro),
-                    allow_runs=is_retro,
-                    deny_writes=deny_writes,
-                    verbose=verbose,
-                    silent=ui.quiet,
-                    extra_env=session_env or None,
-                    strip_env=config.strip_env or None,
-                    keep_env=config.keep_env or None,
-                    thought_max_chars=config.thought_max_chars,
-                    fork_from=fork_from,
-                    read_only=effective_read_only,
-                    spawner=spawner,
-                    stop_on_denial=stop_on_denial,
-                    strict_denials=strict_denials,
+            try:
+                acp_client = await client_stack.enter_async_context(
+                    FactoryACPClient(
+                        workspace=active_cwd,
+                        agent_config=agent_config,
+                        config_dir=config.config_dir,
+                        resource_dirs=resolved_res_dirs,
+                        instructions=merged_instructions,
+                        discover_apm_resources=effective_discover,
+                        guardrails=config.guardrails,
+                        session_title=session_title,
+                        runs_dir=config.resolve_runs_dir(active_cwd),
+                        deny_runs=bool(config.active_stage and not is_retro),
+                        allow_runs=is_retro,
+                        deny_writes=deny_writes,
+                        verbose=verbose,
+                        silent=ui.quiet,
+                        extra_env=session_env or None,
+                        strip_env=config.strip_env or None,
+                        keep_env=config.keep_env or None,
+                        thought_max_chars=config.thought_max_chars,
+                        fork_from=fork_from,
+                        read_only=effective_read_only,
+                        spawner=spawner,
+                        stop_on_denial=stop_on_denial,
+                        strict_denials=strict_denials,
+                    )
                 )
-            )
+            except (ValueError, RuntimeError) as exc:
+                # Unrecognized/rejected model or mode overrides are deterministic
+                # config errors: fail fast without burning a retry attempt.
+                outcome.succeeded = False
+                outcome.failure_reason = redact_secrets(str(exc))
+                return outcome
             outcome.session_id = _clean_session_id(
                 getattr(acp_client, "session_id", None)
             )
@@ -1013,10 +1020,17 @@ async def _run_session_loop(
 
                     failed = results[-1]
                     if failed.status == "stop":
-                        outcome.failure_reason = (
-                            f"Check '{failed.name}' returned unrecoverable STOP status "
-                            f"(exit {failed.exit_code}) on attempt {attempt}"
-                        )
+                        stop_detail = failed.truncated_output.strip()
+                        if stop_detail:
+                            outcome.failure_reason = (
+                                f"Check '{failed.name}' stopped: "
+                                f"{redact_secrets(stop_detail)}"
+                            )
+                        else:
+                            outcome.failure_reason = (
+                                f"Check '{failed.name}' returned unrecoverable STOP status "
+                                f"(exit {failed.exit_code}) on attempt {attempt}"
+                            )
                         break
 
                     outcome.failure_reason = (

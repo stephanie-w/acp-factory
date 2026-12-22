@@ -2397,8 +2397,10 @@ async def run_live_probe(
 
     effective_prompt = prompt.replace("$FACTORY_SKILLS_DIR", str(bundled / "skills"))
     result = ProbeResult(probe_name=probe_name, read_only=read_only)
+    during_startup = True
     try:
         await client.start(load_existing=False)
+        during_startup = False
         turn = await client.send_prompt(effective_prompt)
         result.stop_reason = turn.stop_reason
 
@@ -2420,12 +2422,36 @@ async def run_live_probe(
                 result.stop_reason = follow_up.stop_reason
     except Exception as exc:
         result.error = str(exc)
+        detail = str(exc)
+        title = f"Live probe '{probe_name}' raised an error"
+        recommendation = ""
+        if during_startup and isinstance(exc, ValueError):
+            title = (
+                f"Live probe '{probe_name}' failed: unrecognized model/mode override"
+            )
+            recommendation = (
+                "Update or remove the configured `model` or `mode` override "
+                "in .factory/config.toml."
+            )
+        elif (
+            during_startup
+            and isinstance(exc, RuntimeError)
+            and detail.startswith(("Failed to set model ", "Failed to set mode "))
+        ):
+            title = (
+                f"Live probe '{probe_name}' failed: agent rejected model/mode override"
+            )
+            recommendation = (
+                "Update or remove the configured `model` or `mode` override "
+                "in .factory/config.toml."
+            )
         result.items.append(
             AuditFinding(
                 category=f"probe:{probe_name}",
                 status="FAIL",
-                title=f"Live probe '{probe_name}' raised an error",
-                detail=str(exc),
+                title=title,
+                detail=detail,
+                recommendation=recommendation,
             )
         )
         return result

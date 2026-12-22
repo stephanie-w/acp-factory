@@ -115,7 +115,7 @@ async def test_start_installs_seam_and_restores_acpterm_globals(
     tmp_path: Path,
 ) -> None:
     originals = (
-        acpterm_agent_mod.resolve_agent_command,
+        acpterm_agent_mod.resolve_agent_spawn,
         acpterm_agent_mod.spawn_stdio_transport,
         acpterm_agent_cache.store,
     )
@@ -133,7 +133,7 @@ async def test_start_installs_seam_and_restores_acpterm_globals(
     class ProbeAgent:
         async def start(self, **kwargs: Any) -> None:
             observed["kwargs"] = kwargs
-            observed["command"] = acpterm_agent_mod.resolve_agent_command("ignored")
+            observed["command"] = acpterm_agent_mod.resolve_agent_spawn("ignored")
             observed["spawn"] = acpterm_agent_mod.spawn_stdio_transport
             observed["store"] = acpterm_agent_cache.store
             acpterm_agent_cache.store("ignored", config_options=[option])
@@ -156,13 +156,13 @@ async def test_start_installs_seam_and_restores_acpterm_globals(
         "model_override": "review-model",
         "mode_override": "plan",
     }
-    assert observed["command"] == ["fake-agent", "--acp"]
+    assert observed["command"] == (["fake-agent", "--acp"], {})
     assert observed["spawn"] is not originals[1]
     assert observed["store"] is not originals[2]
     assert handshake.observed is True
     assert handshake.config_options == [option]
     assert (
-        acpterm_agent_mod.resolve_agent_command,
+        acpterm_agent_mod.resolve_agent_spawn,
         acpterm_agent_mod.spawn_stdio_transport,
         acpterm_agent_cache.store,
     ) == originals
@@ -170,7 +170,7 @@ async def test_start_installs_seam_and_restores_acpterm_globals(
 
 async def test_start_restores_acpterm_globals_after_failure(tmp_path: Path) -> None:
     originals = (
-        acpterm_agent_mod.resolve_agent_command,
+        acpterm_agent_mod.resolve_agent_spawn,
         acpterm_agent_mod.spawn_stdio_transport,
         acpterm_agent_cache.store,
     )
@@ -185,7 +185,7 @@ async def test_start_restores_acpterm_globals_after_failure(tmp_path: Path) -> N
         await AcptermProcessSpawner().start(cast(Any, FailingAgent()), spec)
 
     assert (
-        acpterm_agent_mod.resolve_agent_command,
+        acpterm_agent_mod.resolve_agent_spawn,
         acpterm_agent_mod.spawn_stdio_transport,
         acpterm_agent_cache.store,
     ) == originals
@@ -198,7 +198,7 @@ async def test_start_restores_acpterm_globals_after_failure(tmp_path: Path) -> N
 )
 async def test_start_rejects_blank_fork_from(tmp_path: Path, fork_from: str) -> None:
     originals = (
-        acpterm_agent_mod.resolve_agent_command,
+        acpterm_agent_mod.resolve_agent_spawn,
         acpterm_agent_mod.spawn_stdio_transport,
         acpterm_agent_cache.store,
     )
@@ -213,7 +213,7 @@ async def test_start_rejects_blank_fork_from(tmp_path: Path, fork_from: str) -> 
         await AcptermProcessSpawner().start(cast(Any, object()), spec)
 
     assert (
-        acpterm_agent_mod.resolve_agent_command,
+        acpterm_agent_mod.resolve_agent_spawn,
         acpterm_agent_mod.spawn_stdio_transport,
         acpterm_agent_cache.store,
     ) == originals
@@ -243,7 +243,7 @@ async def test_start_forwards_fork_from(tmp_path: Path, fork_from: str | None) -
 
 async def test_start_translates_unsupported_fork_error(tmp_path: Path) -> None:
     originals = (
-        acpterm_agent_mod.resolve_agent_command,
+        acpterm_agent_mod.resolve_agent_spawn,
         acpterm_agent_mod.spawn_stdio_transport,
         acpterm_agent_cache.store,
     )
@@ -268,7 +268,7 @@ async def test_start_translates_unsupported_fork_error(tmp_path: Path) -> None:
     assert isinstance(excinfo.value, RuntimeError)
     assert isinstance(excinfo.value.__cause__, RuntimeError)
     assert (
-        acpterm_agent_mod.resolve_agent_command,
+        acpterm_agent_mod.resolve_agent_spawn,
         acpterm_agent_mod.spawn_stdio_transport,
         acpterm_agent_cache.store,
     ) == originals
@@ -612,3 +612,147 @@ async def test_fork_handshake_forks_or_reports_unsupported(
 
         fake_conn.fork_session.assert_not_called()
         fake_conn.new_session.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("exc_type", "message", "fork_from"),
+    [
+        (
+            ValueError,
+            "Model 'gpt-5-tyop' is not recognized for agent 'copilot'. "
+            "Did you mean 'gpt-5'?",
+            "sess-parent",
+        ),
+        (
+            ValueError,
+            "Mode 'plan-tyop' is not recognized for agent 'kiro'. "
+            "Available modes: default, plan",
+            None,
+        ),
+        (
+            RuntimeError,
+            "Failed to set model 'gpt-5': RPC failed: Agent 'kiro' does not "
+            "support session/fork",
+            "sess-parent",
+        ),
+        (
+            RuntimeError,
+            "Failed to set mode 'plan': RPC failed: does not support session/fork",
+            "sess-parent",
+        ),
+    ],
+    ids=[
+        "unrecognized-model",
+        "unrecognized-mode",
+        "rejected-model-fork-substring",
+        "rejected-mode-fork-substring",
+    ],
+)
+async def test_start_propagates_override_errors_without_fork_translation(
+    tmp_path: Path,
+    exc_type: type[Exception],
+    message: str,
+    fork_from: str | None,
+) -> None:
+    originals = (
+        acpterm_agent_mod.resolve_agent_spawn,
+        acpterm_agent_mod.spawn_stdio_transport,
+        acpterm_agent_cache.store,
+    )
+    observed: dict[str, Any] = {}
+
+    class FailingAgent:
+        _verbose = False
+
+        async def start(self, **kwargs: Any) -> None:
+            observed.update(kwargs)
+            assert self._verbose is True
+            raise exc_type(message)
+
+    agent = FailingAgent()
+    spec = SpawnSpec(
+        command=["copilot", "acp"],
+        workspace=tmp_path,
+        fork_from=fork_from,
+        model_override="gpt-5-tyop",
+        mode_override="plan-tyop",
+        stream_observer=lambda _event: None,
+        timeout=5,
+    )
+
+    with pytest.raises(exc_type) as excinfo:
+        await AcptermProcessSpawner().start(cast(Any, agent), spec)
+
+    assert type(excinfo.value) is exc_type
+    assert str(excinfo.value) == message
+    assert observed["model_override"] == "gpt-5-tyop"
+    assert observed["mode_override"] == "plan-tyop"
+    assert agent._verbose is False
+    assert (
+        acpterm_agent_mod.resolve_agent_spawn,
+        acpterm_agent_mod.spawn_stdio_transport,
+        acpterm_agent_cache.store,
+    ) == originals
+
+
+@pytest.mark.parametrize(
+    ("exc_type", "message"),
+    [
+        (
+            ValueError,
+            "Model 'gpt-5-tyop' is not recognized for agent 'copilot'. "
+            "Available models: gpt-4o, gpt-5",
+        ),
+        (
+            ValueError,
+            "Mode 'plan-tyop' is not recognized for agent 'kiro'. Did you mean 'plan'?",
+        ),
+        (
+            RuntimeError,
+            "Failed to set model 'gpt-5': rejected: does not support session/fork",
+        ),
+        (
+            RuntimeError,
+            "Failed to set mode 'plan': agent rejected mode",
+        ),
+    ],
+    ids=[
+        "unrecognized-model",
+        "unrecognized-mode",
+        "rejected-model",
+        "rejected-mode",
+    ],
+)
+async def test_client_start_override_errors_propagate_and_stop(
+    tmp_path: Path,
+    exc_type: type[Exception],
+    message: str,
+) -> None:
+    class RejectingSpawner(FakeACPSpawner):
+        def __init__(self) -> None:
+            super().__init__()
+            self.start_calls: list[SpawnSpec] = []
+
+        async def start(self, agent: Any, spec: SpawnSpec) -> Any:
+            _ = agent
+            self.start_calls.append(spec)
+            raise exc_type(message)
+
+    spawner = RejectingSpawner()
+    client = FactoryACPClient(
+        tmp_path,
+        AgentConfig(name="copilot", model="gpt-5-tyop", mode="plan-tyop"),
+        fork_from="sess-parent",
+        silent=True,
+        spawner=spawner,
+    )
+
+    with pytest.raises(exc_type) as excinfo:
+        await client.start()
+
+    assert type(excinfo.value) is exc_type
+    assert str(excinfo.value) == message
+    # No fresh-session fork fallback and clean teardown of the created agent.
+    assert len(spawner.start_calls) == 1
+    assert spawner.start_calls[0].fork_from == "sess-parent"
+    assert "stop:prime-session" in spawner.events

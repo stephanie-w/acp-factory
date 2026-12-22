@@ -44,6 +44,12 @@ class ForkUnsupportedError(RuntimeError):
     """Raised when an ACP agent does not advertise ``session/fork`` support."""
 
 
+def _is_fork_unsupported_error(exc: RuntimeError) -> bool:
+    """Return True only for acpterm's plain missing-fork-capability error."""
+    message = str(exc)
+    return message.startswith("Agent ") and _FORK_UNSUPPORTED_MESSAGE in message
+
+
 @dataclass(frozen=True)
 class SpawnSpec:
     """Resolved inputs for one agent process spawn."""
@@ -132,7 +138,7 @@ def _validate_spec(spec: SpawnSpec) -> None:
 @contextmanager
 def _installed_spawn_globals(
     *,
-    resolve_command: object,
+    resolve_spawn: object,
     spawn: object,
     store: object,
     stream_observer: object = None,
@@ -143,7 +149,7 @@ def _installed_spawn_globals(
     never leave partially rewired module state behind.
     """
     overrides: list[tuple[object, str, object]] = [
-        (acpterm_agent_mod, "resolve_agent_command", resolve_command),
+        (acpterm_agent_mod, "resolve_agent_spawn", resolve_spawn),
         (acpterm_agent_mod, "spawn_stdio_transport", spawn),
         (acpterm_agent_cache, "store", store),
     ]
@@ -281,7 +287,10 @@ class AcptermProcessSpawner:
             if wrapped_observer is not None:
                 agent._verbose = True
             with _installed_spawn_globals(
-                resolve_command=lambda _name: list(spec.command),
+                resolve_spawn=lambda _name, _base_env=None: (
+                    list(spec.command),
+                    {},
+                ),
                 spawn=_spawn_in_workspace,
                 store=_capture_store,
                 stream_observer=wrapped_observer,
@@ -298,9 +307,10 @@ class AcptermProcessSpawner:
         except RuntimeError as exc:
             # The acpterm handshake reports an agent without the fork capability
             # as a plain RuntimeError. Translate only that case so callers can
-            # fall back to a fresh session, while genuine fork RPC failures
-            # (which acpterm prefixes differently) still surface unchanged.
-            if spec.fork_from is not None and _FORK_UNSUPPORTED_MESSAGE in str(exc):
+            # fall back to a fresh session, while model/mode override failures
+            # (which acpterm prefixes with "Failed to set ...") and genuine
+            # fork RPC failures still surface unchanged.
+            if spec.fork_from is not None and _is_fork_unsupported_error(exc):
                 raise ForkUnsupportedError(str(exc)) from exc
             raise
         finally:

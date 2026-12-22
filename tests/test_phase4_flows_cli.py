@@ -494,3 +494,110 @@ def test_issue_cli_force_overrides_multiple_factory_labels(tmp_path: Path) -> No
 
     assert result.exit_code == 0, result.output
     mock_run.assert_awaited_once()
+
+
+def test_run_cli_override_error_exits_one_without_traceback(tmp_path: Path) -> None:
+    """AC-5: `run` surfaces an override startup error cleanly with exit code 1."""
+    diagnostic = (
+        "Model 'gpt-5-tyop' is not recognized for agent 'copilot'. "
+        "Did you mean 'gpt-5'?"
+    )
+
+    with patch(
+        "acp_factory.cli.run_factory",
+        new=AsyncMock(side_effect=ValueError(diagnostic)),
+    ):
+        result = CliRunner().invoke(
+            app,
+            ["run", "do work", "--workspace", str(tmp_path), "--offline"],
+        )
+
+    rendered = " ".join(result.output.split())
+    assert result.exit_code == 1
+    assert "Run Error" in rendered
+    assert "Did you mean 'gpt-5'?" in rendered
+    assert "Traceback" not in result.output
+
+
+def test_issue_cli_override_error_surfaces_diagnostic(tmp_path: Path) -> None:
+    """AC-5: `issue` surfaces the acpterm override diagnostic without a traceback."""
+    diagnostic = (
+        "Mode 'plan-tyop' is not recognized for agent 'kiro'. "
+        "Available modes: default, plan"
+    )
+    task = TaskContext(
+        issue_number=80,
+        title="Override error",
+        url="https://github.com/acme/repo/issues/80",
+        labels=[LABEL_SPEC],
+    )
+    outcome = FactoryRunOutcome(
+        succeeded=False,
+        exit_code=1,
+        attempts_used=0,
+        total_duration_seconds=0.1,
+        failure_reason=diagnostic,
+    )
+
+    with (
+        patch("acp_factory.runner.loop.fetch_issue", new=AsyncMock(return_value=task)),
+        patch(
+            "acp_factory.runner.loop.run_factory",
+            new=AsyncMock(return_value=outcome),
+        ),
+        patch("acp_factory.runner.loop.transition_issue_label", new=AsyncMock()),
+    ):
+        result = CliRunner().invoke(
+            app, ["issue", "80", "--workspace", str(tmp_path), "--offline"]
+        )
+
+    rendered = " ".join(result.output.split())
+    assert result.exit_code == 1
+    assert "Issue #80 stage failed:" in rendered
+    assert "Available modes: default, plan" in rendered
+    assert "Traceback" not in result.output
+
+
+def test_next_cli_override_error_surfaces_diagnostic(tmp_path: Path) -> None:
+    """AC-5: `next` surfaces a failed stage diagnostic cleanly even under --quiet."""
+    diagnostic = (
+        "Model 'gpt-5-tyop' is not recognized for agent 'copilot'. "
+        "Did you mean 'gpt-5'?"
+    )
+    task = TaskContext(
+        issue_number=81,
+        title="Override error",
+        url="https://github.com/acme/repo/issues/81",
+        labels=[LABEL_BUILD],
+    )
+    outcome = FactoryRunOutcome(
+        succeeded=False,
+        exit_code=1,
+        attempts_used=0,
+        total_duration_seconds=0.1,
+        failure_reason=diagnostic,
+    )
+
+    with (
+        patch(
+            "acp_factory.cli.FactoryConfig.discover",
+            return_value=FactoryConfig(task="Build it", active_stage="build"),
+        ),
+        patch(
+            "acp_factory.cli.list_actionable_issues",
+            new=AsyncMock(return_value=[task]),
+        ),
+        patch(
+            "acp_factory.cli.run_issue_stage",
+            new=AsyncMock(return_value=outcome),
+        ),
+    ):
+        result = CliRunner().invoke(
+            app, ["--quiet", "next", "--workspace", str(tmp_path)]
+        )
+
+    rendered = " ".join(result.output.split())
+    assert result.exit_code == 1
+    assert "Issue #81 stage failed:" in rendered
+    assert "Did you mean 'gpt-5'?" in rendered
+    assert "Traceback" not in result.output

@@ -451,6 +451,9 @@ def run_cmd(
             "\n[yellow]Interrupted by user (SIGINT). Child processes cleaned up.[/yellow]"
         )
         raise typer.Exit(code=130) from exc
+    except Exception as exc:
+        console.print(f"[bold red]Run Error:[/bold red] {_safe_markup(str(exc))}")
+        raise typer.Exit(code=1) from exc
 
     raise typer.Exit(code=outcome.exit_code)
 
@@ -988,6 +991,15 @@ def next_cmd(
                 break
             if outcome.exit_code != 0:
                 exit_code = outcome.exit_code
+                if (
+                    not outcome.is_provider_deferred
+                    and outcome.stage_verdict is None
+                    and outcome.failure_reason
+                ):
+                    console.print(
+                        f"[bold red]Issue #{t.issue_number} stage failed:[/bold red] "
+                        f"{_safe_markup(outcome.failure_reason)}"
+                    )
                 if not all_issues and limit is None:
                     break
         return exit_code
