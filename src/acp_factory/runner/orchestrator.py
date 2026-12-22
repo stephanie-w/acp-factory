@@ -1023,7 +1023,8 @@ async def _run_session_loop(
                         stop_detail = failed.truncated_output.strip()
                         if stop_detail:
                             outcome.failure_reason = (
-                                f"Check '{failed.name}' stopped: {stop_detail}"
+                                f"Check '{failed.name}' stopped: "
+                                f"{redact_secrets(stop_detail)}"
                             )
                         else:
                             outcome.failure_reason = (

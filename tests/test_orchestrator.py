@@ -2047,3 +2047,94 @@ async def test_factory_prompt_check_override_startup_stops_without_retry(
     assert result.exit_code == 2
     assert diagnostic in result.raw_output
     assert diagnostic in result.truncated_output
+
+
+async def test_prompt_check_stop_detail_redacts_secrets(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Prompt-check STOP feedback is redacted before persisting failure_reason."""
+    secret = "ghp_abcdefghijklmnopqrstuvwxyz1234567890"
+    main_client = _fake_loop_client(usage={"total_tokens": 1})
+    monkeypatch.setattr(orchestrator, "FactoryACPClient", main_client)
+
+    class StoppingReviewClient:
+        def __init__(self, **_kwargs: Any) -> None:
+            pass
+
+        async def __aenter__(self) -> StoppingReviewClient:
+            return self
+
+        async def __aexit__(self, *_args: object) -> bool:
+            return False
+
+        async def send_prompt(
+            self, prompt: str, *, timeout: float | None = None
+        ) -> TurnResult:
+            _ = timeout
+            summary = TurnSummary(
+                prompt=prompt,
+                response_text=f"Leaked token {secret}\nVERDICT: STOP",
+                thought_text="",
+                stop_reason="end_turn",
+                duration_seconds=0.01,
+                tool_call_count=0,
+            )
+            return TurnResult(stop_reason=summary.stop_reason, summary=summary)
+
+    monkeypatch.setattr("acp_factory.acp.client.FactoryACPClient", StoppingReviewClient)
+    cfg = FactoryConfig(
+        task="build the change",
+        checks=[
+            CheckConfig(
+                name="review-check", prompt="Verify the change", agent="opencode"
+            )
+        ],
+    ).model_copy(update={"runs_dir": str(tmp_path / "runs")})
+
+    outcome = await run_factory(cfg, tmp_path, display=FactoryDisplay(quiet=True))
+
+    assert outcome.succeeded is False
+    assert outcome.failure_reason == (
+        "Check 'review-check' stopped: Leaked token [REDACTED]\nVERDICT: STOP"
+    )
+    assert secret not in (outcome.failure_reason or "")
+
+
+async def test_factory_prompt_check_override_startup_redacts_diagnostic(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Prompt-check startup override errors are redacted in CheckResult and outcome."""
+    secret = "sk-proj-abcdefghijklmnopqrstuvwxyz1234567890"
+    main_client = _fake_loop_client(usage={"total_tokens": 1})
+    monkeypatch.setattr(orchestrator, "FactoryACPClient", main_client)
+
+    class FailingReviewClient:
+        def __init__(self, **_kwargs: Any) -> None:
+            pass
+
+        async def __aenter__(self) -> FailingReviewClient:
+            raise ValueError(f"Failed to set model '{secret}': rejected")
+
+        async def __aexit__(self, *_args: object) -> bool:
+            return False
+
+    monkeypatch.setattr("acp_factory.acp.client.FactoryACPClient", FailingReviewClient)
+    cfg = FactoryConfig(
+        task="build the change",
+        checks=[
+            CheckConfig(
+                name="review-check", prompt="Verify the change", agent="opencode"
+            )
+        ],
+    ).model_copy(update={"runs_dir": str(tmp_path / "runs")})
+
+    outcome = await run_factory(cfg, tmp_path, display=FactoryDisplay(quiet=True))
+
+    assert outcome.succeeded is False
+    assert outcome.failure_reason == (
+        "Check 'review-check' stopped: Failed to set model '[REDACTED]': rejected"
+    )
+    result = outcome.check_history[0][0]
+    assert secret not in result.raw_output
+    assert secret not in result.truncated_output
+    assert secret not in (outcome.failure_reason or "")

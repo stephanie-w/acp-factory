@@ -18,6 +18,7 @@ from pydantic import BaseModel
 
 from ..acp.events import UsageTotals
 from ..env import build_workspace_env
+from .redact import redact_secrets
 
 if TYPE_CHECKING:
     from ..acp.client import FactoryACPClient
@@ -435,7 +436,7 @@ async def run_single_check(
                     )
                 )
             except (ValueError, RuntimeError) as exc:
-                detail = str(exc)
+                detail = redact_secrets(str(exc))
                 return CheckResult(
                     name=check.name,
                     check_type="prompt",
