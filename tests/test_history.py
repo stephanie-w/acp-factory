@@ -754,3 +754,172 @@ def test_summarize_issue_lifecycle_skips_unrelated_history(tmp_path: Path) -> No
     assert summary.total_runs == 1
     assert summary.stages[0].runs == 1
     assert summary.total_duration_seconds == pytest.approx(1.0)
+
+
+def test_history_cmd_short_renders_compact_columns(tmp_path: Path) -> None:
+    runs_dir = tmp_path / ".factory" / "runs"
+    _write_run(
+        runs_dir,
+        "20261222-104719-f8f64a",
+        "2026-12-22T10:47:19+00:00",
+        flow="feature",
+        stage="build",
+        issue_number=241,
+        model="deepseek/deepseek-flash",
+        repo_slug="acme/core",
+        succeeded=True,
+    )
+    _write_run(
+        runs_dir,
+        "20261222-090000-abcdef",
+        "2026-12-22T09:00:00+00:00",
+        stage="review",
+        succeeded=False,
+    )
+
+    out = StringIO()
+    with patch(
+        "acp_factory.cli.console",
+        new=Console(file=out, force_terminal=False, width=120),
+    ):
+        history_cmd(workspace=tmp_path, limit=10, json_output=False, short=True)
+
+    cols = _history_columns(out.getvalue())
+    assert list(cols.keys()) == ["Run ID", "Flow", "Stage", "Issue", "Result"]
+    assert cols["Run ID"] == ["20261222-104719-f8f64a", "20261222-090000-abcdef"]
+    assert cols["Flow"] == ["feature", "-"]
+    assert cols["Stage"] == ["build", "review"]
+    assert cols["Issue"] == ["#241", "-"]
+    assert cols["Result"] == ["✓", "✗"]
+
+
+def test_history_cmd_short_preserves_run_id_in_narrow_terminal(tmp_path: Path) -> None:
+    runs_dir = tmp_path / ".factory" / "runs"
+    run_id = "20261222-104719-f8f64a"
+    _write_run(
+        runs_dir,
+        run_id,
+        "2026-12-22T10:47:19+00:00",
+        flow="refactor",
+        stage="refactor-review",
+        issue_number=241,
+        model="deepseek/deepseek-v4-pro",
+        repo_slug="stephanie-w/acp-factory",
+        branch="factory/issue-241",
+        succeeded=True,
+    )
+
+    out = StringIO()
+    with patch(
+        "acp_factory.cli.console",
+        new=Console(file=out, force_terminal=False, width=80),
+    ):
+        history_cmd(workspace=tmp_path, limit=10, json_output=False, short=True)
+
+    text = out.getvalue()
+    assert run_id in text
+    cols = _history_columns(text)
+    assert cols["Run ID"] == [run_id]
+
+
+def test_history_cmd_short_fleet_includes_repo_column(tmp_path: Path) -> None:
+    repo_a = tmp_path / "repo-a"
+    repo_b = tmp_path / "repo-b"
+    _write_run(
+        repo_a / ".factory" / "runs",
+        "20261222-100000-aaaaaa",
+        "2026-12-22T10:00:00+00:00",
+        flow="feature",
+        stage="spec",
+        issue_number=12,
+        repo_slug="acme/alpha",
+        succeeded=True,
+    )
+    _write_run(
+        repo_b / ".factory" / "runs",
+        "20261222-110000-bbbbbb",
+        "2026-12-22T11:00:00+00:00",
+        flow="refactor",
+        stage="build",
+        issue_number=34,
+        repo_slug="acme/beta",
+        succeeded=None,
+    )
+    _write_repo_local_fleet(
+        repo_a,
+        {"acme/alpha": str(repo_a), "acme/beta": str(repo_b)},
+    )
+
+    out = StringIO()
+    with patch(
+        "acp_factory.cli.console",
+        new=Console(file=out, force_terminal=False, width=120),
+    ):
+        history_cmd(
+            workspace=repo_a,
+            fleet=True,
+            limit=10,
+            json_output=False,
+            short=True,
+        )
+
+    cols = _history_columns(out.getvalue())
+    assert list(cols.keys()) == ["Run ID", "Flow", "Stage", "Issue", "Repo", "Result"]
+    assert cols["Run ID"] == ["20261222-110000-bbbbbb", "20261222-100000-aaaaaa"]
+    assert cols["Repo"] == ["acme/beta", "acme/alpha"]
+    assert cols["Result"] == ["-", "✓"]
+
+
+def test_history_cmd_short_with_json_keeps_full_json(tmp_path: Path) -> None:
+    runs_dir = tmp_path / ".factory" / "runs"
+    _write_run(
+        runs_dir,
+        "20261222-104719-f8f64a",
+        "2026-12-22T10:47:19+00:00",
+        model="deepseek/deepseek-flash",
+        issue_number=241,
+    )
+
+    out = StringIO()
+    with patch(
+        "acp_factory.cli.console",
+        new=Console(file=out, force_terminal=False, width=120),
+    ):
+        history_cmd(workspace=tmp_path, limit=10, json_output=True, short=True)
+
+    data = json.loads(out.getvalue())
+    assert len(data) == 1
+    assert data[0]["run_id"] == "20261222-104719-f8f64a"
+    assert data[0]["model"] == "deepseek/deepseek-flash"
+
+
+@pytest.mark.parametrize("flag", ["--short", "-s"])
+def test_history_cli_short_flag(tmp_path: Path, flag: str) -> None:
+    from typer.testing import CliRunner
+
+    from acp_factory.cli import app
+
+    runs_dir = tmp_path / ".factory" / "runs"
+    _write_run(
+        runs_dir,
+        "20261222-104719-f8f64a",
+        "2026-12-22T10:47:19+00:00",
+        flow="feature",
+        stage="build",
+        issue_number=241,
+        succeeded=True,
+    )
+
+    out = StringIO()
+    with patch(
+        "acp_factory.cli.console",
+        new=Console(file=out, force_terminal=False, width=100),
+    ):
+        result = CliRunner().invoke(
+            app, ["history", "--workspace", str(tmp_path), flag]
+        )
+
+    assert result.exit_code == 0, result.output
+    cols = _history_columns(out.getvalue())
+    assert list(cols.keys()) == ["Run ID", "Flow", "Stage", "Issue", "Result"]
+    assert cols["Run ID"] == ["20261222-104719-f8f64a"]

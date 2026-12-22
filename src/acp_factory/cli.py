@@ -1420,6 +1420,14 @@ def history_cmd(
             help="Print run metadata as JSON instead of a table.",
         ),
     ] = False,
+    short: Annotated[
+        bool,
+        typer.Option(
+            "--short",
+            "-s",
+            help="Display a compact table (Run ID, Flow, Stage, Issue, Result; plus Repo with --fleet).",
+        ),
+    ] = False,
 ) -> None:
     """Show a chronological history of local factory runs (`.factory/runs/*/run.json`).
 
@@ -1449,28 +1457,31 @@ def history_cmd(
         return
 
     table = Table(title="acp-factory Run History")
-    table.add_column("Run ID", style="dim")
-    table.add_column("Flow", style="magenta", no_wrap=True)
-    table.add_column("Stage", style="cyan", no_wrap=True)
-    table.add_column("Model")
-    table.add_column("Issue", justify="right", style="bold cyan", no_wrap=True)
-    table.add_column("Repo")
-    table.add_column("Branch", style="yellow")
-    table.add_column("Attempts", justify="right", no_wrap=True)
-    table.add_column("Dur", justify="right", no_wrap=True)
-    table.add_column("Turns", justify="right", no_wrap=True)
-    table.add_column("Tokens", justify="right", no_wrap=True)
-    table.add_column("Cost", justify="right", no_wrap=True)
-    table.add_column("Result", no_wrap=True)
+    if short:
+        table.add_column("Run ID", style="dim", no_wrap=True)
+        table.add_column("Flow", style="magenta", no_wrap=True)
+        table.add_column("Stage", style="cyan", no_wrap=True)
+        table.add_column("Issue", justify="right", style="bold cyan", no_wrap=True)
+        if use_fleet:
+            table.add_column("Repo")
+        table.add_column("Result", no_wrap=True)
+    else:
+        table.add_column("Run ID", style="dim")
+        table.add_column("Flow", style="magenta", no_wrap=True)
+        table.add_column("Stage", style="cyan", no_wrap=True)
+        table.add_column("Model")
+        table.add_column("Issue", justify="right", style="bold cyan", no_wrap=True)
+        table.add_column("Repo")
+        table.add_column("Branch", style="yellow")
+        table.add_column("Attempts", justify="right", no_wrap=True)
+        table.add_column("Dur", justify="right", no_wrap=True)
+        table.add_column("Turns", justify="right", no_wrap=True)
+        table.add_column("Tokens", justify="right", no_wrap=True)
+        table.add_column("Cost", justify="right", no_wrap=True)
+        table.add_column("Result", no_wrap=True)
 
     for rec in limited:
         issue = rec.get("issue_number")
-        dur = rec.get("duration_seconds")
-        usage = rec.get("usage") or {}
-        telemetry = usage.get("telemetry_available") is True
-        turns = usage.get("total_turns")
-        tokens = usage.get("total_tokens")
-        cost = usage.get("total_cost_usd")
         result = rec.get("succeeded")
         if result is True:
             result_cell = "[green]✓[/green]"
@@ -1478,6 +1489,25 @@ def history_cmd(
             result_cell = "[red]✗[/red]"
         else:
             result_cell = "-"
+        run_id_cell = str(rec.get("run_id") or "-")
+        flow_cell = str(rec.get("flow") or "-")
+        stage_cell = str(rec.get("stage") or "-")
+        issue_cell = f"#{issue}" if issue is not None else "-"
+        repo_cell = str(rec.get("repo_slug") or "-")
+        if short:
+            short_row = [run_id_cell, flow_cell, stage_cell, issue_cell]
+            if use_fleet:
+                short_row.append(repo_cell)
+            short_row.append(result_cell)
+            table.add_row(*short_row)
+            continue
+
+        dur = rec.get("duration_seconds")
+        usage = rec.get("usage") or {}
+        telemetry = usage.get("telemetry_available") is True
+        turns = usage.get("total_turns")
+        tokens = usage.get("total_tokens")
+        cost = usage.get("total_cost_usd")
         turns_cell = str(turns) if isinstance(turns, int) else "-"
         tokens_cell = (
             f"{int(tokens):,}"
@@ -1503,12 +1533,12 @@ def history_cmd(
         else:
             attempts_cell = "-"
         table.add_row(
-            str(rec.get("run_id") or "-"),
-            str(rec.get("flow") or "-"),
-            str(rec.get("stage") or "-"),
+            run_id_cell,
+            flow_cell,
+            stage_cell,
             model_cell,
-            f"#{issue}" if issue is not None else "-",
-            str(rec.get("repo_slug") or "-"),
+            issue_cell,
+            repo_cell,
             str(rec.get("branch") or "-"),
             attempts_cell,
             f"{dur:.0f}s" if isinstance(dur, (int, float)) else "-",
