@@ -756,6 +756,210 @@ def test_guardrails_source_read_only_read_denial(tmp_path: Path) -> None:
     assert "blocked_paths" in text
 
 
+@pytest.mark.parametrize(
+    "tool_call",
+    [
+        pytest.param(
+            {
+                "toolCallId": "tc-1",
+                "kind": "search",
+                "title": "Search project",
+                "rawInput": {"path": "blocked.txt"},
+            },
+            id="search-kind",
+        ),
+    ],
+)
+def test_guardrails_source_search_denial(
+    tmp_path: Path, tool_call: dict[str, Any]
+) -> None:
+    """AC-2: search calls under read_only route through guardrails, not acpterm."""
+    blocked = tmp_path / "blocked.txt"
+    blocked.write_text("classified")
+    tool_call = {**tool_call, "rawInput": {"path": str(blocked)}}
+    observer, observed = _guarded_observer(
+        tmp_path, read_only=True, blocked_paths=[str(blocked)]
+    )
+
+    _deny(observer, 1, tool_call)
+
+    assert len(observed) == 1
+    event = observed[0]
+    assert event.denial_source == "factory-guardrails"
+    assert event.denial_category == "blocked_path"
+    assert event.denial_reason is not None
+    assert event.denial_reason.startswith("[guardrails] DENIED: ")
+    assert event.is_nudge is False
+
+
+@pytest.mark.parametrize(
+    ("tool_call", "use_update_cache"),
+    [
+        pytest.param(
+            {"toolCallId": "tc-1", "title": "Grep pattern"}, False, id="safe-title"
+        ),
+        pytest.param(
+            {"toolCallId": "tc-1", "title": "Read file", "name": "read_file"},
+            False,
+            id="safe-title-and-name",
+        ),
+        pytest.param(
+            {"toolCallId": "tc-1", "name": "read_file"}, False, id="safe-name-only"
+        ),
+        pytest.param(
+            {"toolCallId": "tc-1", "title": "View file"}, False, id="view-title"
+        ),
+        pytest.param(
+            {"toolCallId": "tc-1", "title": "ReadFile"}, False, id="camelCase-read"
+        ),
+        pytest.param({"toolCallId": "tc-1"}, True, id="cached-session-update-name"),
+    ],
+)
+def test_guardrails_source_omitted_kind_read_safe_denial(
+    tmp_path: Path, tool_call: dict[str, Any], use_update_cache: bool
+) -> None:
+    """AC-3: omitted-kind read-safe calls route through guardrails."""
+    blocked = tmp_path / "blocked.txt"
+    blocked.write_text("classified")
+    observer, observed = _guarded_observer(
+        tmp_path, read_only=True, blocked_paths=[str(blocked)]
+    )
+    if use_update_cache:
+        observer(
+            _tool_call_update(
+                {
+                    "toolCallId": "tc-1",
+                    "title": "Grep pattern",
+                    "name": "read_file",
+                    "rawInput": {"path": str(blocked)},
+                }
+            )
+        )
+    else:
+        tool_call = {**tool_call, "rawInput": {"path": str(blocked)}}
+
+    _deny(observer, 1, tool_call)
+
+    assert len(observed) == 1
+    event = observed[0]
+    assert event.denial_source == "factory-guardrails"
+    assert event.denial_category == "blocked_path"
+    assert event.denial_reason is not None
+    assert event.denial_reason.startswith("[guardrails] DENIED: ")
+    assert event.is_nudge is False
+
+
+@pytest.mark.parametrize(
+    "tool_call",
+    [
+        pytest.param(
+            {"toolCallId": "tc-1", "kind": "execute", "title": "Run"},
+            id="explicit-execute",
+        ),
+        pytest.param(
+            {"toolCallId": "tc-1", "kind": "edit", "title": "Write"},
+            id="explicit-edit",
+        ),
+        pytest.param(
+            {"toolCallId": "tc-1", "title": "Execute command"},
+            id="omitted-kind-unsafe-title",
+        ),
+        pytest.param(
+            {"toolCallId": "tc-1", "title": "Read and write file"},
+            id="omitted-kind-trailing-deny-word",
+        ),
+        pytest.param(
+            {
+                "toolCallId": "tc-1",
+                "title": "Read file",
+                "name": "write_file",
+            },
+            id="safe-title-unsafe-name",
+        ),
+        pytest.param(
+            {"toolCallId": "tc-1", "title": "Read/write"},
+            id="omitted-kind-slash-deny-word",
+        ),
+        pytest.param({"toolCallId": "tc-1"}, id="omitted-kind-no-metadata"),
+    ],
+)
+def test_read_only_denial_attribution_for_unsafe_requests(
+    tool_call: dict[str, Any],
+) -> None:
+    """AC-4: unsafe read_only denials are attributed to acpterm."""
+    observer = PermissionDenialObserver(read_only=True, guardrails_enabled=True)
+    observed: list[PermissionEvent] = []
+    observer.set_denial_callback(observed.append)
+
+    _deny(observer, 1, tool_call)
+
+    assert len(observed) == 1
+    event = observed[0]
+    assert event.denial_source == "acpterm read_only"
+    assert event.denial_reason is not None
+    assert (
+        "read_only = true hard-denies non-read/search tool kind" in event.denial_reason
+    )
+    assert event.is_nudge is False
+
+
+@pytest.mark.parametrize(
+    ("tool_call", "expected_source"),
+    [
+        pytest.param(
+            {"toolCallId": "tc-1", "kind": "read", "title": "Read"},
+            "factory-guardrails",
+            id="explicit-read",
+        ),
+        pytest.param(
+            {"toolCallId": "tc-1", "kind": "search", "title": "Search"},
+            "factory-guardrails",
+            id="explicit-search",
+        ),
+        pytest.param(
+            {"toolCallId": "tc-1", "kind": "execute", "title": "Run"},
+            "acpterm read_only",
+            id="explicit-execute",
+        ),
+        pytest.param(
+            {"toolCallId": "tc-1", "title": "Grep pattern", "name": "read_file"},
+            "factory-guardrails",
+            id="omitted-safe-title-and-name",
+        ),
+        pytest.param(
+            {"toolCallId": "tc-1", "title": "Read and write file"},
+            "acpterm read_only",
+            id="omitted-trailing-deny-word",
+        ),
+        pytest.param(
+            {"toolCallId": "tc-1", "title": "Read file", "name": "write_file"},
+            "acpterm read_only",
+            id="omitted-safe-title-unsafe-name",
+        ),
+        pytest.param(
+            {"toolCallId": "tc-1"},
+            "acpterm read_only",
+            id="omitted-empty",
+        ),
+    ],
+)
+def test_read_only_fallback_matches_upstream_classification(
+    monkeypatch: pytest.MonkeyPatch,
+    tool_call: dict[str, Any],
+    expected_source: str,
+) -> None:
+    """AC-5: local fallback classifies requests when acpterm helper is missing."""
+    monkeypatch.delattr("acpterm.acp_agent._is_read_only_safe_request")
+    observer = PermissionDenialObserver(read_only=True, guardrails_enabled=True)
+    observed: list[PermissionEvent] = []
+    observer.set_denial_callback(observed.append)
+
+    _deny(observer, 1, tool_call)
+
+    assert len(observed) == 1
+    assert observed[0].denial_source == expected_source
+
+
 def test_guardrails_source_writable_path_denial(tmp_path: Path) -> None:
     """AC-2: a writable-stage path block is attributed to factory-guardrails."""
     outside = tmp_path.parent / "outside.txt"

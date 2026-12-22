@@ -15,6 +15,7 @@ from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
+import acpterm.acp_agent as acpterm_agent
 from acp.connection import StreamEvent
 
 if TYPE_CHECKING:
@@ -57,6 +58,45 @@ _PASSWORD_FLAG_RE = re.compile(r"(?i)(--password(?:=|\s+))([^\s'\"]+)")
 _MYSQL_PASSWORD_FLAG_RE = re.compile(
     r"(?i)\b(mysql|mariadb|mysqldump)\b([^\n]*?)\s-p([^\s'\"]+)"
 )
+_READ_ONLY_SAFE_KINDS_FALLBACK: frozenset[str] = frozenset({"read", "search"})
+_READ_ONLY_LEADING_WORDS_FALLBACK: frozenset[str] = frozenset(
+    {"read", "view", "list", "search", "grep", "glob", "find", "inspect"}
+)
+_READ_ONLY_TRAILING_DENY_WORDS_FALLBACK: frozenset[str] = frozenset(
+    {
+        "write",
+        "edit",
+        "delete",
+        "remove",
+        "rm",
+        "del",
+        "exec",
+        "execute",
+        "run",
+        "bash",
+        "shell",
+        "sh",
+        "patch",
+        "apply",
+        "create",
+        "update",
+        "modify",
+        "replace",
+        "append",
+        "insert",
+        "truncate",
+        "overwrite",
+        "move",
+        "mv",
+        "rename",
+        "copy",
+        "chmod",
+        "chown",
+        "kill",
+        "drop",
+        "commit",
+    }
+)
 
 
 @dataclass
@@ -67,6 +107,7 @@ class PermissionEvent:
     tool_call_id: str
     kind: str
     title: str
+    name: str = ""
     locations: list[str] = field(default_factory=list)
     raw_input: dict[str, Any] = field(default_factory=dict)
     outcome: str = "unknown"
@@ -109,8 +150,90 @@ class _ToolCallMetadata:
 
     kind: str = ""
     title: str = ""
+    name: str = ""
     locations: list[str] = field(default_factory=list)
     raw_input: dict[str, Any] = field(default_factory=dict)
+
+
+def _trailing_words(text: str) -> set[str]:
+    """Split trailing text into lowercase word tokens on separators and camelCase."""
+    tokens: set[str] = set()
+    start = 0
+    for index, char in enumerate(text):
+        if not char.isalnum():
+            if index > start:
+                tokens.add(text[start:index].casefold())
+            start = index + 1
+        elif (
+            index > start
+            and char.isupper()
+            and (text[index - 1].islower() or text[index - 1].isdigit())
+        ):
+            tokens.add(text[start:index].casefold())
+            start = index
+    if start < len(text):
+        tokens.add(text[start:].casefold())
+    return tokens
+
+
+def _has_safe_leading_word(text: str | None) -> bool:
+    """Return whether *text* begins with a conservative read/search verb."""
+    if not text:
+        return False
+    lowered = text.casefold()
+    for word in _READ_ONLY_LEADING_WORDS_FALLBACK:
+        if not lowered.startswith(word):
+            continue
+        index = len(word)
+        if index == len(text):
+            return True
+        next_char = text[index]
+        if not (
+            next_char.isspace()
+            or next_char in "_-/:"
+            or (
+                index + 1 < len(text)
+                and next_char.isupper()
+                and text[index + 1].islower()
+            )
+        ):
+            continue
+        trailing = _trailing_words(text[index:])
+        if trailing & _READ_ONLY_TRAILING_DENY_WORDS_FALLBACK:
+            return False
+        return True
+    return False
+
+
+def _is_read_only_safe_fallback(
+    raw_kind: str | None,
+    *,
+    title: str | None = None,
+    name: str | None = None,
+) -> bool:
+    """Classify a permission request as read/search-safe without acpterm."""
+    if raw_kind:
+        return raw_kind in _READ_ONLY_SAFE_KINDS_FALLBACK
+    if title and name:
+        return _has_safe_leading_word(title) and _has_safe_leading_word(name)
+    if title:
+        return _has_safe_leading_word(title)
+    if name:
+        return _has_safe_leading_word(name)
+    return False
+
+
+def _is_read_only_safe_request(
+    raw_kind: str | None,
+    *,
+    title: str | None = None,
+    name: str | None = None,
+) -> bool:
+    """Delegate to acpterm's read-only classifier, with a local fallback."""
+    upstream = getattr(acpterm_agent, "_is_read_only_safe_request", None)
+    if callable(upstream):
+        return bool(upstream(raw_kind, title=title, name=name))
+    return _is_read_only_safe_fallback(raw_kind, title=title, name=name)
 
 
 def extract_locations(raw_locations: object) -> list[str]:
@@ -250,12 +373,14 @@ class PermissionDenialObserver:
 
         kind = str(tc.get("kind") or "")
         title = str(tc.get("title") or "")
+        name = str(tc.get("name") or "")
         locations = extract_locations(tc.get("locations"))
         raw_input_raw = tc.get("rawInput")
         raw_input = dict(raw_input_raw) if isinstance(raw_input_raw, Mapping) else {}
         if cached is not None:
             kind = kind or cached.kind
             title = title or cached.title
+            name = name or cached.name
             locations = locations or list(cached.locations)
             raw_input = raw_input or dict(cached.raw_input)
 
@@ -264,6 +389,7 @@ class PermissionDenialObserver:
             tool_call_id=tool_call_id,
             kind=kind,
             title=title,
+            name=name,
             locations=locations,
             raw_input=raw_input,
         )
@@ -284,11 +410,15 @@ class PermissionDenialObserver:
 
     def _classify_denial(self, event: PermissionEvent) -> None:
         """Attribute a permission denial to the layer that actually blocked it."""
-        kind = event.kind.strip().lower()
-        if self._read_only and kind != "read":
+        raw_kind = event.kind.strip().lower() or None
+        title = event.title or None
+        name = event.name or None
+        if self._read_only and not _is_read_only_safe_request(
+            raw_kind, title=title, name=name
+        ):
             event.denial_source = "acpterm read_only"
             event.denial_reason = (
-                "read_only = true hard-denies non-read tool kind "
+                "read_only = true hard-denies non-read/search tool kind "
                 f"'{event.kind or 'unknown'}' before permission hooks run"
             )
             event.is_nudge = False
@@ -355,6 +485,8 @@ class PermissionDenialObserver:
             cached.kind = update["kind"]
         if isinstance(update.get("title"), str) and update["title"]:
             cached.title = update["title"]
+        if isinstance(update.get("name"), str) and update["name"]:
+            cached.name = update["name"]
         raw_input = update.get("rawInput")
         if isinstance(raw_input, Mapping) and raw_input:
             cached.raw_input.update(dict(raw_input))
