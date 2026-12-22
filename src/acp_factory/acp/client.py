@@ -17,7 +17,6 @@ from typing import TYPE_CHECKING, Any
 
 from acp.connection import StreamEvent
 from acp.schema import (
-    ListSessionsResponse,
     SessionConfigOptionBoolean,
     SessionConfigOptionSelect,
     SessionConfigSelectGroup,
@@ -235,36 +234,20 @@ class FactoryACPClient:
         if agent is None or session_id is None:
             return None
 
-        # acpterm 99aa571 has no public `list_sessions` accessor yet; prefer one
-        # if it lands, then fall back to the connection handle.
-        list_sessions = getattr(agent, "list_sessions", None)
-        if not callable(list_sessions):
-            conn = getattr(agent, "_conn", None)
-            list_sessions = getattr(conn, "list_sessions", None)
-        if not callable(list_sessions):
-            return None
-
         try:
-            response = await list_sessions(cwd=str(self.workspace))
-        except Exception as exc:  # Unsupported method or transport failure.
+            response = await agent.list_sessions(cwd=str(self.workspace))
+        except Exception as exc:  # Transport failure or unsupported request.
             logger.debug("Could not list ACP sessions for title lookup: %s", exc)
             return None
 
-        if isinstance(response, ListSessionsResponse):
-            for session in response.sessions:
-                if session.session_id != session_id:
-                    continue
-                if isinstance(session.title, str) and session.title.strip():
-                    return session.title.strip()
-                return None
+        if response is None:
             return None
 
-        for session in getattr(response, "sessions", None) or []:
-            if getattr(session, "session_id", None) != session_id:
+        for session in response.sessions:
+            if session.session_id != session_id:
                 continue
-            title = getattr(session, "title", None)
-            if isinstance(title, str) and title.strip():
-                return title.strip()
+            if isinstance(session.title, str) and session.title.strip():
+                return session.title.strip()
             return None
         return None
 

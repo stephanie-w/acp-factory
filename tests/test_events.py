@@ -411,55 +411,34 @@ async def test_factory_acp_client_get_session_title(
         SessionInfo(sessionId="ses_other", cwd=str(tmp_path), title="Other"),
         SessionInfo(sessionId="ses_abc", cwd=str(tmp_path), title=reported_title),
     ]
-    conn = SimpleNamespace(
-        list_sessions=AsyncMock(return_value=ListSessionsResponse(sessions=sessions))
+    list_sessions = AsyncMock(return_value=ListSessionsResponse(sessions=sessions))
+    client._agent = cast(
+        Any, SimpleNamespace(session_id="ses_abc", list_sessions=list_sessions)
     )
-    client._agent = cast(Any, SimpleNamespace(session_id="ses_abc", _conn=conn))
 
     assert await client.get_session_title() == expected
-    conn.list_sessions.assert_awaited_once_with(cwd=str(client.workspace))
-
-
-async def test_get_session_title_prefers_public_agent_accessor(tmp_path: Path) -> None:
-    """Prefer a public ACPAgent accessor over the private connection when available."""
-    from acp.schema import ListSessionsResponse, SessionInfo
-
-    client = FactoryACPClient(
-        workspace=tmp_path, agent_config=AgentConfig(discover_apm_resources=False)
-    )
-    public_list = AsyncMock(
-        return_value=ListSessionsResponse(
-            sessions=[
-                SessionInfo(
-                    sessionId="ses_abc", cwd=str(tmp_path), title="Public Title"
-                )
-            ]
-        )
-    )
-    private_list = AsyncMock()
-    client._agent = cast(
-        Any,
-        SimpleNamespace(
-            session_id="ses_abc",
-            list_sessions=public_list,
-            _conn=SimpleNamespace(list_sessions=private_list),
-        ),
-    )
-
-    assert await client.get_session_title() == "Public Title"
-    public_list.assert_awaited_once_with(cwd=str(client.workspace))
-    private_list.assert_not_awaited()
+    list_sessions.assert_awaited_once_with(cwd=str(client.workspace))
 
 
 @pytest.mark.parametrize(
     "agent",
-    [None, SimpleNamespace(session_id="ses_abc")],
-    ids=["unstarted", "missing-connection"],
+    [
+        None,
+        SimpleNamespace(session_id="ses_abc"),
+        SimpleNamespace(
+            session_id="ses_abc", list_sessions=AsyncMock(return_value=None)
+        ),
+        SimpleNamespace(
+            session_id="ses_abc",
+            list_sessions=AsyncMock(side_effect=RuntimeError("transport failed")),
+        ),
+    ],
+    ids=["unstarted", "missing-list-sessions", "unsupported", "exception"],
 )
 async def test_get_session_title_fallback_null(
     tmp_path: Path, agent: object | None
 ) -> None:
-    """AC-2: unresolved connections, unsupported methods, and unknown ids yield None."""
+    """AC-1/AC-2: None responses, unsupported agents, errors, and unknown ids yield None."""
     client = FactoryACPClient(
         workspace=tmp_path, agent_config=AgentConfig(discover_apm_resources=False)
     )
@@ -467,22 +446,16 @@ async def test_get_session_title_fallback_null(
         client._agent = cast(Any, agent)
     assert await client.get_session_title() is None
 
-    failing_conn = SimpleNamespace(
-        list_sessions=AsyncMock(side_effect=RuntimeError("session/list unsupported"))
-    )
-    client._agent = cast(Any, SimpleNamespace(session_id="ses_abc", _conn=failing_conn))
-    assert await client.get_session_title() is None
-
     from acp.schema import ListSessionsResponse, SessionInfo
 
-    empty_conn = SimpleNamespace(
-        list_sessions=AsyncMock(
-            return_value=ListSessionsResponse(
-                sessions=[SessionInfo(sessionId="ses_other", cwd=str(tmp_path))]
-            )
+    unmatched_list = AsyncMock(
+        return_value=ListSessionsResponse(
+            sessions=[SessionInfo(sessionId="ses_other", cwd=str(tmp_path))]
         )
     )
-    client._agent = cast(Any, SimpleNamespace(session_id="ses_abc", _conn=empty_conn))
+    client._agent = cast(
+        Any, SimpleNamespace(session_id="ses_abc", list_sessions=unmatched_list)
+    )
     assert await client.get_session_title() is None
 
 
@@ -660,9 +633,7 @@ async def test_start_without_title_support_keeps_list_title(tmp_path: Path) -> N
             ]
         )
     )
-    agent = SimpleNamespace(
-        session_id="ses_abc", _conn=SimpleNamespace(list_sessions=list_sessions)
-    )
+    agent = SimpleNamespace(session_id="ses_abc", list_sessions=list_sessions)
     client = FactoryACPClient(
         workspace=tmp_path,
         agent_config=AgentConfig(discover_apm_resources=False),
