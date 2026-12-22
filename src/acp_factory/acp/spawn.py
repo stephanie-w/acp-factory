@@ -97,6 +97,7 @@ class ProcessSpawner(Protocol):
         permission_hooks: list[HookDefinition],
         additional_directories: Sequence[Path] | None = None,
         enable_elicitation: bool = False,
+        enable_fs: bool = True,
     ) -> ACPAgent:
         """Construct the agent object that will own the spawned process."""
         ...
@@ -192,6 +193,7 @@ class AcptermProcessSpawner:
         permission_hooks: list[HookDefinition],
         additional_directories: Sequence[Path] | None = None,
         enable_elicitation: bool = False,
+        enable_fs: bool = True,
     ) -> ACPAgent:
         """Construct an ``ACPAgent`` configured from factory settings."""
         return ACPAgent(
@@ -206,6 +208,7 @@ class AcptermProcessSpawner:
             permission_hooks=permission_hooks,
             additional_directories=additional_directories,
             enable_elicitation=enable_elicitation,
+            enable_fs=enable_fs,
         )
 
     def build_env(self, spec: SpawnSpec) -> dict[str, str]:

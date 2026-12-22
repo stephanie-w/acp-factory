@@ -211,6 +211,13 @@ class AgentConfig(BaseModel):
         default=False,
         description="Run the agent in read-only mode (disables file writes)",
     )
+    enable_fs: bool = Field(
+        default=True,
+        description=(
+            "Advertise client fs/read_text_file and fs/write_text_file capabilities "
+            "at ACP initialize time"
+        ),
+    )
     persona: str | None = Field(
         default=None,
         description="Path to a persona Markdown file (or inline role persona text)",
@@ -256,6 +263,7 @@ def _merge_agent_config(
     mode: str | None = None,
     thought_level: str | None = None,
     read_only: bool | None = None,
+    enable_fs: bool | None = None,
     persona: str | None = None,
     skills: list[str] | None = None,
     append_skills: bool = False,
@@ -277,9 +285,9 @@ def _merge_agent_config(
       with :func:`shlex.split`) sets ``command`` and, when ``name`` is ``None``
       and the parsed command is non-empty, derives ``name`` from the command's
       binary basename. ``None`` inherits the base value.
-    - Scalars (``model``, ``mode``, ``thought_level``, ``read_only``, ``persona``,
-      ``timeout``): non-``None`` overrides win; ``None`` inherits. A non-``None``
-      ``thought_level`` is normalized via :func:`_validate_thought_level`.
+    - Scalars (``model``, ``mode``, ``thought_level``, ``read_only``, ``enable_fs``,
+      ``persona``, ``timeout``): non-``None`` overrides win; ``None`` inherits. A
+      non-``None`` ``thought_level`` is normalized via :func:`_validate_thought_level`.
     - ``skills``: a non-empty list replaces the inherited skills, or is appended
       to them (deduplicated in order) when ``append_skills`` is true. ``None`` or
       an empty list inherits the base skills.
@@ -298,6 +306,7 @@ def _merge_agent_config(
         mode: Optional agent mode override.
         thought_level: Optional ACP reasoning level override.
         read_only: Optional read-only flag override.
+        enable_fs: Optional client filesystem capability override.
         persona: Optional persona path or inline text override.
         skills: Optional skills to replace or append.
         append_skills: Append (deduplicated) instead of replacing ``skills``.
@@ -330,6 +339,8 @@ def _merge_agent_config(
         merged.thought_level = _validate_thought_level(thought_level)
     if read_only is not None:
         merged.read_only = read_only
+    if enable_fs is not None:
+        merged.enable_fs = enable_fs
     if persona is not None:
         merged.persona = persona
 
@@ -617,6 +628,13 @@ class StageConfig(BaseModel):
     )
     read_only: bool | None = Field(
         default=None, description="Enforce read-only mode during this stage"
+    )
+    enable_fs: bool | None = Field(
+        default=None,
+        description=(
+            "Stage-specific client filesystem capability switch; overrides "
+            "[agent].enable_fs"
+        ),
     )
     persona: str | None = Field(
         default=None,
@@ -1234,6 +1252,7 @@ class AgentProfileConfig(BaseModel):
     mode: str | None = None
     thought_level: str | None = None
     read_only: bool | None = None
+    enable_fs: bool | None = None
     persona: str | None = None
     skills: list[str] | None = None
     instructions: list[str] | None = None
@@ -1252,6 +1271,7 @@ class StageProfileConfig(BaseModel):
     mode: str | None = None
     thought_level: str | None = None
     read_only: bool | None = None
+    enable_fs: bool | None = None
     persona: str | None = None
     skills: list[str] | None = None
     instructions: list[str] | None = None
@@ -1414,7 +1434,12 @@ def _apply_agent_profile(base: AgentConfig, overlay: AgentProfileConfig) -> Agen
         if field_name in fields:
             value = getattr(overlay, field_name)
             data[field_name] = list(value) if value else []
-    for field_name in ("read_only", "discover_apm_resources", "timeout"):
+    for field_name in (
+        "read_only",
+        "enable_fs",
+        "discover_apm_resources",
+        "timeout",
+    ):
         if field_name in fields:
             value = getattr(overlay, field_name)
             if value is not None:
@@ -1480,6 +1505,7 @@ def _apply_stage_profile(base: StageConfig, overlay: StageProfileConfig) -> Stag
             data["env"] = {}
     for field_name in (
         "read_only",
+        "enable_fs",
         "discover_apm_resources",
         "timeout",
         "thought_max_chars",
@@ -2231,6 +2257,7 @@ class FactoryConfig(BaseModel):
             mode=stage.mode,
             thought_level=stage.thought_level,
             read_only=stage.read_only,
+            enable_fs=stage.enable_fs,
             persona=stage.persona,
             skills=stage.skills,
             leading_instructions=resolved.instructions,
@@ -2507,6 +2534,7 @@ class FactoryConfig(BaseModel):
         mode: str | None = None,
         thought_level: str | None = None,
         read_only: bool | None = None,
+        enable_fs: bool | None = None,
         persona: str | None = None,
         skills: list[str] | None = None,
         timeout: int | None = None,
@@ -2540,6 +2568,7 @@ class FactoryConfig(BaseModel):
             mode=mode,
             thought_level=thought_level,
             read_only=read_only,
+            enable_fs=enable_fs,
             persona=persona,
             skills=skills,
             timeout=timeout,

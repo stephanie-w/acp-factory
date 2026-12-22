@@ -400,6 +400,73 @@ async def test_client_start_disables_elicitation(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize(
+    ("enable_fs", "expected"),
+    [(None, True), (True, True), (False, False)],
+    ids=["default", "explicit-enabled", "explicit-disabled"],
+)
+def test_create_agent_forwards_enable_fs(
+    tmp_path: Path,
+    enable_fs: bool | None,
+    expected: bool,
+) -> None:
+    """AcptermProcessSpawner defaults enable_fs to True and forwards explicit overrides."""
+    overrides: dict[str, Any] = {}
+    if enable_fs is not None:
+        overrides["enable_fs"] = enable_fs
+
+    agent = AcptermProcessSpawner().create_agent(
+        workspace=tmp_path,
+        agent_binary="opencode",
+        session_name="test-session",
+        auto_approve=True,
+        verbose=False,
+        read_only=True,
+        silent=True,
+        transcript_recorder=None,
+        permission_hooks=[],
+        **overrides,
+    )
+
+    assert agent._enable_fs is expected
+
+
+@pytest.mark.parametrize(
+    ("agent_enable_fs", "override", "expected"),
+    [
+        (True, None, True),
+        (False, None, False),
+        (True, False, False),
+        (False, True, True),
+    ],
+    ids=[
+        "default-true",
+        "configured-false",
+        "override-false",
+        "override-true",
+    ],
+)
+async def test_client_start_forwards_enable_fs(
+    tmp_path: Path,
+    agent_enable_fs: bool,
+    override: bool | None,
+    expected: bool,
+) -> None:
+    """FactoryACPClient.start forwards resolved enable_fs to spawner.create_agent."""
+    spawner = FakeACPSpawner()
+    client = FactoryACPClient(
+        tmp_path,
+        AgentConfig(name="opencode", enable_fs=agent_enable_fs),
+        silent=True,
+        spawner=spawner,
+        enable_fs=override,
+    )
+    await client.start()
+
+    assert client.enable_fs is expected
+    assert spawner.create_agent_kwargs[0]["enable_fs"] is expected
+
+
+@pytest.mark.parametrize(
     ("agent_name", "supports_additional_dirs"),
     [("opencode", True), ("kiro", False)],
     ids=["supported", "unsupported-kiro"],

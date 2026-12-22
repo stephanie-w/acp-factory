@@ -2921,3 +2921,149 @@ def test_profile_cli_wiring_for_all_commands(tmp_path: Path) -> None:
         result = runner.invoke(app, [command, "--help"])
         assert result.exit_code == 0
         assert "--profile" in result.output
+
+
+def test_enable_fs_defaults_merge_and_resolution() -> None:
+    """AC-1: enable_fs defaults, merges without mutation, and flows through overrides."""
+    assert AgentConfig().enable_fs is True
+    assert StageConfig().enable_fs is None
+
+    base = AgentConfig(enable_fs=False)
+    inherited = _merge_agent_config(base)
+    assert inherited.enable_fs is False
+    assert base.enable_fs is False
+
+    enabled = _merge_agent_config(base, enable_fs=True)
+    assert enabled.enable_fs is True
+    assert base.enable_fs is False
+
+    disabled = _merge_agent_config(AgentConfig(enable_fs=True), enable_fs=False)
+    assert disabled.enable_fs is False
+
+    inherited_stage = FactoryConfig(
+        agent=AgentConfig(enable_fs=True),
+        stages={"review": StageConfig()},
+    ).resolve_stage("review")
+    assert inherited_stage.agent.enable_fs is True
+
+    disabled_stage = FactoryConfig(
+        agent=AgentConfig(enable_fs=True),
+        stages={"review": StageConfig(enable_fs=False)},
+    ).resolve_stage("review")
+    assert disabled_stage.agent.enable_fs is False
+
+    reenabled_stage = FactoryConfig(
+        agent=AgentConfig(enable_fs=False),
+        stages={"review": StageConfig(enable_fs=True)},
+    ).resolve_stage("review")
+    assert reenabled_stage.agent.enable_fs is True
+
+    base_cfg = FactoryConfig(agent=AgentConfig(enable_fs=False))
+    assert base_cfg.with_overrides().agent.enable_fs is False
+    assert base_cfg.with_overrides(enable_fs=True).agent.enable_fs is True
+    assert base_cfg.agent.enable_fs is False
+    assert (
+        FactoryConfig(agent=AgentConfig(enable_fs=True))
+        .with_overrides(enable_fs=False)
+        .agent.enable_fs
+        is False
+    )
+
+
+@pytest.mark.parametrize("bad_value", ["maybe", ["true"], {"enabled": True}])
+def test_enable_fs_rejects_uncoercible_values(bad_value: Any) -> None:
+    """AC-1: values Pydantic cannot coerce to bool fail validation."""
+    with pytest.raises(ValidationError):
+        AgentConfig(enable_fs=bad_value)
+    with pytest.raises(ValidationError):
+        StageConfig(enable_fs=bad_value)
+
+
+def test_resolve_repo_stage_preserves_central_enable_fs(tmp_path: Path) -> None:
+    """AC-1: repo-local stage overlays cannot override central enable_fs."""
+    central_file = tmp_path / "factory.toml"
+    central_file.write_text(
+        """\
+version = "1"
+
+[stages.review]
+enable_fs = false
+""",
+        encoding="utf-8",
+    )
+    repo = tmp_path / "repo"
+    (repo / ".factory").mkdir(parents=True)
+    (repo / ".factory" / "config.toml").write_text(
+        """\
+version = "1"
+
+[stages.review]
+enable_fs = true
+""",
+        encoding="utf-8",
+    )
+
+    resolved = FactoryConfig.from_file(central_file).resolve_repo_stage(
+        "review", repo, workspace=tmp_path
+    )
+    assert resolved.agent.enable_fs is False
+
+
+def test_profile_overlays_enable_fs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """AC-2: named profiles overlay enable_fs in agent, defaults, and stages."""
+    monkeypatch.delenv("FACTORY_PROFILE", raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    workspace = tmp_path / "repo"
+    (workspace / ".factory").mkdir(parents=True)
+    (workspace / ".factory" / "config.toml").write_text(
+        """\
+version = "1"
+
+[agent]
+name = "opencode"
+enable_fs = false
+
+[stages.spec]
+enable_fs = true
+
+[stages.build]
+enable_fs = false
+
+[stages.review]
+enable_fs = false
+""",
+        encoding="utf-8",
+    )
+    _write_repo_profile(
+        workspace,
+        "fs",
+        """\
+[agent]
+enable_fs = true
+
+[stage_defaults]
+enable_fs = false
+
+[stages.build]
+enable_fs = true
+""",
+    )
+    _write_repo_profile(workspace, "inherit-fs", '[agent]\nmodel = "profile-model"\n')
+    _write_repo_profile(workspace, "bad-fs", '[agent]\nenable_fs = "maybe"\n')
+
+    cfg = FactoryConfig.discover(workspace, profile="fs")
+    assert cfg.agent.enable_fs is True
+    assert cfg.stages["spec"].enable_fs is False
+    assert cfg.stages["build"].enable_fs is True
+    assert cfg.stages["review"].enable_fs is False
+
+    inherited = FactoryConfig.discover(workspace, profile="inherit-fs")
+    assert inherited.agent.enable_fs is False
+    assert inherited.stages["spec"].enable_fs is True
+    assert inherited.stages["build"].enable_fs is False
+    assert inherited.stages["review"].enable_fs is False
+
+    with pytest.raises(ValidationError):
+        FactoryConfig.discover(workspace, profile="bad-fs")
