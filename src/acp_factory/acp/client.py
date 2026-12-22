@@ -102,6 +102,7 @@ class FactoryACPClient:
         silent: bool = False,
         read_only: bool | None = None,
         enable_fs: bool | None = None,
+        suppress_reads: bool | None = None,
         extra_env: dict[str, str] | None = None,
         strip_env: list[str] | set[str] | tuple[str, ...] | None = None,
         keep_env: list[str] | set[str] | tuple[str, ...] | None = None,
@@ -143,6 +144,9 @@ class FactoryACPClient:
         self.silent = silent
         self.read_only = agent_config.read_only if read_only is None else read_only
         self.enable_fs = agent_config.enable_fs if enable_fs is None else enable_fs
+        self.suppress_reads = (
+            agent_config.suppress_reads if suppress_reads is None else suppress_reads
+        )
         self.extra_env = extra_env
         self.strip_env = strip_env
         self.keep_env = keep_env
@@ -324,6 +328,7 @@ class FactoryACPClient:
             additional_directories=self.additional_directories or None,
             enable_elicitation=False,
             enable_fs=self.enable_fs,
+            suppress_reads=self.suppress_reads,
             stream_observer=self._compose_stream_observer(),
         )
 

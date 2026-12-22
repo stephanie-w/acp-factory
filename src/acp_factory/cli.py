@@ -243,6 +243,16 @@ def run_cmd(
             help="Run the agent in read-only mode (disables file writes).",
         ),
     ] = None,
+    suppress_reads: Annotated[
+        bool | None,
+        typer.Option(
+            "--suppress-reads/--no-suppress-reads",
+            help=(
+                "Collapse noisy file-read payloads in live terminal streaming into "
+                "compact line/size summaries."
+            ),
+        ),
+    ] = None,
     persona: Annotated[
         str | None,
         typer.Option(
@@ -408,6 +418,7 @@ def run_cmd(
             mode=mode,
             thought_level=thought_level,
             read_only=read_only,
+            suppress_reads=suppress_reads,
             persona=persona,
             skills=skill,
             timeout=timeout,
@@ -510,6 +521,16 @@ def issue_cmd(
             help="Run the ACP stage live, save output files locally, and print manual gh commands without mutating GitHub.",
         ),
     ] = None,
+    suppress_reads: Annotated[
+        bool | None,
+        typer.Option(
+            "--suppress-reads/--no-suppress-reads",
+            help=(
+                "Collapse noisy file-read payloads in live terminal streaming into "
+                "compact line/size summaries."
+            ),
+        ),
+    ] = None,
     verbose: Annotated[
         bool,
         typer.Option("--verbose", "-v", help="Log raw ACP JSON-RPC messages."),
@@ -589,6 +610,7 @@ def issue_cmd(
                 offline=offline,
                 stop_on_denial=stop_on_denial or strict_denials,
                 strict_denials=strict_denials,
+                suppress_reads=suppress_reads,
             )
         )
     except KeyboardInterrupt as exc:
@@ -684,6 +706,16 @@ def review_cmd(
             help="Run the review live, save the PR/review body locally, and print manual git/gh commands.",
         ),
     ] = None,
+    suppress_reads: Annotated[
+        bool | None,
+        typer.Option(
+            "--suppress-reads/--no-suppress-reads",
+            help=(
+                "Collapse noisy file-read payloads in live terminal streaming into "
+                "compact line/size summaries."
+            ),
+        ),
+    ] = None,
     verbose: Annotated[
         bool,
         typer.Option("--verbose", "-v", help="Log raw ACP JSON-RPC messages."),
@@ -712,6 +744,7 @@ def review_cmd(
                 display=_quiet_display(ctx),
                 verbose=verbose,
                 offline=offline,
+                suppress_reads=suppress_reads,
             )
         )
     except KeyboardInterrupt as exc:
@@ -803,6 +836,16 @@ def next_cmd(
             help="Run the ACP stage live, save output files locally, and print manual gh commands without mutating GitHub.",
         ),
     ] = None,
+    suppress_reads: Annotated[
+        bool | None,
+        typer.Option(
+            "--suppress-reads/--no-suppress-reads",
+            help=(
+                "Collapse noisy file-read payloads in live terminal streaming into "
+                "compact line/size summaries."
+            ),
+        ),
+    ] = None,
     verbose: Annotated[
         bool,
         typer.Option("--verbose", "-v", help="Log raw ACP JSON-RPC messages."),
@@ -871,6 +914,7 @@ def next_cmd(
                 dry_run=dry_run,
                 verbose=verbose,
                 display=_quiet_display(ctx),
+                suppress_reads=suppress_reads,
             )
             if not results:
                 console.print(
@@ -959,6 +1003,7 @@ def next_cmd(
                 max_cost=eff_max_cost,
                 max_turns=eff_max_turns,
                 offline=offline,
+                suppress_reads=suppress_reads,
             )
             if outcome.stage_verdict:
                 v = outcome.stage_verdict
