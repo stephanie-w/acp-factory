@@ -29,6 +29,7 @@ from typing import Any, Literal
 
 from acp.connection import StreamEvent
 from rich.console import Console
+from rich.markup import escape as escape_markup
 from rich.panel import Panel
 from rich.table import Table
 
@@ -2814,9 +2815,9 @@ def render_audit_report(report: AuditReport, *, out: Console | None = None) -> N
         notes = "\n".join(part for part in (f.detail, f.recommendation) if part)
         findings_table.add_row(
             f"[{style}]{f.status}[/{style}]",
-            f.category,
-            f.title,
-            notes,
+            escape_markup(f.category),
+            escape_markup(f.title),
+            escape_markup(notes),
         )
     c.print(findings_table)
 

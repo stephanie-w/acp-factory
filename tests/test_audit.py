@@ -2039,3 +2039,37 @@ async def test_run_live_probe_non_startup_override_text_stays_generic(
     assert finding.title == "Live probe 'guardrails' raised an error"
     assert finding.detail == diagnostic
     assert finding.recommendation == ""
+
+
+def test_render_audit_report_escapes_toml_brackets(tmp_path: Path) -> None:
+    """TOML section headers like [stages.review] survive Rich markup rendering."""
+    from io import StringIO
+
+    from rich.console import Console
+
+    from acp_factory.audit import AuditFinding
+
+    report = AuditReport(
+        workspace=str(tmp_path),
+        findings=[
+            AuditFinding(
+                category="stage:[review]",
+                status="INFO",
+                title="Use [stages.review] without [[stages.review.branches]]",
+                detail="Configure [guardrails] enabled = true.",
+                recommendation="Set [budget] max_turns and [checks.*] commands.",
+            )
+        ],
+    )
+    rendered = StringIO()
+    render_audit_report(
+        report,
+        out=Console(file=rendered, force_terminal=False, width=200),
+    )
+    output = rendered.getvalue()
+    assert "stage:[review]" in output
+    assert "[stages.review]" in output
+    assert "[[stages.review.branches]]" in output
+    assert "[guardrails]" in output
+    assert "[budget]" in output
+    assert "[checks.*]" in output
