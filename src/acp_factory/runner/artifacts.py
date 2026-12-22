@@ -191,7 +191,7 @@ def _add_usage(left: UsageTotals, right: UsageTotals) -> UsageTotals:
     )
 
 
-def _sum_check_usage(checks: Sequence[CheckResult]) -> UsageTotals:
+def sum_check_usage(checks: Sequence[CheckResult]) -> UsageTotals:
     """Sum non-null per-check usage into a fresh ``UsageTotals``."""
     total = UsageTotals()
     for check in checks:
@@ -541,7 +541,7 @@ class RunArtifactStore:
             authoritative_checks = [
                 check for attempt_checks in check_history for check in attempt_checks
             ]
-        check_usage = _sum_check_usage(authoritative_checks)
+        check_usage = sum_check_usage(authoritative_checks)
         effective_usage = _add_usage(usage or UsageTotals(), check_usage)
 
         discovered_skills = set(meta.discovered_skills)
@@ -627,7 +627,7 @@ class RunArtifactStore:
                     "usage": _usage_dict(
                         _add_usage(
                             branch.usage,
-                            _sum_check_usage(
+                            sum_check_usage(
                                 [
                                     check
                                     for attempt_checks in branch.check_history
