@@ -1551,3 +1551,44 @@ async def test_run_factory_branched_denial_surfaces_unwrapped_diagnostic(
         "Permission denied during agent turn (--stop-on-denial):"
     )
     assert not outcome.failure_reason.startswith("Branch 'review' failed:")
+
+
+@pytest.mark.parametrize(
+    ("raw_kind", "title", "name"),
+    [
+        ("read", None, None),
+        ("search", None, None),
+        ("edit", "Read File", "read_file"),
+        ("execute", "Read File", "read_file"),
+        (None, "Read File", None),
+        (None, "readFile", None),
+        (None, "search_code", None),
+        (None, "read_and_write", None),
+        (None, "viewAndEdit", None),
+        (None, "Read File", "write_file"),
+        (None, "Write File", "read_file"),
+        (None, "Read File", "read_file"),
+        (None, "list_directory", "list_dir"),
+        (None, "run_command", "bash"),
+        (None, "reader", None),
+        (None, "", ""),
+        ("", None, None),
+    ],
+)
+def test_read_only_safe_fallback_matches_acpterm(
+    raw_kind: str | None,
+    title: str | None,
+    name: str | None,
+) -> None:
+    """Local fallback stays in parity with acpterm#108's read-only classifier."""
+    import acpterm.acp_agent as acpterm_agent
+
+    from acp_factory.acp.permissions import _is_read_only_safe_fallback
+
+    upstream = getattr(acpterm_agent, "_is_read_only_safe_request", None)
+    if not callable(upstream):
+        pytest.skip("installed acpterm does not expose _is_read_only_safe_request")
+
+    assert _is_read_only_safe_fallback(raw_kind, title=title, name=name) == bool(
+        upstream(raw_kind, title=title, name=name)
+    )

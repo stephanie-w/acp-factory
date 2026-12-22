@@ -58,6 +58,10 @@ _PASSWORD_FLAG_RE = re.compile(r"(?i)(--password(?:=|\s+))([^\s'\"]+)")
 _MYSQL_PASSWORD_FLAG_RE = re.compile(
     r"(?i)\b(mysql|mariadb|mysqldump)\b([^\n]*?)\s-p([^\s'\"]+)"
 )
+# Local fallback mirroring acpterm's read-only classifier
+# (stephanie-w/acpterm#108, commit 3495809). Parity with
+# ``acpterm.acp_agent._is_read_only_safe_request`` is guarded by
+# ``tests/test_stop_on_denial.py::test_read_only_safe_fallback_matches_acpterm``.
 _READ_ONLY_SAFE_KINDS_FALLBACK: frozenset[str] = frozenset({"read", "search"})
 _READ_ONLY_LEADING_WORDS_FALLBACK: frozenset[str] = frozenset(
     {"read", "view", "list", "search", "grep", "glob", "find", "inspect"}
@@ -211,7 +215,12 @@ def _is_read_only_safe_fallback(
     title: str | None = None,
     name: str | None = None,
 ) -> bool:
-    """Classify a permission request as read/search-safe without acpterm."""
+    """Classify a permission request as read/search-safe without acpterm.
+
+    Mirrors ``acpterm.acp_agent._is_read_only_safe_request``
+    (``stephanie-w/acpterm#108``, commit ``3495809``) for environments where
+    the private upstream helper is absent.
+    """
     if raw_kind:
         return raw_kind in _READ_ONLY_SAFE_KINDS_FALLBACK
     if title and name:
