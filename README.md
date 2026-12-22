@@ -319,7 +319,7 @@ acp-factory issue 42 --max-turns 5
 
 ## Documentation & Roadmap
 
-- **[Configuration Guide (`docs/configuration.md`)](docs/configuration.md)**: Full `.factory/config.toml` reference with named profiles (`--profile` / `FACTORY_PROFILE`), `pre-commit`, secret scanning, `uv audit`, GitFlow `base_branch`, parallel vs. sequential review, and ADR-0002 agent setups.
+- **[Configuration Guide (`docs/configuration.md`)](docs/configuration.md)**: Full `.factory/config.toml` reference with named profiles (`--profile` / `FACTORY_PROFILE`), diff-scoped linting, Git-hook isolation, secret scanning, `uv audit`, GitFlow `base_branch`, parallel vs. sequential review, and ADR-0002 agent setups.
 - **[ACP Agent Guides (`docs/agents/README.md`)](docs/agents/README.md)**: Per-agent setup for `~/.acpterm/config.json` and `.factory/config.toml` (`opencode`, `copilot`, `agy`, `kiro`), capability matrix, and multi-agent stage mixing.
 - **[Workflow & Core Concepts (`docs/workflow.md`)](docs/workflow.md)**: Detailed guide to the 5-stage GitHub label state machine, Task definition, in-place Issue Body spec contract, two-tier open questions handling, and worktree lifecycle.
 - **[Model Selection & Reasoning Strategy (`docs/model-selection.md`)](docs/model-selection.md)**: Guide to choosing models across stages, cognitive postures, turn timeout prevention on builds, and cross-model skeptical verification.

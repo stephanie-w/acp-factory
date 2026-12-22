@@ -1,6 +1,6 @@
 # Configuration Guide (`.factory/config.toml`)
 
-This guide covers how `acp-factory` discovers configuration, the key sections of `.factory/config.toml`, and practical recipes for `pre-commit`, secret scanning, dependency auditing, GitFlow branches, and strict ACP agents like GitHub Copilot.
+This guide covers how `acp-factory` discovers configuration, the key sections of `.factory/config.toml`, and practical recipes for diff-scoped linting, disabling Git commit hooks, secret scanning, dependency auditing, GitFlow branches, and strict ACP agents like GitHub Copilot.
 
 ---
 
@@ -131,7 +131,7 @@ pre = [
 persona = "agents/implementer.agent.md"
 skills = ["tdd-builder"]
 prompt = "prompts/build.md"
-checks = ["pre-commit", "test"]
+checks = ["lint", "test"]
 ```
 
 Key stage fields:
@@ -240,38 +240,32 @@ A named check with `command = "..."` runs as a deterministic shell check; one wi
 | `FACTORY_STAGE` | Checks | Active stage name (`triage`, `spec`, `build`, `review`, etc.). |
 | `FACTORY_RUN_ID` | Checks | Unique identifier for the current run. |
 
-### Recipe 1: `pre-commit` on the Branch Diff
+### Recipe 1: Diff-Scoped Lint & Disabling Git Commit Hooks
 
-If your repository already maintains `.pre-commit-config.yaml` (formatting, ruff, secret scanning, YAML/TOML validation), running `pre-commit` keeps humans, CI, and the factory on one source of truth:
+Avoid running `pre-commit` hooks during factory builds: auto-fixing hooks rewrite files mid-commit, and repo-wide or `always_run` hooks can force the builder into out-of-scope edits that the `review` stage then rejects.
+
+Instead, disable client-side Git hooks for agent commits via `[stages.build.env]` (Git ≥ 2.31, POSIX — leaves `.git/hooks/` untouched for human commits) and run **check-only, diff-scoped** linters in `[checks.*]`:
 
 ```toml
 [stages.build]
-checks = ["pre-commit", "test"]
+checks = ["lint", "test"]
 
-[checks.pre-commit]
-# Scan every file touched since the base ref (not just HEAD~1, since builders can make multiple commits)
-command = "pre-commit run --from-ref \"${FACTORY_BASE_REF:-main}\" --to-ref HEAD"
-timeout = 120
+[stages.build.env]
+# Bypass pre-commit / husky / lefthook hooks on agent commits without modifying .git/hooks
+GIT_CONFIG_COUNT = "1"
+GIT_CONFIG_KEY_0 = "core.hooksPath"
+GIT_CONFIG_VALUE_0 = "/dev/null"
+
+[checks.lint]
+command = "git diff --name-only --diff-filter=ACMR \"${FACTORY_BASE_REF:-main}\" -- '*.py' | xargs -r uv run --frozen ruff check"
 
 [checks.test]
 command = "uv run --frozen pytest -m 'not slow'"
 ```
 
-**Guidelines for `pre-commit` in the factory:**
-- **Only run `pre-commit` in `build`, not `review`**: Auto-fixing hooks (`ruff-format`, `end-of-file-fixer`) modify files on disk. In `build`, that's helpful (the check fails and the builder commits the fix); in `review`, modifying files trips the clean-worktree integrity guard.
-- **Keep `pytest` separate**: Fast file-level hooks belong in `pre-commit`; keeping `[checks.test]` separate gives cleaner retry output on test failures.
-- **Offline / corporate proxies**: Ensure hook environments are cached in `~/.cache/pre-commit` or use `repo: local` hooks backed by `uv run --frozen`.
+*(If your `pyproject.toml` enables Ruff's `"S"` (`flake8-bandit`) rules, this check already covers most Bandit SAST rules at native speed. Mirror `[stages.build.env]` under `[stages.refactor-apply.env]` if you also use `flow:refactor`.)*
 
-### Recipe 2: Diff-Scoped `ruff` Lint (Without `pre-commit`)
-
-```toml
-[checks.lint]
-command = "git diff --name-only --diff-filter=ACMR \"${FACTORY_BASE_REF:-main}\" -- '*.py' | xargs -r uv run --frozen ruff check"
-```
-
-*(If your `pyproject.toml` enables Ruff's `"S"` (`flake8-bandit`) rules, this check already covers most Bandit SAST rules at native speed.)*
-
-### Recipe 3: Secret Scanning (`detect-secrets` / `gitleaks`) & Dependency Audit (`uv audit`)
+### Recipe 2: Secret Scanning (`detect-secrets` / `gitleaks`) & Dependency Audit (`uv audit`)
 
 Run deterministic security scanners as `[checks.*]` on `[stages.build]` rather than inside LLM skills — they run outside the agent's read-only sandbox, cost 0 tokens, and never mutate `pyproject.toml` or `uv.lock`:
 
@@ -294,7 +288,7 @@ timeout = 120
 
 *(For offline/air-gapped work environments where `uvx` cannot reach PyPI, add `detect-secrets` to your repo's `dev` dependencies and run `uv run --frozen detect-secrets-hook`.)*
 
-### Recipe 4: Stage Response Validators
+### Recipe 3: Stage Response Validators
 
 ```toml
 [checks.validate-triage]
@@ -340,7 +334,7 @@ See [`docs/token-economy.md`](token-economy.md) and [`docs/guardrails.md`](guard
 
 ---
 
-## 7. Complete Example: Work Repo (GitFlow `develop` + `copilot` + `pre-commit`)
+## 7. Complete Example: Work Repo (GitFlow `develop` + `copilot`)
 
 ```toml
 version = "1"
@@ -380,7 +374,12 @@ pre = ["uv sync --frozen"]
 persona = "agents/implementer.agent.md"
 skills = ["tdd-builder"]
 prompt = "prompts/build.md"
-checks = ["pre-commit", "audit", "test"]
+checks = ["lint", "audit", "test"]
+
+[stages.build.env]
+GIT_CONFIG_COUNT = "1"
+GIT_CONFIG_KEY_0 = "core.hooksPath"
+GIT_CONFIG_VALUE_0 = "/dev/null"
 
 [stages.review]
 agent = "copilot"
@@ -390,8 +389,8 @@ skills = ["code-reviewer"]
 prompt = "prompts/review.md"
 checks = ["validate-review", "security"]
 
-[checks.pre-commit]
-command = "pre-commit run --from-ref \"${FACTORY_BASE_REF:-develop}\" --to-ref HEAD"
+[checks.lint]
+command = "git diff --name-only --diff-filter=ACMR \"${FACTORY_BASE_REF:-develop}\" -- '*.py' | xargs -r uv run --frozen ruff check"
 timeout = 120
 
 [checks.audit]
