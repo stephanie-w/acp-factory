@@ -521,6 +521,11 @@ def _fake_loop_client(
             self.kwargs = kwargs
             self.session_id = "fake-session"
             self.forked = False
+            self.agent_config = kwargs.get("agent_config") or AgentConfig(
+                name="opencode"
+            )
+            self.silent = bool(kwargs.get("silent", False))
+            self.runs_dir = kwargs.get("runs_dir")
             self.tracker = type("Tracker", (), {"history": []})()
 
         async def __aenter__(self) -> FakeLoopClient:
@@ -1813,3 +1818,232 @@ async def test_branched_provider_deferral_in_branch_stops_remaining_branches(
     assert outcome.run_dir is not None
     run_meta = json.loads((outcome.run_dir / "run.json").read_text(encoding="utf-8"))
     assert run_meta["failure_kind"] == "rate_limited"
+
+
+def _startup_failing_client(
+    exc_type: type[Exception], message: str, *, fail_after: int = 0
+) -> tuple[type, list[dict[str, Any]]]:
+    calls: list[dict[str, Any]] = []
+
+    class FailingStartupClient:
+        def __init__(self, **kwargs: Any) -> None:
+            calls.append(kwargs)
+            self.session_id = f"fake-session-{len(calls)}"
+            self.forked = False
+            self.agent_config = kwargs.get("agent_config") or AgentConfig(
+                name="opencode"
+            )
+            self.silent = bool(kwargs.get("silent", False))
+            self.runs_dir = kwargs.get("runs_dir")
+            self.tracker = type("Tracker", (), {"history": []})()
+
+        async def __aenter__(self) -> FailingStartupClient:
+            if len(calls) > fail_after:
+                raise exc_type(message)
+            return self
+
+        async def __aexit__(self, *_args: object) -> bool:
+            return False
+
+        async def send_prompt(
+            self,
+            prompt: str,
+            *,
+            timeout: float | None = None,
+            budget_check: Any = None,
+        ) -> TurnResult:
+            _ = timeout, budget_check
+            summary = TurnSummary(
+                prompt=prompt,
+                response_text="done",
+                thought_text="",
+                stop_reason="end_turn",
+                duration_seconds=0.01,
+                tool_call_count=0,
+            )
+            return TurnResult(stop_reason=summary.stop_reason, summary=summary)
+
+    return FailingStartupClient, calls
+
+
+@pytest.mark.parametrize(
+    ("exc_type", "diagnostic"),
+    [
+        (
+            ValueError,
+            "Model 'gpt-5-tyop' is not recognized for agent 'copilot'. "
+            "Did you mean 'gpt-5'?",
+        ),
+        (
+            RuntimeError,
+            "Failed to set mode 'plan-typo': agent rejected mode",
+        ),
+    ],
+    ids=["unrecognized", "agent-rejected"],
+)
+async def test_run_factory_unbranched_override_startup_fails_fast(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    exc_type: type[Exception],
+    diagnostic: str,
+) -> None:
+    runs_dir = tmp_path / "runs"
+    cfg = FactoryConfig(task="do work").model_copy(update={"runs_dir": str(runs_dir)})
+    fake_client, calls = _startup_failing_client(exc_type, diagnostic)
+    monkeypatch.setattr(orchestrator, "FactoryACPClient", fake_client)
+
+    outcome = await run_factory(cfg, tmp_path, display=FactoryDisplay(quiet=True))
+
+    assert outcome.succeeded is False
+    assert outcome.exit_code == 1
+    assert outcome.attempts_used == 0
+    assert outcome.failure_reason == diagnostic
+    assert len(calls) == 1
+    assert outcome.run_dir is not None
+    run_meta = json.loads((outcome.run_dir / "run.json").read_text(encoding="utf-8"))
+    assert run_meta["succeeded"] is False
+    assert run_meta["attempts_used"] == 0
+    assert run_meta["failure_reason"] == diagnostic
+
+
+@pytest.mark.parametrize(
+    ("exc_type", "diagnostic"),
+    [
+        (
+            ValueError,
+            "Model 'gpt-5-tyop' is not recognized for agent 'copilot'. "
+            "Available models: gpt-4o, gpt-5",
+        ),
+        (
+            RuntimeError,
+            "Failed to set model 'gpt-5': agent rejected model",
+        ),
+    ],
+    ids=["unrecognized", "agent-rejected"],
+)
+async def test_run_factory_concurrent_branch_override_startup_fails_fast(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    exc_type: type[Exception],
+    diagnostic: str,
+) -> None:
+    runs_dir = tmp_path / "runs"
+    cfg = _concurrent_branch_config(
+        StageBranchConfig(name="branch-1", prompt="Review one."),
+        StageBranchConfig(name="branch-2", prompt="Review two."),
+        concurrency=2,
+    ).model_copy(update={"runs_dir": str(runs_dir)})
+    fake_client, calls = _startup_failing_client(exc_type, diagnostic, fail_after=1)
+    monkeypatch.setattr(orchestrator, "FactoryACPClient", fake_client)
+
+    outcome = await run_factory(cfg, tmp_path, display=FactoryDisplay(quiet=True))
+
+    assert outcome.succeeded is False
+    assert outcome.exit_code == 1
+    assert outcome.attempts_used == 0
+    assert diagnostic in (outcome.failure_reason or "")
+    assert len(outcome.branch_outcomes) == 2
+    assert len(calls) == 3
+    for branch in outcome.branch_outcomes:
+        assert branch.succeeded is False
+        assert branch.attempts_used == 0
+        assert branch.failure_reason == diagnostic
+    assert outcome.run_dir is not None
+    run_meta = json.loads((outcome.run_dir / "run.json").read_text(encoding="utf-8"))
+    assert run_meta["succeeded"] is False
+    assert run_meta["attempts_used"] == 0
+    assert [b["failure_reason"] for b in run_meta["branches"]] == [
+        diagnostic,
+        diagnostic,
+    ]
+
+
+async def test_run_factory_branched_prime_override_startup_fails_fast(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    runs_dir = tmp_path / "runs"
+    diagnostic = (
+        "Model 'gpt-5-tyop' is not recognized for agent 'copilot'. "
+        "Did you mean 'gpt-5'?"
+    )
+    cfg = _concurrent_branch_config(
+        StageBranchConfig(name="branch-1", prompt="Review one."),
+        concurrency=1,
+    ).model_copy(update={"runs_dir": str(runs_dir)})
+    fake_client, calls = _startup_failing_client(ValueError, diagnostic)
+    monkeypatch.setattr(orchestrator, "FactoryACPClient", fake_client)
+
+    outcome = await run_factory(cfg, tmp_path, display=FactoryDisplay(quiet=True))
+
+    assert outcome.succeeded is False
+    assert outcome.exit_code == 1
+    assert outcome.attempts_used == 0
+    assert diagnostic in (outcome.failure_reason or "")
+    assert len(calls) == 1
+    assert outcome.run_dir is not None
+    run_meta = json.loads((outcome.run_dir / "run.json").read_text(encoding="utf-8"))
+    assert run_meta["prime"]["failure_reason"] == diagnostic
+    assert run_meta["branches"] == []
+
+
+@pytest.mark.parametrize(
+    ("exc_type", "diagnostic"),
+    [
+        (
+            ValueError,
+            "Model 'bad-model' is not recognized for agent 'opencode'. "
+            "Did you mean 'good-model'?",
+        ),
+        (
+            RuntimeError,
+            "Failed to set model 'bad-model': agent rejected model",
+        ),
+    ],
+    ids=["unrecognized", "agent-rejected"],
+)
+async def test_factory_prompt_check_override_startup_stops_without_retry(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    exc_type: type[Exception],
+    diagnostic: str,
+) -> None:
+    counter = [0]
+    main_client = _fake_loop_client(usage={"total_tokens": 1}, counter=counter)
+    monkeypatch.setattr(orchestrator, "FactoryACPClient", main_client)
+
+    class FailingReviewClient:
+        def __init__(self, **_kwargs: Any) -> None:
+            pass
+
+        async def __aenter__(self) -> FailingReviewClient:
+            raise exc_type(diagnostic)
+
+        async def __aexit__(self, *_args: object) -> bool:
+            return False
+
+    monkeypatch.setattr("acp_factory.acp.client.FactoryACPClient", FailingReviewClient)
+    cfg = FactoryConfig(
+        task="build the change",
+        checks=[
+            CheckConfig(
+                name="review-check", prompt="Verify the change", agent="opencode"
+            )
+        ],
+    ).model_copy(update={"runs_dir": str(tmp_path / "runs")})
+
+    outcome = await run_factory(cfg, tmp_path, display=FactoryDisplay(quiet=True))
+
+    assert outcome.succeeded is False
+    assert outcome.exit_code == 1
+    assert outcome.attempts_used == 1
+    assert counter == [1]
+    assert outcome.failure_reason == f"Check 'review-check' stopped: {diagnostic}"
+    assert len(outcome.check_history) == 1
+    result = outcome.check_history[0][0]
+    assert result.name == "review-check"
+    assert result.check_type == "prompt"
+    assert result.status == "stop"
+    assert result.passed is False
+    assert result.exit_code == 2
+    assert diagnostic in result.raw_output
+    assert diagnostic in result.truncated_output

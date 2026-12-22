@@ -35,6 +35,7 @@ from acp_factory.audit import (
     parse_handshake_capabilities,
     render_audit_report,
     run_audit,
+    run_live_probe,
     run_stage_pre_checks,
     run_stage_shell_checks,
     validate_config_and_stages,
@@ -1902,3 +1903,129 @@ def test_cli_audit_forwards_profile_flag(tmp_path: Path) -> None:
     assert res.exit_code == 0
     assert mock_audit.call_args.kwargs["profile"] == "work-copilot"
     assert json.loads(res.stdout)["profile"] == "work-copilot"
+
+
+@pytest.mark.parametrize(
+    ("exc_type", "diagnostic", "expected_title"),
+    [
+        (
+            ValueError,
+            "Model 'gpt-5-tyop' is not recognized for agent 'copilot'. "
+            "Did you mean 'gpt-5'?",
+            "Live probe 'guardrails' failed: unrecognized model/mode override",
+        ),
+        (
+            ValueError,
+            "Mode 'plan-tyop' is not recognized for agent 'kiro'. "
+            "Available modes: default, plan",
+            "Live probe 'guardrails' failed: unrecognized model/mode override",
+        ),
+        (
+            RuntimeError,
+            "Failed to set model 'gpt-5': agent rejected model",
+            "Live probe 'guardrails' failed: agent rejected model/mode override",
+        ),
+        (
+            RuntimeError,
+            "Failed to set mode 'plan': agent rejected mode",
+            "Live probe 'guardrails' failed: agent rejected model/mode override",
+        ),
+    ],
+    ids=[
+        "unrecognized-model",
+        "unrecognized-mode",
+        "rejected-model",
+        "rejected-mode",
+    ],
+)
+async def test_run_live_probe_startup_override_error_diagnostics(
+    tmp_path: Path,
+    exc_type: type[Exception],
+    diagnostic: str,
+    expected_title: str,
+) -> None:
+    """AC-6: startup override failures get actionable titles and config advice."""
+    from io import StringIO
+
+    from rich.console import Console
+
+    class FailingStartupClient:
+        def __init__(self, **_kwargs: Any) -> None:
+            pass
+
+        async def start(self, *, load_existing: bool = False) -> None:
+            _ = load_existing
+            raise exc_type(diagnostic)
+
+        async def stop(self, *, fast: bool = False) -> None:
+            _ = fast
+
+        async def send_prompt(self, *_args: Any, **_kwargs: Any) -> Any:
+            raise AssertionError("send_prompt must not run after startup failure")
+
+    with patch("acp_factory.audit.FactoryACPClient", FailingStartupClient):
+        result = await run_live_probe(
+            tmp_path,
+            AgentConfig(name="copilot", model="gpt-5-tyop"),
+            probe_name="guardrails",
+            prompt="Smoke test",
+            read_only=True,
+        )
+
+    assert result.error == diagnostic
+    assert len(result.items) == 1
+    finding = result.items[0]
+    assert finding.category == "probe:guardrails"
+    assert finding.status == "FAIL"
+    assert finding.title == expected_title
+    assert finding.detail == diagnostic
+    assert finding.recommendation == (
+        "Update or remove the configured `model` or `mode` override "
+        "in .factory/config.toml."
+    )
+
+    rendered = StringIO()
+    render_audit_report(
+        AuditReport(workspace=str(tmp_path), probes=[result]),
+        out=Console(file=rendered, force_terminal=False, width=200),
+    )
+    output = rendered.getvalue()
+    assert expected_title in output
+    assert diagnostic in output
+    assert ".factory/config.toml" in output
+
+
+async def test_run_live_probe_non_startup_override_text_stays_generic(
+    tmp_path: Path,
+) -> None:
+    """AC-6: model/mode text from send_prompt is not misclassified as startup."""
+    diagnostic = "Failed to set model 'gpt-5': transport error"
+
+    class FailingPromptClient:
+        def __init__(self, **_kwargs: Any) -> None:
+            pass
+
+        async def start(self, *, load_existing: bool = False) -> None:
+            _ = load_existing
+
+        async def stop(self, *, fast: bool = False) -> None:
+            _ = fast
+
+        async def send_prompt(self, *_args: Any, **_kwargs: Any) -> Any:
+            raise RuntimeError(diagnostic)
+
+    with patch("acp_factory.audit.FactoryACPClient", FailingPromptClient):
+        result = await run_live_probe(
+            tmp_path,
+            AgentConfig(name="copilot"),
+            probe_name="guardrails",
+            prompt="Smoke test",
+            read_only=True,
+        )
+
+    assert result.error == diagnostic
+    assert len(result.items) == 1
+    finding = result.items[0]
+    assert finding.title == "Live probe 'guardrails' raised an error"
+    assert finding.detail == diagnostic
+    assert finding.recommendation == ""

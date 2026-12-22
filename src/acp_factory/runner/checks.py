@@ -411,24 +411,42 @@ async def run_single_check(
             "with an explicit final line:\n"
             "`VERDICT: PASS` if all criteria are satisfied, or `VERDICT: FAIL` if any criteria are not met."
         )
-        async with _FactoryACPClient(
-            workspace=cwd,
-            agent_config=review_agent_cfg,
-            config_dir=config_dir,
-            resource_dirs=effective_res_dirs,
-            discover_apm_resources=effective_discover,
-            read_only=check.read_only,
-            silent=acp_client.silent if acp_client else False,
-            deny_runs=True,
-            runs_dir=(
-                acp_client.runs_dir
-                if acp_client is not None and acp_client.runs_dir is not None
-                else resolve_runs_dir(cwd)
-            ),
-            extra_env=extra_env,
-            strip_env=strip_env,
-            keep_env=keep_env,
-        ) as reviewer_client:
+        async with contextlib.AsyncExitStack() as reviewer_stack:
+            try:
+                reviewer_client = await reviewer_stack.enter_async_context(
+                    _FactoryACPClient(
+                        workspace=cwd,
+                        agent_config=review_agent_cfg,
+                        config_dir=config_dir,
+                        resource_dirs=effective_res_dirs,
+                        discover_apm_resources=effective_discover,
+                        read_only=check.read_only,
+                        silent=acp_client.silent if acp_client else False,
+                        deny_runs=True,
+                        runs_dir=(
+                            acp_client.runs_dir
+                            if acp_client is not None
+                            and acp_client.runs_dir is not None
+                            else resolve_runs_dir(cwd)
+                        ),
+                        extra_env=extra_env,
+                        strip_env=strip_env,
+                        keep_env=keep_env,
+                    )
+                )
+            except (ValueError, RuntimeError) as exc:
+                detail = str(exc)
+                return CheckResult(
+                    name=check.name,
+                    check_type="prompt",
+                    command_or_prompt=check.prompt,
+                    exit_code=2,
+                    raw_output=detail,
+                    truncated_output=detail,
+                    duration_seconds=max(0.0, time.monotonic() - start),
+                    status="stop",
+                    passed=False,
+                )
             turn_res = await reviewer_client.send_prompt(
                 dedicated_instruction,
                 timeout=check.timeout,
