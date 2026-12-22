@@ -19,6 +19,7 @@ def resolve_stage_config(
     max_tokens: int | None = None,
     max_cost: float | None = None,
     max_turns: int | None = None,
+    suppress_reads: bool | None = None,
 ) -> FactoryConfig:
     """Resolve the effective `FactoryConfig` for one issue stage.
 
@@ -37,6 +38,7 @@ def resolve_stage_config(
         max_tokens: Optional token cap override.
         max_cost: Optional cost cap override.
         max_turns: Optional turn cap override.
+        suppress_reads: Optional live terminal read-suppression override.
 
     Returns:
         The resolved configuration for the stage.
@@ -70,6 +72,9 @@ def resolve_stage_config(
             dry_run=dry_run,
         )
         cfg.active_stage = stage
+
+    if suppress_reads is not None:
+        cfg = cfg.with_overrides(suppress_reads=suppress_reads)
 
     if max_tokens is not None or max_cost is not None or max_turns is not None:
         cfg = cfg.with_overrides(

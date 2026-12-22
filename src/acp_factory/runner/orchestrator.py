@@ -475,6 +475,11 @@ def _branch_agent_config(
             "timeout": (
                 branch.timeout if branch.timeout is not None else config.agent.timeout
             ),
+            "suppress_reads": (
+                branch.suppress_reads
+                if branch.suppress_reads is not None
+                else config.agent.suppress_reads
+            ),
             "persona": (
                 branch.persona if branch.persona is not None else config.agent.persona
             ),

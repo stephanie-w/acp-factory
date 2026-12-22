@@ -587,6 +587,73 @@ async def test_client_start_forwards_enable_fs(
 
 
 @pytest.mark.parametrize(
+    ("suppress_reads", "expected"),
+    [(None, False), (True, True), (False, False)],
+    ids=["default", "explicit-enabled", "explicit-disabled"],
+)
+def test_create_agent_forwards_suppress_reads(
+    tmp_path: Path,
+    suppress_reads: bool | None,
+    expected: bool,
+) -> None:
+    """AcptermProcessSpawner defaults suppress_reads to False and forwards overrides."""
+    overrides: dict[str, Any] = {}
+    if suppress_reads is not None:
+        overrides["suppress_reads"] = suppress_reads
+
+    agent = AcptermProcessSpawner().create_agent(
+        workspace=tmp_path,
+        agent_binary="opencode",
+        session_name="test-session",
+        auto_approve=True,
+        verbose=False,
+        read_only=True,
+        silent=True,
+        transcript_recorder=None,
+        permission_hooks=[],
+        **overrides,
+    )
+
+    assert agent._suppress_reads is expected
+
+
+@pytest.mark.parametrize(
+    ("agent_suppress_reads", "override", "expected"),
+    [
+        (False, None, False),
+        (True, None, True),
+        (True, False, False),
+        (False, True, True),
+    ],
+    ids=[
+        "default-false",
+        "configured-true",
+        "override-false",
+        "override-true",
+    ],
+)
+async def test_client_start_forwards_suppress_reads(
+    tmp_path: Path,
+    agent_suppress_reads: bool,
+    override: bool | None,
+    expected: bool,
+) -> None:
+    """FactoryACPClient.start forwards resolved suppress_reads to spawner.create_agent."""
+    spawner = FakeACPSpawner()
+    client = FactoryACPClient(
+        tmp_path,
+        AgentConfig(name="opencode", suppress_reads=agent_suppress_reads),
+        silent=True,
+        spawner=spawner,
+        suppress_reads=override,
+    )
+    await client.start()
+
+    assert client.suppress_reads is expected
+    assert spawner.create_agent_kwargs[0]["suppress_reads"] is expected
+
+
+@pytest.mark.parametrize(
     ("agent_name", "supports_additional_dirs"),
     [("opencode", True), ("kiro", False)],
     ids=["supported", "unsupported-kiro"],

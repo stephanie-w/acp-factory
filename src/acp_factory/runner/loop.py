@@ -174,6 +174,7 @@ async def run_issue_stage(
     github: IssueGitHubAdapter | None = None,
     stop_on_denial: bool = False,
     strict_denials: bool = False,
+    suppress_reads: bool | None = None,
 ) -> FactoryRunOutcome:
     """Execute the active GitHub label stage for a specific issue and transition its label.
 
@@ -379,6 +380,7 @@ async def run_issue_stage(
         max_tokens=max_tokens,
         max_cost=max_cost,
         max_turns=max_turns,
+        suppress_reads=suppress_reads,
     )
 
     # Seed cumulative budget counters from the issue's persisted factory meta so
@@ -445,6 +447,7 @@ async def run_branch_review(
     display: FactoryDisplay | None = None,
     verbose: bool = False,
     offline: bool = False,
+    suppress_reads: bool | None = None,
 ) -> FactoryRunOutcome:
     """Review a local working branch against a base branch and optionally open a standalone PR."""
     from ..config import validate_base_branch
@@ -548,6 +551,7 @@ async def run_branch_review(
             task=review_context_md,
             read_only=review_read_only,
             dry_run=effective_dry_run,
+            suppress_reads=suppress_reads,
         )
         # Branch skills must not leak onto the prime turn, while legacy
         # unbranched configs that omit skills keep their combined review skills.
@@ -577,6 +581,7 @@ async def run_branch_review(
             task=review_context_md,
             read_only=True,
             dry_run=effective_dry_run,
+            suppress_reads=suppress_reads,
         )
 
     outcome = await run_factory(
@@ -698,6 +703,7 @@ async def _advance_fleet_repo(
     verbose: bool,
     display: FactoryDisplay,
     limit: int | None = None,
+    suppress_reads: bool | None = None,
 ) -> FleetRepoResult:
     """Advance one repository: `done` cleanup first, then read-only stage prep, then one build/review step."""
     result = FleetRepoResult(repo_slug=repo_slug)
@@ -739,6 +745,7 @@ async def _advance_fleet_repo(
                 verbose=verbose,
                 base_config=config,
                 repo_slug=repo_slug,
+                suppress_reads=suppress_reads,
             )
             if outcome.exit_code == 0:
                 result.issues_processed += 1
@@ -787,6 +794,7 @@ async def _advance_fleet_repo(
                 verbose=verbose,
                 base_config=config,
                 repo_slug=repo_slug,
+                suppress_reads=suppress_reads,
             )
             if outcome.exit_code == 0:
                 result.issues_processed += 1
@@ -831,6 +839,7 @@ async def _advance_fleet_repo(
                 base_ref=base_ref,
                 base_config=config,
                 repo_slug=repo_slug,
+                suppress_reads=suppress_reads,
             )
             if outcome.exit_code == 0:
                 result.issues_processed += 1
@@ -849,6 +858,7 @@ async def run_fleet_next(
     dry_run: bool | None = None,
     verbose: bool = False,
     display: FactoryDisplay | None = None,
+    suppress_reads: bool | None = None,
 ) -> list[FleetRepoResult]:
     """Run one fleet pass across all configured repositories with per-repo error isolation."""
     config = config.with_fleet_overlay()
@@ -872,6 +882,7 @@ async def run_fleet_next(
             verbose=verbose,
             display=ui,
             limit=repo_limit,
+            suppress_reads=suppress_reads,
         )
         results.append(result)
         total_processed += result.issues_processed

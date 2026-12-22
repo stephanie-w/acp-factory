@@ -423,6 +423,11 @@ async def run_single_check(
                         discover_apm_resources=effective_discover,
                         read_only=check.read_only,
                         silent=acp_client.silent if acp_client else False,
+                        suppress_reads=(
+                            getattr(acp_client, "suppress_reads", False)
+                            if acp_client is not None
+                            else False
+                        ),
                         deny_runs=True,
                         runs_dir=(
                             acp_client.runs_dir

@@ -218,6 +218,13 @@ class AgentConfig(BaseModel):
             "at ACP initialize time"
         ),
     )
+    suppress_reads: bool = Field(
+        default=False,
+        description=(
+            "Collapse noisy file-read payloads in live terminal streaming into "
+            "compact line/size summaries"
+        ),
+    )
     persona: str | None = Field(
         default=None,
         description="Path to a persona Markdown file (or inline role persona text)",
@@ -264,6 +271,7 @@ def _merge_agent_config(
     thought_level: str | None = None,
     read_only: bool | None = None,
     enable_fs: bool | None = None,
+    suppress_reads: bool | None = None,
     persona: str | None = None,
     skills: list[str] | None = None,
     append_skills: bool = False,
@@ -286,8 +294,9 @@ def _merge_agent_config(
       and the parsed command is non-empty, derives ``name`` from the command's
       binary basename. ``None`` inherits the base value.
     - Scalars (``model``, ``mode``, ``thought_level``, ``read_only``, ``enable_fs``,
-      ``persona``, ``timeout``): non-``None`` overrides win; ``None`` inherits. A
-      non-``None`` ``thought_level`` is normalized via :func:`_validate_thought_level`.
+      ``suppress_reads``, ``persona``, ``timeout``): non-``None`` overrides win;
+      ``None`` inherits. A non-``None`` ``thought_level`` is normalized via
+      :func:`_validate_thought_level`.
     - ``skills``: a non-empty list replaces the inherited skills, or is appended
       to them (deduplicated in order) when ``append_skills`` is true. ``None`` or
       an empty list inherits the base skills.
@@ -307,6 +316,7 @@ def _merge_agent_config(
         thought_level: Optional ACP reasoning level override.
         read_only: Optional read-only flag override.
         enable_fs: Optional client filesystem capability override.
+        suppress_reads: Optional live terminal read-suppression override.
         persona: Optional persona path or inline text override.
         skills: Optional skills to replace or append.
         append_skills: Append (deduplicated) instead of replacing ``skills``.
@@ -341,6 +351,8 @@ def _merge_agent_config(
         merged.read_only = read_only
     if enable_fs is not None:
         merged.enable_fs = enable_fs
+    if suppress_reads is not None:
+        merged.suppress_reads = suppress_reads
     if persona is not None:
         merged.persona = persona
 
@@ -507,6 +519,13 @@ class StageBranchConfig(BaseModel):
     timeout: int | None = Field(
         default=None, ge=1, description="Optional branch per-turn timeout in seconds"
     )
+    suppress_reads: bool | None = Field(
+        default=None,
+        description=(
+            "Branch-specific live terminal read-suppression switch; overrides "
+            "the resolved stage agent suppress_reads"
+        ),
+    )
 
     @field_validator("title")
     @classmethod
@@ -577,6 +596,11 @@ def _resolve_branch(
         "timeout": (
             branch.timeout if branch.timeout is not None else base_agent.timeout
         ),
+        "suppress_reads": (
+            branch.suppress_reads
+            if branch.suppress_reads is not None
+            else base_agent.suppress_reads
+        ),
         "persona": (
             branch.persona if branch.persona is not None else base_agent.persona
         ),
@@ -634,6 +658,13 @@ class StageConfig(BaseModel):
         description=(
             "Stage-specific client filesystem capability switch; overrides "
             "[agent].enable_fs"
+        ),
+    )
+    suppress_reads: bool | None = Field(
+        default=None,
+        description=(
+            "Stage-specific live terminal read-suppression switch; overrides "
+            "[agent].suppress_reads"
         ),
     )
     persona: str | None = Field(
@@ -1253,6 +1284,7 @@ class AgentProfileConfig(BaseModel):
     thought_level: str | None = None
     read_only: bool | None = None
     enable_fs: bool | None = None
+    suppress_reads: bool | None = None
     persona: str | None = None
     skills: list[str] | None = None
     instructions: list[str] | None = None
@@ -1272,6 +1304,7 @@ class StageProfileConfig(BaseModel):
     thought_level: str | None = None
     read_only: bool | None = None
     enable_fs: bool | None = None
+    suppress_reads: bool | None = None
     persona: str | None = None
     skills: list[str] | None = None
     instructions: list[str] | None = None
@@ -1437,6 +1470,7 @@ def _apply_agent_profile(base: AgentConfig, overlay: AgentProfileConfig) -> Agen
     for field_name in (
         "read_only",
         "enable_fs",
+        "suppress_reads",
         "discover_apm_resources",
         "timeout",
     ):
@@ -1506,6 +1540,7 @@ def _apply_stage_profile(base: StageConfig, overlay: StageProfileConfig) -> Stag
     for field_name in (
         "read_only",
         "enable_fs",
+        "suppress_reads",
         "discover_apm_resources",
         "timeout",
         "thought_max_chars",
@@ -2258,6 +2293,7 @@ class FactoryConfig(BaseModel):
             thought_level=stage.thought_level,
             read_only=stage.read_only,
             enable_fs=stage.enable_fs,
+            suppress_reads=stage.suppress_reads,
             persona=stage.persona,
             skills=stage.skills,
             leading_instructions=resolved.instructions,
@@ -2535,6 +2571,7 @@ class FactoryConfig(BaseModel):
         thought_level: str | None = None,
         read_only: bool | None = None,
         enable_fs: bool | None = None,
+        suppress_reads: bool | None = None,
         persona: str | None = None,
         skills: list[str] | None = None,
         timeout: int | None = None,
@@ -2569,10 +2606,14 @@ class FactoryConfig(BaseModel):
             thought_level=thought_level,
             read_only=read_only,
             enable_fs=enable_fs,
+            suppress_reads=suppress_reads,
             persona=persona,
             skills=skills,
             timeout=timeout,
         )
+        if suppress_reads is not None and updated.branches:
+            for branch in updated.branches:
+                branch.suppress_reads = suppress_reads
         if setup_cmds:
             updated.setup = list(setup_cmds)
         if checks or review_prompts:

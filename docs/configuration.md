@@ -118,6 +118,7 @@ Define defaults under `[agent]` and override per stage under `[stages.<name>]` (
 name = "opencode"
 timeout = 600
 enable_fs = true
+suppress_reads = false
 
 [stages.build]
 agent = "opencode"
@@ -139,6 +140,7 @@ checks = ["lint", "test"]
 Key stage fields:
 - `read_only`: `true` for inspection stages (`triage`, `spec`, `review`, `retro`, `refactor-plan`, `refactor-review`); `false` for mutating stages (`build`, `refactor-apply`).
 - `enable_fs`: Default `true` under `[agent]`; overridable per stage under `[stages.<name>]` and in named-profile `[agent]`, `[stage_defaults]`, and `[stages.<name>]` overlays. Setting `enable_fs = false` disables the client `fs/read_text_file` and `fs/write_text_file` capabilities advertised at ACP `initialize` time.
+- `suppress_reads`: Default `false` under `[agent]`; overridable per stage under `[stages.<name>]`, per branch under `[[stages.<name>.branches]]`, and in named-profile `[agent]`, `[stage_defaults]`, and `[stages.<name>]` overlays. Setting `suppress_reads = true` collapses noisy file-read payloads in live terminal streaming into compact line/size summaries. The `--suppress-reads / --no-suppress-reads` CLI switch on `run`, `issue`, `next`, and `review` overrides configuration when passed. Persisted transcripts (`transcript.md`, `transcript.json`, `transcript.summary.json`) remain unchanged.
 - `pre`: Deterministic shell commands executed **before** the agent starts. If any `pre` command fails, the run aborts immediately with zero LLM tokens spent.
 - `checks`: Ordered list of named checks (`[checks.<name>]`) run after each agent attempt. The first failure loops back into the retry prompt.
 - `thought_level`: Optional ACP reasoning level (e.g. `"medium"`, `"high"`) applied via ACP `set_config_option` when supported by the agent.

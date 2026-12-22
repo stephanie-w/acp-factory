@@ -20,15 +20,19 @@ from acp_factory.acp.client import (
 )
 from acp_factory.config import (
     AgentConfig,
+    AgentProfileConfig,
     BudgetConfig,
     CheckConfig,
     FactoryConfig,
+    StageBranchConfig,
     StageConfig,
+    StageProfileConfig,
     _merge_agent_config,
     find_profile_file,
     resolve_profile_name,
     validate_profile_name,
 )
+from acp_factory.runner.orchestrator import _branch_agent_config
 
 
 def test_parse_yaml_config_from_goal_spec(tmp_path: Path) -> None:
@@ -3067,3 +3071,266 @@ enable_fs = true
 
     with pytest.raises(ValidationError):
         FactoryConfig.discover(workspace, profile="bad-fs")
+
+
+def test_suppress_reads_defaults_merge_and_resolution() -> None:
+    """AC-1: suppress_reads defaults, merges without mutation, and resolves precedence."""
+    assert AgentConfig().suppress_reads is False
+    assert StageConfig().suppress_reads is None
+    assert StageBranchConfig(name="r").suppress_reads is None
+
+    base = AgentConfig(suppress_reads=True)
+    inherited = _merge_agent_config(base)
+    assert inherited.suppress_reads is True
+    assert base.suppress_reads is True
+
+    overridden = _merge_agent_config(base, suppress_reads=False)
+    assert overridden.suppress_reads is False
+    assert base.suppress_reads is True
+
+    enabled = _merge_agent_config(
+        AgentConfig(suppress_reads=False), suppress_reads=True
+    )
+    assert enabled.suppress_reads is True
+
+    inherited_stage = FactoryConfig(
+        agent=AgentConfig(suppress_reads=True),
+        stages={"review": StageConfig()},
+    ).resolve_stage("review")
+    assert inherited_stage.agent.suppress_reads is True
+
+    disabled_stage = FactoryConfig(
+        agent=AgentConfig(suppress_reads=True),
+        stages={"review": StageConfig(suppress_reads=False)},
+    ).resolve_stage("review")
+    assert disabled_stage.agent.suppress_reads is False
+
+    reenabled_stage = FactoryConfig(
+        agent=AgentConfig(suppress_reads=False),
+        stages={"review": StageConfig(suppress_reads=True)},
+    ).resolve_stage("review")
+    assert reenabled_stage.agent.suppress_reads is True
+
+    branch_cfg = FactoryConfig(
+        agent=AgentConfig(suppress_reads=True),
+        stages={
+            "review": StageConfig(
+                suppress_reads=False,
+                branches=[
+                    StageBranchConfig(name="inherit"),
+                    StageBranchConfig(name="enabled", suppress_reads=True),
+                    StageBranchConfig(name="disabled", suppress_reads=False),
+                ],
+            )
+        },
+    )
+    resolved = branch_cfg.resolve_stage("review")
+    assert resolved.agent.suppress_reads is False
+    branches = {branch.name: branch for branch in resolved.branches}
+    assert branches["inherit"].suppress_reads is False
+    assert branches["enabled"].suppress_reads is True
+    assert branches["disabled"].suppress_reads is False
+    assert branch_cfg.stages["review"].branches[0].suppress_reads is None
+
+    assert _branch_agent_config(resolved, branches["inherit"]).suppress_reads is False
+    assert _branch_agent_config(resolved, branches["enabled"]).suppress_reads is True
+    assert _branch_agent_config(resolved, branches["disabled"]).suppress_reads is False
+
+
+def test_suppress_reads_with_overrides_propagates_to_branches() -> None:
+    """AC-1: with_overrides applies CLI overrides to agent and resolved branch copies."""
+    base_cfg = FactoryConfig(agent=AgentConfig(suppress_reads=False))
+    assert base_cfg.with_overrides().agent.suppress_reads is False
+    assert base_cfg.with_overrides(suppress_reads=True).agent.suppress_reads is True
+    assert base_cfg.agent.suppress_reads is False
+    assert (
+        FactoryConfig(agent=AgentConfig(suppress_reads=True))
+        .with_overrides(suppress_reads=False)
+        .agent.suppress_reads
+        is False
+    )
+
+    branched = FactoryConfig(
+        agent=AgentConfig(suppress_reads=False),
+        stages={
+            "review": StageConfig(
+                suppress_reads=False,
+                branches=[
+                    StageBranchConfig(name="inherit"),
+                    StageBranchConfig(name="enabled", suppress_reads=True),
+                ],
+            )
+        },
+    )
+    inherited = branched.with_overrides(stage="review")
+    assert inherited.agent.suppress_reads is False
+    assert [branch.suppress_reads for branch in inherited.branches] == [False, True]
+
+    forced = branched.with_overrides(stage="review", suppress_reads=True)
+    assert forced.agent.suppress_reads is True
+    assert [branch.suppress_reads for branch in forced.branches] == [True, True]
+
+    disabled = FactoryConfig(
+        agent=AgentConfig(suppress_reads=True),
+        stages={
+            "review": StageConfig(
+                suppress_reads=True,
+                branches=[StageBranchConfig(name="b", suppress_reads=True)],
+            )
+        },
+    ).with_overrides(stage="review", suppress_reads=False)
+    assert disabled.agent.suppress_reads is False
+    assert disabled.branches[0].suppress_reads is False
+    assert branched.stages["review"].branches[0].suppress_reads is None
+
+
+@pytest.mark.parametrize("bad_value", ["maybe", ["true"], {"enabled": True}])
+def test_suppress_reads_rejects_uncoercible_values(bad_value: Any) -> None:
+    """AC-1: values Pydantic cannot coerce to bool fail validation."""
+    with pytest.raises(ValidationError):
+        AgentConfig(suppress_reads=bad_value)
+    with pytest.raises(ValidationError):
+        StageConfig(suppress_reads=bad_value)
+    with pytest.raises(ValidationError):
+        StageBranchConfig(name="r", suppress_reads=bad_value)
+    with pytest.raises(ValidationError):
+        AgentProfileConfig(suppress_reads=bad_value)
+    with pytest.raises(ValidationError):
+        StageProfileConfig(suppress_reads=bad_value)
+
+
+def test_resolve_repo_stage_preserves_central_suppress_reads(tmp_path: Path) -> None:
+    """AC-2: repo-local stage overlays cannot override central suppress_reads."""
+    central_file = tmp_path / "factory.toml"
+    central_file.write_text(
+        """\
+version = "1"
+
+[stages.review]
+suppress_reads = false
+""",
+        encoding="utf-8",
+    )
+    repo = tmp_path / "repo"
+    (repo / ".factory").mkdir(parents=True)
+    (repo / ".factory" / "config.toml").write_text(
+        """\
+version = "1"
+
+[stages.review]
+suppress_reads = true
+""",
+        encoding="utf-8",
+    )
+
+    resolved = FactoryConfig.from_file(central_file).resolve_repo_stage(
+        "review", repo, workspace=tmp_path
+    )
+    assert resolved.agent.suppress_reads is False
+
+
+def test_resolve_repo_stage_repo_only_branches_inherit_suppress_reads(
+    tmp_path: Path,
+) -> None:
+    """AC-2: repo-only branches inherit resolved central suppress_reads unless explicit."""
+    central_file = tmp_path / "factory.toml"
+    central_file.write_text(
+        """\
+version = "1"
+
+[agent]
+suppress_reads = true
+
+[stages.review]
+suppress_reads = true
+""",
+        encoding="utf-8",
+    )
+    repo = tmp_path / "repo"
+    (repo / ".factory").mkdir(parents=True)
+    (repo / ".factory" / "config.toml").write_text(
+        """\
+version = "1"
+
+[stages.review]
+suppress_reads = false
+
+[[stages.review.branches]]
+name = "inherit"
+
+[[stages.review.branches]]
+name = "explicit"
+suppress_reads = false
+""",
+        encoding="utf-8",
+    )
+
+    resolved = FactoryConfig.from_file(central_file).resolve_repo_stage(
+        "review", repo, workspace=tmp_path
+    )
+    branches = {branch.name: branch for branch in resolved.branches}
+    assert resolved.agent.suppress_reads is True
+    assert branches["inherit"].suppress_reads is True
+    assert branches["explicit"].suppress_reads is False
+
+
+def test_profile_overlays_suppress_reads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """AC-2: named profiles overlay suppress_reads in agent, defaults, and stages."""
+    monkeypatch.delenv("FACTORY_PROFILE", raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    workspace = tmp_path / "repo"
+    (workspace / ".factory").mkdir(parents=True)
+    (workspace / ".factory" / "config.toml").write_text(
+        """\
+version = "1"
+
+[agent]
+name = "opencode"
+suppress_reads = false
+
+[stages.spec]
+suppress_reads = true
+
+[stages.build]
+suppress_reads = false
+
+[stages.review]
+suppress_reads = false
+""",
+        encoding="utf-8",
+    )
+    _write_repo_profile(
+        workspace,
+        "reads",
+        """\
+[agent]
+suppress_reads = true
+
+[stage_defaults]
+suppress_reads = false
+
+[stages.build]
+suppress_reads = true
+""",
+    )
+    _write_repo_profile(
+        workspace, "inherit-reads", '[agent]\nmodel = "profile-model"\n'
+    )
+    _write_repo_profile(workspace, "bad-reads", '[agent]\nsuppress_reads = "maybe"\n')
+
+    cfg = FactoryConfig.discover(workspace, profile="reads")
+    assert cfg.agent.suppress_reads is True
+    assert cfg.stages["spec"].suppress_reads is False
+    assert cfg.stages["build"].suppress_reads is True
+    assert cfg.stages["review"].suppress_reads is False
+
+    inherited = FactoryConfig.discover(workspace, profile="inherit-reads")
+    assert inherited.agent.suppress_reads is False
+    assert inherited.stages["spec"].suppress_reads is True
+    assert inherited.stages["build"].suppress_reads is False
+    assert inherited.stages["review"].suppress_reads is False
+
+    with pytest.raises(ValidationError):
+        FactoryConfig.discover(workspace, profile="bad-reads")

@@ -97,6 +97,7 @@ class ProcessSpawner(Protocol):
         additional_directories: Sequence[Path] | None = None,
         enable_elicitation: bool = False,
         enable_fs: bool = True,
+        suppress_reads: bool = False,
         stream_observer: Callable[[StreamEvent], None] | None = None,
     ) -> ACPAgent:
         """Construct the agent object that will own the spawned process."""
@@ -187,6 +188,7 @@ class AcptermProcessSpawner:
         additional_directories: Sequence[Path] | None = None,
         enable_elicitation: bool = False,
         enable_fs: bool = True,
+        suppress_reads: bool = False,
         stream_observer: Callable[[StreamEvent], None] | None = None,
     ) -> ACPAgent:
         """Construct an ``ACPAgent`` configured from factory settings."""
@@ -203,6 +205,7 @@ class AcptermProcessSpawner:
             additional_directories=additional_directories,
             enable_elicitation=enable_elicitation,
             enable_fs=enable_fs,
+            suppress_reads=suppress_reads,
             stream_observer=stream_observer,
         )
 
