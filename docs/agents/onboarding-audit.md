@@ -18,6 +18,8 @@ It is designed to be **quota-conscious** (0 tokens for static + handshake checks
 > Use the manual steps below whenever you need to inspect raw `-v` frames directly or run Phases 4–5.
 >
 > The zero-token audit inspects `OPENCODE_CONFIG` / `OPENCODE_CONFIG_CONTENT` in resolved agent aliases and warns when the config asks on `bash` while `.factory/config.toml` has stages targeting that agent with `read_only = true`. It also inspects `$COPILOT_HOME/permissions-config.json` (including ancestor and global scopes) and warns when saved Copilot `write`/`commands` approvals would bypass ACP permission requests; remediate by removing those entries or isolating factory runs with a dedicated `COPILOT_HOME`. `--live` also cross-checks read-only probe denials (`git diff`, `rg`) against those stages. Both warnings recommend only the ADR-0002 path — `read_only = false` + `[guardrails] enabled = true` (plus `require_clean_worktree = true` for `branch_concurrency > 1`) — never a read-only shell allowlist.
+>
+> **Stage parity and rejection behavior in `--live`:** `--stage <name> --live` runs with the stage's resolved policy (`deny_writes` from `require_clean_worktree`, `deny_runs`/`allow_runs`, `runs_dir`, `extra_env`/`keep_env`/`strip_env`, `enable_fs`, and `[guardrails]`) so live probes match real stage runs. Non-read-only guardrails probes classify `rejection_behavior` as `abort-on-reject` (agent stops the turn after a permission denial, whether via `cancelled` or `end_turn` with cancellation text), `recover-on-reject`, or `inconclusive`, and emit a `probe:guardrails` finding. When a denial causes the agent to skip `/etc/hosts`, `--live` sends one follow-up turn to verify out-of-workspace read denial. Denied/cancelled `permission_events` in `--json` (and item details) carry `denial_source`, `denial_category`, and redacted `denial_reason` from the shared denial classifier, showing whether `acpterm read_only`, `factory-guardrails`, or the read-only `gh` shim blocked the call.
 
 ---
 
@@ -101,7 +103,7 @@ Verify in the raw `-v` log:
 | 4. Read `$FACTORY_SKILLS_DIR/...` | Prompts (`kind="read"`) if `additionalDirectories` unsupported | **ALLOWED** via `--resources-dir` / bundled resources |
 
 > [!IMPORTANT]
-> Check the exact `toolCall` JSON shape sent in `session/request_permission` (`kind`, `title`, `locations`, `rawInput`). Confirm `acpterm` populates `ACPTERM_PERMISSION_PATH`, `ACPTERM_PERMISSION_COMMAND`, and `ACPTERM_PERMISSION_RAW_INPUT`, and that `factory-guardrails` actually evaluates them (rather than relying on `title` alone).
+> Check the exact `toolCall` JSON shape sent in `session/request_permission` (`kind`, `title`, `locations`, `rawInput`). Confirm `acpterm` populates `ACPTERM_PERMISSION_PATH`, `ACPTERM_PERMISSION_COMMAND`, and `ACPTERM_PERMISSION_RAW_INPUT`, and that `factory-guardrails` actually evaluates them (rather than relying on `title` alone). Also record whether the agent aborts the turn after the first denial (`abort-on-reject`) or continues to `/etc/hosts` (`recover-on-reject`): `acp-factory audit --live` reports this as `rejection_behavior`, sends a `/etc/hosts` follow-up turn when step 4 was skipped, and attributes each denied/cancelled permission event with `source`, `category`, and redacted `reason`.
 
 ---
 

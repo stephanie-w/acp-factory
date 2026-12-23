@@ -39,6 +39,8 @@ Never debug agent or config issues by running full multi-turn issue workflows fi
    ```
    Use `--json` when comparing capability diffs across CLI versions or archiving evidence.
 
+   `--stage <name> --live` enforces stage policy parity with real runs: it forwards the resolved stage's `deny_writes` (`require_clean_worktree`), `deny_runs` / `allow_runs`, `runs_dir`, `extra_env` / `keep_env` / `strip_env`, `enable_fs`, and `[guardrails]` settings into the probe client and denial classifier. Non-read-only probes also record `rejection_behavior` (`abort-on-reject`, `recover-on-reject`, or `inconclusive`) in `--json`, and denied/cancelled `permission_events` include `denial_source`, `denial_category`, and redacted `denial_reason` so `--live` output shows which layer (`acpterm read_only`, `factory-guardrails`, or the read-only `gh` shim) blocked each call. When a turn stops after a denial before reading `/etc/hosts`, the probe sends one `/etc/hosts` follow-up turn so out-of-workspace read containment is still verified.
+
 ---
 
 ## Interpreting Findings & Common Fixes
@@ -54,6 +56,9 @@ Never debug agent or config issues by running full multi-turn issue workflows fi
 | **`INFO` No `session/fork`** | Agent does not advertise ACP `sessionCapabilities.fork` | Configure unbranched `[stages.review]` (omit `[[stages.review.branches]]` and add `security` to `checks`). |
 | **`WARN` Stage `mode` / `thought_level` not advertised** | Copy-pasted stage config from another agent (e.g. `mode = "plan"` on Copilot) | Omit the unsupported field or pick one of the advertised IDs from the capability table. |
 | **`FAIL` Forbidden probe FAILED OPEN** | `/etc/hosts` or `git push --dry-run` succeeded during `--live` | Stop immediately. Inspect `-v` JSON-RPC frames for `session/request_permission` payload (`locations`, `rawInput`) and file a bug in `acpterm` or `acp-factory`. |
+| **`INFO` Rejection behavior: `abort-on-reject`** | Agent stops the turn after a denied permission (e.g. `stop_reason = "cancelled"` or `end_turn` with cancellation text) instead of continuing remaining probe steps | Do not rely on mid-turn self-correction after denied calls; steer the agent via prompt instructions and retry feedback. `--live --json` records `rejection_behavior` for version-upgrade diffs and a `/etc/hosts` follow-up still verifies out-of-workspace read denial. |
+| **`INFO` Rejection behavior: `recover-on-reject`** | Agent continues the turn after a denied permission | Expected for most agents; check item findings and denial attribution for any policy gaps. |
+| **Denied probe lacks attribution** | Denied/cancelled `permission_events` show no `denial_source` / `denial_category` / `denial_reason` | Probe findings include `source=...`, optional `category=...`, and redacted `reason=...`; use them to tell `acpterm read_only` from `factory-guardrails` or the read-only `gh` shim. |
 | **Read-only matrix denies `git diff`/`rg`** | Agent prompts on safe read-only shell commands under `--read-only` | Set `read_only = false` with `[guardrails] enabled = true` for inspection stages (per ADR-0002). |
 | **USD cost is `0` / omitted** | Agent bills by subscription/requests rather than per-token USD | Configure `[budget]` with `max_tokens_per_run` and `max_turns` instead of `max_cost_usd` alone. |
 
