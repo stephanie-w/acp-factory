@@ -63,6 +63,7 @@ The **recommended** setup (see [ADR-0002](../adr/0002-no-userspace-read-only-she
 ## 3. Sandbox Mode & Guardrails
 
 - **Keep `[guardrails] enabled = true` in `.factory/config.toml`.** Even if you enable Copilot's OS-level `--sandbox`, `acp-factory`'s guardrails enforce workflow and token-economy policies that an OS sandbox does not know about (`git push` blocking, run-artifact isolation outside `retro`, lockfile/cache dump blocking, `.env` / env-dump filtering, and `rg`/`fd` redirection).
+- **Set `[guardrails] nudges = false` for Copilot CLI.** Copilot aborts the entire turn on `reject_once` (`"Operation canceled by the user"`), and ACP's `RequestPermissionResponse` has no `reason` field to explain a redirect. Disabling `nudges` allows the three token-economy redirects (`grep_redirect`, `find_redirect`, `lockfile_redirect`) so harmless commands like `cat uv.lock` do not burn a retry attempt and premium request, while all security and containment guardrails (`dangerous_command`, `env_secret`, `outside_workspace`, `runs_dir`, `deny_writes`, `blocked_path`, `noisy_dir`, `custom_denied`, `missing_path`) stay enforced. `acp-factory audit --live` warns when abort-on-reject is detected with `nudges = true`.
 - **Optional `--sandbox` (defense-in-depth):** Because `acp-factory`'s guardrails operate at the ACP permission layer rather than the OS kernel layer, Copilot's `--sandbox` can be layered on top if your host supports it. Verified on Copilot CLI `1.0.125`: `--sandbox` **is honored alongside `--acp`**, and on Linux Bubblewrap (`bwrap`) requires **`slirp4netns`** (plus `iproute2`, `iptables`, `nf_conntrack`, `/dev/net/tun`, and unprivileged user/network namespaces) for sandbox networking—if `slirp4netns` is missing, sandboxed shell commands fail fast with exit code `1`. Before enabling `--sandbox` permanently, also verify on your host that:
   1. Git worktrees work inside the sandbox (`.worktrees/issue-<id>` requires write access to the main repository's `.git/worktrees/`).
   2. External `resource_dirs`, bundled skills, `runs_dir` (for `retro`), and package manager caches (`uv`) remain readable.
@@ -76,7 +77,7 @@ The **recommended** setup (see [ADR-0002](../adr/0002-no-userspace-read-only-she
 ## 4. `acp-factory` Configuration (`.factory/config.toml`)
 
 Key adaptations compared to the default `opencode` template:
-1. **Use `agent = "copilot"` with `read_only = false` and `[guardrails] enabled = true`**: set `read_only = false` across Copilot stages (including `triage`, `spec`, `refactor-plan`, `retro`, `review`, and `[checks.security]`) so safe read-only shell commands (`git diff`, `rg`) and verification probes (`pytest`/`python`/`uv`) are evaluated by `factory-guardrails` instead of being hard-denied under `--read-only` or bypassed with `--allow-tool`.
+1. **Use `agent = "copilot"` with `read_only = false` and `[guardrails] enabled = true`**: set `read_only = false` across Copilot stages (including `triage`, `spec`, `refactor-plan`, `retro`, `review`, and `[checks.security]`) so safe read-only shell commands (`git diff`, `rg`) and verification probes (`pytest`/`python`/`uv`) are evaluated by `factory-guardrails` instead of being hard-denied under `--read-only` or bypassed with `--allow-tool`. Also set `[guardrails] nudges = false` so `reject_once` redirect denials do not abort entire copilot turns.
 2. **Use unbranched `[stages.review]`:** Copilot CLI does not support ACP `session/fork` (only interactive `/fork`). Omit `[[stages.review.branches]]` and `branch_concurrency` so no prime turn is wasted, and attach `security` as a prompt check (`checks = ["validate-review", "security"]`).
 3. **Omit `opencode`/`agy`-specific fields:** Do not set `mode = "plan"`/`"build"` or non-Copilot model IDs.
 
@@ -90,6 +91,9 @@ timeout = 600
 
 [guardrails]
 enabled = true
+# Copilot aborts the whole turn on reject_once; allow redirect nudges so
+# harmless grep/find/lockfile commands do not burn retry attempts.
+nudges = false
 
 [retry]
 max_attempts = 3
@@ -203,6 +207,7 @@ max_turns = 7
 | Capability | Copilot `--acp` Behavior | Workaround / Notes |
 | :--- | :--- | :--- |
 | **`session/fork`** | Unsupported over ACP | Use unbranched `[stages.review]` + `[checks.security]` (if branches are configured, `acp-factory` falls back to fresh sessions and wastes the prime turn). |
+| **Permission `reject_once`** | Aborts the entire turn (`"Operation canceled by the user"`) with no ACP reason field | Set `[guardrails] nudges = false` so token-economy redirect nudges (`grep_redirect`, `find_redirect`, `lockfile_redirect`) are allowed while security/containment guardrails remain enforced; `audit --live` warns about `nudges = true` on `abort-on-reject` agents. |
 | **`mode` (`session/set_mode`)** | Uses ACP mode URI (`https://agentclientprotocol.com/protocol/session-modes#agent`), not `opencode`'s `plan`/`build` IDs | Omit `mode`; rely on `read_only` + `[guardrails] enabled = true` (plus optional `--sandbox`). |
 | **`thought_level`** | Supported via ACP `category == "thought_level"` | Works with `[stages.*].thought_level` (older CLI builds may need `--reasoning-effort <level>` in `~/.acpterm/config.json`). |
 | **`usage_update` cost** | Reports full token & context-window counts (`inputTokens`, `outputTokens`, `thoughtTokens`, `cachedReadTokens`, `size`) on `1.0.125+`; USD cost is `0`/omitted | Rely on `max_tokens_per_run` and `max_turns` rather than `max_cost_usd` alone. |

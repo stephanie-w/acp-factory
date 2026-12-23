@@ -1256,6 +1256,13 @@ class GuardrailsConfig(BaseModel):
         default=True,
         description="Whether workspace path containment and command guardrails are enforced",
     )
+    nudges: bool = Field(
+        default=True,
+        description=(
+            "Whether token-economy redirect nudges (grep/find/lockfile redirects) are "
+            "enforced; disable for abort-on-reject agents"
+        ),
+    )
     denied_commands: list[str] = Field(
         default_factory=list,
         description="Additional custom command substrings or regex patterns to deny",
@@ -1359,6 +1366,7 @@ class GuardrailsProfileConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     enabled: bool | None = None
+    nudges: bool | None = None
     denied_commands: list[str] | None = None
     allowed_paths: list[str] | None = None
     blocked_paths: list[str] | None = None
