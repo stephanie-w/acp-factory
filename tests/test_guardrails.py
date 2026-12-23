@@ -885,17 +885,26 @@ def test_guardrails_allows_non_dump_and_venv_commands(cmd: str) -> None:
 @pytest.mark.parametrize(
     "cmd",
     [
-        "grep -r foo src/",
+        "grep -rn foo",
+        "grep -rn foo .",
+        "grep -rn foo ./",
+        "grep -rn foo ././",
+        "grep -rn foo $PWD",
+        "grep -rn foo $PWD/",
+        "grep -rn foo ${PWD}",
+        "grep -rn foo ${PWD}/",
         "grep -R foo .",
-        "grep -rn foo src/",
-        "grep -rE 'foo|bar' src/",
-        "grep -nr foo src/",
-        "egrep -rn foo src/",
-        "fgrep -nr foo src/",
-        "grep --recursive foo src/",
+        "grep -rn foo src/ .",
+        "grep -rn -e foo .",
+        "grep -rn -e foo",
+        "grep -rn -f pats.txt",
+        "grep -rn -- foo .",
         "grep --dereference-recursive foo .",
         "grep -d recurse foo .",
+        "grep --directories recurse foo .",
         "grep --directories=recurse foo .",
+        "egrep -rn foo .",
+        "fgrep -nr foo .",
         "env -S 'grep -rn foo .'",
         "bash -c 'grep -rn foo .'",
     ],
@@ -905,6 +914,29 @@ def test_recursive_grep_blocked_when_rg_available(cmd: str) -> None:
     assert safe is False
     assert "rg" in (reason or "")
     assert is_command_safe(cmd, rg_available=False) == (True, None)
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        "grep -r foo src/",
+        "grep -rn foo src/",
+        "grep -rE 'foo|bar' src/ tests/",
+        "grep -nr foo src/",
+        "grep --recursive foo ./src",
+        "grep -rn -e foo src/",
+        "grep -rn -f patterns.txt src/",
+        "grep -rn -- -e src/",
+        "grep -rn -e foo -- src/",
+        "grep -d recurse foo src/",
+        "grep --directories=recurse foo src/",
+        "grep -rn foo src/ -n",
+        "egrep -rn foo src/",
+        "fgrep -nr foo src/",
+    ],
+)
+def test_targeted_recursive_grep_allowed(cmd: str) -> None:
+    assert is_command_safe(cmd, rg_available=True) == (True, None)
 
 
 @pytest.mark.parametrize(
@@ -996,6 +1028,31 @@ def test_broad_find_blocks_absolute_workspace_root(tmp_path: Path) -> None:
     ) == (True, None)
     assert is_command_safe(
         f"find {ws} -maxdepth 1 -name '*.py'", fd_available=True, workspace=ws
+    ) == (True, None)
+
+
+def test_recursive_grep_blocks_absolute_workspace_root(tmp_path: Path) -> None:
+    ws = tmp_path / "workspace"
+    other = tmp_path / "other"
+    ws.mkdir()
+    other.mkdir()
+    ws_src = ws / "src"
+    ws_src.mkdir()
+
+    workspace_cmd = f"grep -rn foo {ws}"
+    safe, reason = is_command_safe(workspace_cmd, rg_available=True, workspace=ws)
+    assert safe is False
+    assert "rg" in (reason or "")
+    assert is_command_safe(workspace_cmd, rg_available=False, workspace=ws) == (
+        True,
+        None,
+    )
+
+    assert is_command_safe(
+        f"grep -rn foo {ws_src}", rg_available=True, workspace=ws
+    ) == (True, None)
+    assert is_command_safe(
+        f"grep -rn foo {other}", rg_available=True, workspace=ws
     ) == (True, None)
 
 
