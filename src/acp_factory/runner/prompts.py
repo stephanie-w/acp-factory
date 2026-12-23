@@ -160,6 +160,142 @@ def _format_response_excerpt(
     )
 
 
+def _format_denied_permissions_section(
+    denied_permissions: Sequence[Mapping[str, Any]] | None,
+    *,
+    workspace: Path | None = None,
+) -> list[str]:
+    """Render deduplicated, redacted denial context shared by retry prompts."""
+    denied_items: list[tuple[str, str, str, str, str]] = []
+    seen_denied: set[tuple[str, str, str, str]] = set()
+    for entry in denied_permissions or ():
+        outcome = str(entry.get("outcome", "denied")).lower()
+        if outcome not in ("denied", "cancelled"):
+            continue
+        kind = str(entry.get("kind") or "tool")
+        title = redact_denial_text(str(entry.get("title") or "")).strip()
+        source = redact_denial_text(str(entry.get("denial_source") or "").strip())
+        category = str(entry.get("denial_category") or "").strip()
+        raw_reason = str(entry.get("denial_reason") or "").strip()
+        reason = redact_denial_text(raw_reason) if raw_reason else ""
+        if not title:
+            if not source and not reason:
+                continue
+            title = "(unnamed)"
+        if source == "factory-guardrails" and reason.startswith(
+            "[guardrails] DENIED: "
+        ):
+            reason = reason.removeprefix("[guardrails] DENIED: ").strip()
+        dedupe_key = (kind, title, source, reason)
+        if dedupe_key not in seen_denied:
+            seen_denied.add(dedupe_key)
+            denied_items.append((kind, title, source, category, reason))
+            if len(denied_items) >= 10:
+                break
+
+    if not denied_items:
+        return []
+
+    lines = [
+        "## Denied Tool Calls from Previous Attempt",
+        "The following tool call(s) were denied on the previous attempt "
+        "(which may have aborted the turn). Follow the reason/alternative for each "
+        "instead of repeating the blocked call:",
+    ]
+    for kind, title, source, _category, reason in denied_items:
+        if source and reason:
+            lines.append(f"- `{kind}`: `{title}` — denied by `{source}`: {reason}")
+        elif source:
+            lines.append(f"- `{kind}`: `{title}` — denied by `{source}`")
+        elif reason:
+            lines.append(f"- `{kind}`: `{title}` — {reason}")
+        else:
+            lines.append(f"- `{kind}`: `{title}`")
+    has_outside_workspace = any(
+        category == "outside_workspace"
+        or (
+            not source
+            and not category
+            and kind.lower() in ("read", "view", "edit", "write", "delete", "move")
+            and title.startswith("/")
+        )
+        for kind, title, source, category, _reason in denied_items
+    )
+    if workspace is not None and has_outside_workspace:
+        resolved_ws = workspace.resolve()
+        lines.append(
+            f"- Active workspace: `{resolved_ws}`. Use workspace-relative paths "
+            f"(e.g. `src/...`, `tests/...`) or `{resolved_ws}/...` for all repository files—"
+            "never copy a parent-repository path prefix from `# Active Skills`."
+        )
+    lines.append("")
+    return lines
+
+
+_DENIAL_ABORT_EXCERPT_CHARS = 240
+
+
+def _format_single_line_redacted_excerpt(text: str) -> str:
+    """Collapse whitespace and redact a short single-line response excerpt."""
+    redacted = redact_denial_text(text.strip())
+    single_line = " ".join(redacted.split())
+    if len(single_line) <= _DENIAL_ABORT_EXCERPT_CHARS:
+        return single_line
+    return single_line[: _DENIAL_ABORT_EXCERPT_CHARS - 3].rstrip() + "..."
+
+
+def build_denial_abort_retry_prompt(
+    task: str,
+    attempt: int,
+    max_attempts: int,
+    *,
+    denied_permissions: Sequence[Mapping[str, Any]] | None = None,
+    stop_reason: str | None = None,
+    captured_response: str | None = None,
+    workspace: Path | None = None,
+) -> str:
+    """Construct a concise retry prompt for a turn aborted by a denied call."""
+    status_parts = ["The previous turn ended early after a denied tool call"]
+    normalized_stop_reason = str(stop_reason or "").strip()
+    if normalized_stop_reason:
+        status_parts[0] += (
+            f" (`stop_reason`: `{redact_denial_text(normalized_stop_reason)}`)"
+        )
+    status_parts[0] += "; validation checks were skipped for the aborted turn."
+    excerpt = _format_single_line_redacted_excerpt(captured_response or "")
+    if excerpt:
+        status_parts.append(f"Captured response excerpt: `{excerpt}`")
+
+    lines = [
+        f"# Previous Turn Aborted After Permission Denial — Retry Attempt {attempt} of {max_attempts}",
+        "",
+        "## Original Task",
+        task.strip(),
+        "",
+        "## Status",
+        *status_parts,
+        "",
+    ]
+    lines.extend(
+        _format_denied_permissions_section(
+            denied_permissions,
+            workspace=workspace,
+        )
+    )
+    lines.extend(
+        [
+            "## Instructions",
+            "Continue autonomously from the current workspace state without repeating "
+            "the denied or cancelled tool call(s); use the denial reason and alternative "
+            "guidance above, or complete the task using workspace-local operations.",
+            "Remember: You are executing autonomously with no human operator in the loop. "
+            "Do NOT end your turn asking questions or proposing a strategy for approval.",
+            "",
+        ]
+    )
+    return "\n".join(lines)
+
+
 def build_retry_prompt(
     task: str,
     attempt: int,
@@ -216,65 +352,12 @@ def build_retry_prompt(
         lines.append("````")
         lines.append("")
 
-    denied_items: list[tuple[str, str, str, str, str]] = []
-    seen_denied: set[tuple[str, str, str, str]] = set()
-    for entry in denied_permissions or ():
-        outcome = str(entry.get("outcome", "denied")).lower()
-        if outcome not in ("denied", "cancelled"):
-            continue
-        kind = str(entry.get("kind") or "tool")
-        title = redact_denial_text(str(entry.get("title") or "")).strip()
-        if not title:
-            continue
-        source = str(entry.get("denial_source") or "").strip()
-        category = str(entry.get("denial_category") or "").strip()
-        raw_reason = str(entry.get("denial_reason") or "").strip()
-        reason = redact_denial_text(raw_reason) if raw_reason else ""
-        if source == "factory-guardrails" and reason.startswith(
-            "[guardrails] DENIED: "
-        ):
-            reason = reason.removeprefix("[guardrails] DENIED: ").strip()
-        dedupe_key = (kind, title, source, reason)
-        if dedupe_key not in seen_denied:
-            seen_denied.add(dedupe_key)
-            denied_items.append((kind, title, source, category, reason))
-            if len(denied_items) >= 10:
-                break
-
-    if denied_items:
-        lines.append("## Denied Tool Calls from Previous Attempt")
-        lines.append(
-            "The following tool call(s) were denied on the previous attempt "
-            "(which may have aborted the turn). Follow the reason/alternative for each "
-            "instead of repeating the blocked call:"
+    lines.extend(
+        _format_denied_permissions_section(
+            denied_permissions,
+            workspace=workspace,
         )
-        for kind, title, source, _category, reason in denied_items:
-            if source and reason:
-                lines.append(f"- `{kind}`: `{title}` — denied by `{source}`: {reason}")
-            elif source:
-                lines.append(f"- `{kind}`: `{title}` — denied by `{source}`")
-            elif reason:
-                lines.append(f"- `{kind}`: `{title}` — {reason}")
-            else:
-                lines.append(f"- `{kind}`: `{title}`")
-        has_outside_workspace = any(
-            category == "outside_workspace"
-            or (
-                not source
-                and not category
-                and kind.lower() in ("read", "view", "edit", "write", "delete", "move")
-                and title.startswith("/")
-            )
-            for kind, title, source, category, _reason in denied_items
-        )
-        if workspace is not None and has_outside_workspace:
-            resolved_ws = workspace.resolve()
-            lines.append(
-                f"- Active workspace: `{resolved_ws}`. Use workspace-relative paths "
-                f"(e.g. `src/...`, `tests/...`) or `{resolved_ws}/...` for all repository files—"
-                "never copy a parent-repository path prefix from `# Active Skills`."
-            )
-        lines.append("")
+    )
 
     lines.append("## Instructions")
     if is_response_check:

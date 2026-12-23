@@ -239,3 +239,117 @@ async def test_collect_context_commands_structured_name_and_description(
         "## Changed Python outlines\nUse these line ranges for targeted reads.\n```\nL1-4 def foo()\n```"
     )
     assert len(result) <= 500
+
+
+def test_build_denial_abort_retry_prompt_formats_attribution_and_redaction(
+    tmp_path: Path,
+) -> None:
+    """AC-5: denial-abort retry renders attributed, redacted denials without check-failure noise."""
+    secret = "ghp_" + "a" * 30
+    prompt = prompts.build_denial_abort_retry_prompt(
+        "Read the external config.",
+        attempt=2,
+        max_attempts=3,
+        denied_permissions=[
+            {
+                "kind": "read",
+                "title": "",
+                "outcome": "denied",
+                "denial_source": "factory-guardrails",
+                "denial_category": "outside_workspace",
+                "denial_reason": f"[guardrails] DENIED: path {secret} is outside workspace",
+            },
+            {
+                "kind": "execute",
+                "title": "grep -rn needle .",
+                "outcome": "denied",
+                "denial_source": "factory-guardrails",
+                "denial_category": "grep_redirect",
+                "denial_reason": "[guardrails] DENIED: use 'rg' instead",
+            },
+            {
+                "kind": "edit",
+                "title": "Write file",
+                "outcome": "denied",
+                "denial_source": "factory-guardrails",
+                "denial_reason": "No token here",
+            },
+            {"kind": "edit", "title": "", "outcome": "denied"},
+            {"kind": "edit", "title": "Write file", "outcome": "approved"},
+        ],
+        stop_reason="end_turn",
+        captured_response=f"Operation canceled by the user\n{secret}",
+        workspace=tmp_path,
+    )
+
+    assert (
+        "# Previous Turn Aborted After Permission Denial — Retry Attempt 2 of 3"
+        in prompt
+    )
+    assert "## Original Task\nRead the external config." in prompt
+    assert "`stop_reason`: `end_turn`" in prompt
+    assert "Operation canceled by the user" in prompt
+    assert (
+        "\n" not in prompt.split("Captured response excerpt:", 1)[1].split("\n", 1)[0]
+    )
+    assert secret not in prompt
+    assert "[REDACTED]" in prompt
+    assert "## Denied Tool Calls from Previous Attempt" in prompt
+    assert "`read`: `(unnamed)` — denied by `factory-guardrails`" in prompt
+    assert "path [REDACTED] is outside workspace" in prompt
+    assert (
+        "`execute`: `grep -rn needle .` — denied by `factory-guardrails`: use 'rg' instead"
+        in prompt
+    )
+    assert (
+        "`edit`: `Write file` — denied by `factory-guardrails`: No token here" in prompt
+    )
+    assert f"Active workspace: `{tmp_path.resolve()}`" in prompt
+    assert "## Instructions" in prompt
+    assert "without repeating" in prompt.lower()
+    assert "## Failing Check Details" not in prompt
+    assert "### Error Output / Trace" not in prompt
+
+
+def test_build_retry_prompt_preserves_denial_section_and_check_details(
+    tmp_path: Path,
+) -> None:
+    """AC-5: build_retry_prompt retains check failure details plus shared denial formatting."""
+    from acp_factory.runner.checks import CheckResult
+
+    result = CheckResult(
+        name="lint",
+        check_type="cmd",
+        command_or_prompt="ruff check",
+        passed=False,
+        exit_code=1,
+        raw_output="lint failed",
+        truncated_output="lint failed",
+        duration_seconds=0.1,
+    )
+    prompt = prompts.build_retry_prompt(
+        "Implement feature",
+        attempt=2,
+        max_attempts=2,
+        check_results=[result],
+        denied_permissions=[
+            {
+                "kind": "read",
+                "title": "",
+                "outcome": "denied",
+                "denial_source": "factory-guardrails",
+                "denial_category": "outside_workspace",
+                "denial_reason": "outside workspace",
+            }
+        ],
+        workspace=tmp_path,
+    )
+
+    assert "## Failing Check Details" in prompt
+    assert "### Error Output / Trace" in prompt
+    assert "## Denied Tool Calls from Previous Attempt" in prompt
+    assert (
+        "`read`: `(unnamed)` — denied by `factory-guardrails`: outside workspace"
+        in prompt
+    )
+    assert f"Active workspace: `{tmp_path.resolve()}`" in prompt

@@ -31,6 +31,9 @@ from acp_factory.runner.orchestrator import (
     _assemble_branch_results,
     _BranchExecutionResult,
     _execute_branch,
+    _extract_denied_permissions,
+    _format_denial_abort_failure_reason,
+    _is_denial_aborted_turn,
     _run_session_loop,
     _RunBudgetCoordinator,
     _SessionLoopOutcome,
@@ -2138,3 +2141,165 @@ async def test_factory_prompt_check_override_startup_redacts_diagnostic(
     assert secret not in result.raw_output
     assert secret not in result.truncated_output
     assert secret not in (outcome.failure_reason or "")
+
+
+def _turn_with_permissions(
+    permissions: list[Any],
+    *,
+    stop_reason: str = "end_turn",
+    response_text: str = "",
+) -> TurnResult:
+    summary = TurnSummary(
+        prompt="task",
+        response_text=response_text,
+        thought_text="",
+        stop_reason=stop_reason,
+        duration_seconds=0.0,
+        tool_call_count=0,
+        permissions=permissions,
+    )
+    return TurnResult(stop_reason=stop_reason, summary=summary)
+
+
+_DENIED_PERMISSION = {
+    "kind": "execute",
+    "title": "rm -rf /tmp/x",
+    "outcome": "denied",
+}
+
+
+@pytest.mark.parametrize(
+    "response_text",
+    [
+        "Operation canceled by the user",
+        "Operation cancelled by the user.",
+        "Error: Operation canceled by the user",
+        "Request cancelled",
+        "Action canceled",
+        "Tool call was canceled by the user",
+        "Canceled by the user",
+        "Aborted by user",
+        "User rejected the tool call",
+        "Permission denied",
+        "  operation   canceled by the user  ",
+    ],
+)
+def test_is_denial_aborted_turn_detects_cancellation_boilerplate(
+    response_text: str,
+) -> None:
+    """AC-1/AC-4: short standalone cancellation boilerplate after denial is an abort."""
+    turn_res = _turn_with_permissions([_DENIED_PERMISSION], response_text=response_text)
+
+    assert _is_denial_aborted_turn(turn_res, response_text, [_DENIED_PERMISSION])
+
+
+@pytest.mark.parametrize(
+    "response_text",
+    [
+        "## Summary\nOperation canceled by the user",
+        "STATUS: READY",
+        "VERDICT: PASS",
+        "Operation canceled by the user, but I completed the task.",
+        "Completed successfully",
+        "Operation canceled by the user\nSTATUS: DONE",
+        "Operation canceled by the user. " + "x" * 240,
+        "## Report\n- Fixed the bug and verified tests.",
+    ],
+)
+def test_is_denial_aborted_turn_rejects_recovered_or_structured_text(
+    response_text: str,
+) -> None:
+    """AC-4: structured reports and non-boilerplate responses continue normal checks."""
+    turn_res = _turn_with_permissions([_DENIED_PERMISSION], response_text=response_text)
+
+    assert not _is_denial_aborted_turn(turn_res, response_text, [_DENIED_PERMISSION])
+
+
+def test_is_denial_aborted_turn_boundary_cases() -> None:
+    """AC-1/AC-2/AC-4: denied-permission, cancelled, and empty-response boundaries."""
+    denied = [_DENIED_PERMISSION]
+    cancelled = _turn_with_permissions(denied, stop_reason="cancelled")
+    end_turn = _turn_with_permissions(denied, stop_reason="end_turn")
+
+    assert not _is_denial_aborted_turn(cancelled, "## Report\nEverything is fine", [])
+    assert not _is_denial_aborted_turn(end_turn, "Operation canceled by the user", [])
+    assert not _is_denial_aborted_turn(cancelled, "", [])
+    assert _is_denial_aborted_turn(cancelled, "## Report\nEverything is fine", denied)
+    assert _is_denial_aborted_turn(end_turn, "   \n\t ", denied)
+    assert _is_denial_aborted_turn(end_turn, "Operation canceled by the user", denied)
+
+
+def test_extract_denied_permissions_filters_outcomes_and_bad_entries() -> None:
+    """AC-1: extraction keeps denied/cancelled entries and ignores others."""
+    from types import SimpleNamespace
+
+    turn_res = SimpleNamespace(
+        summary=SimpleNamespace(
+            permissions=[
+                {"kind": "read", "title": "a", "outcome": "approved"},
+                {"kind": "edit", "title": "b", "outcome": "DENIED"},
+                {"kind": "execute", "title": "c", "outcome": "cancelled"},
+                "not-a-mapping",
+                {"kind": "read", "title": "d", "outcome": None},
+            ]
+        )
+    )
+
+    denied = _extract_denied_permissions(cast(TurnResult, turn_res))
+
+    assert [entry["title"] for entry in denied] == ["b", "c"]
+    assert _extract_denied_permissions(cast(TurnResult, SimpleNamespace())) == []
+
+
+def test_format_denial_abort_failure_reason_redacts_and_deduplicates() -> None:
+    """AC-3: final failure reason names abort, stop reason, and up to 3 redacted denials."""
+    secret = "ghp_" + "b" * 30
+    denials = [
+        {
+            "kind": "execute",
+            "title": f"mysql --password={secret}",
+            "outcome": "denied",
+            "denial_source": "factory-guardrails",
+            "denial_reason": f"blocked token {secret}",
+        },
+        {
+            "kind": "execute",
+            "title": f"mysql --password={secret}",
+            "outcome": "denied",
+            "denial_source": "factory-guardrails",
+            "denial_reason": f"blocked token {secret}",
+        },
+        {
+            "kind": "read",
+            "title": "",
+            "outcome": "denied",
+            "denial_source": "factory-guardrails",
+            "denial_reason": "outside workspace",
+        },
+        {
+            "kind": "edit",
+            "title": "Write one",
+            "outcome": "denied",
+            "denial_source": "factory-guardrails",
+            "denial_reason": "read-only stage",
+        },
+        {
+            "kind": "edit",
+            "title": "Write two",
+            "outcome": "denied",
+            "denial_source": "factory-guardrails",
+            "denial_reason": "read-only stage",
+        },
+    ]
+
+    reason = _format_denial_abort_failure_reason(2, "end_turn", denials)
+
+    assert "Denial-aborted turn on attempt 2" in reason
+    assert "stop_reason: end_turn" in reason
+    assert secret not in reason
+    assert "[REDACTED]" in reason
+    assert "denial_source: factory-guardrails" in reason
+    assert "denial_reason" in reason
+    assert "(unnamed)" in reason
+    assert "Write one" in reason
+    assert "Write two" not in reason

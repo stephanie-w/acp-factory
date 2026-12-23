@@ -1826,3 +1826,271 @@ async def test_run_factory_retry_prompt_includes_exact_denial_source_and_reason(
     assert "denied by `factory-guardrails`" in retry_prompt
     assert "use 'rg' instead" in retry_prompt
     assert "never copy a parent-repository path prefix" not in retry_prompt
+
+
+def _grep_denial_frames() -> list[Any]:
+    grep_tc = {
+        "toolCallId": "tc-grep",
+        "kind": "execute",
+        "title": "grep -rn needle .",
+        "rawInput": {"command": "grep -rn needle ."},
+    }
+    return [
+        _tool_call_update(grep_tc),
+        _permission_request(1, {"toolCallId": "tc-grep"}),
+        _permission_response(
+            1, {"outcome": {"outcome": "selected", "optionId": "reject-once"}}
+        ),
+    ]
+
+
+def _allow_rg_lookup(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        "acp_factory.runner.guardrails.shutil.which",
+        lambda binary: f"/usr/bin/{binary}" if binary == "rg" else None,
+    )
+
+
+class _AbortOnRejectAgent(_BlockingAgent):
+    """Emits denial frames then aborted/empty attempts before a successful retry."""
+
+    def __init__(
+        self,
+        frames: list[Any],
+        *,
+        responses: list[str],
+        stop_reasons: list[str],
+        on_success: Any,
+        seen_prompts: list[str] | None = None,
+    ) -> None:
+        super().__init__(frames, block=False)
+        self._responses = responses
+        self._stop_reasons = stop_reasons
+        self._on_success = on_success
+        self._seen_prompts = seen_prompts
+        self._turn = 0
+
+    async def send_prompt(self, prompt: str, *, resources: Any = None) -> str:
+        _ = resources
+        if self._seen_prompts is not None:
+            self._seen_prompts.append(prompt)
+        self._turn += 1
+        if self._turn <= len(self._responses):
+            if self._observer is not None:
+                for frame in self._frames:
+                    self._observer(frame)
+            response = self._responses[self._turn - 1]
+            if response:
+                self.recorder.add_message(response)
+            self.recorder.usage = {"total_tokens": 3}
+            return self._stop_reasons[self._turn - 1]
+        self._on_success()
+        self.recorder.add_message("fixed with rg")
+        self.recorder.usage = {"total_tokens": 2}
+        return "end_turn"
+
+
+def _abort_retry_config(tmp_path: Path, *, max_attempts: int = 2) -> FactoryConfig:
+    return FactoryConfig(
+        task="Find needle and update it",
+        agent=AgentConfig(name="copilot", read_only=False, timeout=5),
+        guardrails=GuardrailsConfig(enabled=True),
+        checks=[
+            CheckConfig(
+                name="flag-check",
+                cmd="test -f pass.flag",
+            )
+        ],
+        retry=RetryConfig(max_attempts=max_attempts),
+    )
+
+
+async def test_run_factory_copilot_abort_on_reject_skips_checks_and_retries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """AC-1: Copilot-style end_turn cancellation boilerplate skips checks and retries."""
+    _allow_rg_lookup(monkeypatch)
+    seen_prompts: list[str] = []
+    marker = tmp_path / "pass.flag"
+    agent = _AbortOnRejectAgent(
+        _grep_denial_frames(),
+        responses=["Operation canceled by the user"],
+        stop_reasons=["end_turn"],
+        on_success=lambda: marker.write_text("ok", encoding="utf-8"),
+        seen_prompts=seen_prompts,
+    )
+    spawner = _ObservingSpawner(agent)
+
+    outcome = await run_factory(
+        _abort_retry_config(tmp_path),
+        tmp_path,
+        spawner=cast(ProcessSpawner, spawner),
+    )
+
+    assert outcome.succeeded is True
+    assert outcome.attempts_used == 2
+    assert len(outcome.check_history) == 1
+    assert len(seen_prompts) == 2
+    retry_prompt = seen_prompts[1]
+    assert (
+        "# Previous Turn Aborted After Permission Denial — Retry Attempt 2 of 2"
+        in retry_prompt
+    )
+    assert "`stop_reason`: `end_turn`" in retry_prompt
+    assert "Operation canceled by the user" in retry_prompt
+    assert "## Denied Tool Calls from Previous Attempt" in retry_prompt
+    assert "denied by `factory-guardrails`" in retry_prompt
+    assert "use 'rg' instead" in retry_prompt
+    assert "## Failing Check Details" not in retry_prompt
+    assert "### Error Output / Trace" not in retry_prompt
+
+
+async def test_run_factory_opencode_cancelled_abort_on_reject_skips_checks_and_retries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """AC-2: OpenCode-style cancelled empty turn skips checks and retries with denial context."""
+    _allow_rg_lookup(monkeypatch)
+    seen_prompts: list[str] = []
+    marker = tmp_path / "pass.flag"
+    agent = _AbortOnRejectAgent(
+        _grep_denial_frames(),
+        responses=[""],
+        stop_reasons=["cancelled"],
+        on_success=lambda: marker.write_text("ok", encoding="utf-8"),
+        seen_prompts=seen_prompts,
+    )
+    spawner = _ObservingSpawner(agent)
+
+    outcome = await run_factory(
+        _abort_retry_config(tmp_path),
+        tmp_path,
+        spawner=cast(ProcessSpawner, spawner),
+    )
+
+    assert outcome.succeeded is True
+    assert outcome.attempts_used == 2
+    assert len(outcome.check_history) == 1
+    assert len(seen_prompts) == 2
+    retry_prompt = seen_prompts[1]
+    assert (
+        "# Previous Turn Aborted After Permission Denial — Retry Attempt 2 of 2"
+        in retry_prompt
+    )
+    assert "`stop_reason`: `cancelled`" in retry_prompt
+    assert "## Denied Tool Calls from Previous Attempt" in retry_prompt
+    assert "use 'rg' instead" in retry_prompt
+    assert "## Failing Check Details" not in retry_prompt
+
+
+async def test_run_factory_final_attempt_denial_abort_reports_failure_without_checks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """AC-3: final-attempt denial abort skips checks and reports denial-aware failure."""
+    _allow_rg_lookup(monkeypatch)
+    marker = tmp_path / "must-not-run.txt"
+    cfg = _abort_retry_config(tmp_path, max_attempts=1)
+    cfg.checks = [
+        CheckConfig(
+            name="must-not-run",
+            cmd="printf ran > must-not-run.txt",
+        )
+    ]
+    agent = _AbortOnRejectAgent(
+        _grep_denial_frames(),
+        responses=["Operation canceled by the user"],
+        stop_reasons=["end_turn"],
+        on_success=lambda: None,
+    )
+    spawner = _ObservingSpawner(agent)
+
+    outcome = await run_factory(
+        cfg,
+        tmp_path,
+        spawner=cast(ProcessSpawner, spawner),
+    )
+
+    assert outcome.succeeded is False
+    assert outcome.attempts_used == 1
+    assert outcome.check_history == []
+    assert not marker.exists()
+    reason = outcome.failure_reason or ""
+    assert "Denial-aborted turn on attempt 1" in reason
+    assert "stop_reason: end_turn" in reason
+    assert "denied by" not in reason
+    assert "factory-guardrails" in reason
+    assert "use 'rg' instead" in reason
+    assert "EMPTY_OUTPUT" not in reason
+    assert "Check '" not in reason
+
+
+async def test_run_factory_no_checks_denial_abort_retries_instead_of_succeeding(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """AC-1 assumption: unchecked stages retry denial-aborted turns instead of succeeding."""
+    _allow_rg_lookup(monkeypatch)
+    seen_prompts: list[str] = []
+    cfg = _abort_retry_config(tmp_path)
+    cfg.checks = []
+    agent = _AbortOnRejectAgent(
+        _grep_denial_frames(),
+        responses=["Operation canceled by the user"],
+        stop_reasons=["end_turn"],
+        on_success=lambda: None,
+        seen_prompts=seen_prompts,
+    )
+    spawner = _ObservingSpawner(agent)
+
+    outcome = await run_factory(
+        cfg,
+        tmp_path,
+        spawner=cast(ProcessSpawner, spawner),
+    )
+
+    assert outcome.succeeded is True
+    assert outcome.attempts_used == 2
+    assert outcome.check_history == []
+    assert len(seen_prompts) == 2
+    assert "## Denied Tool Calls from Previous Attempt" in seen_prompts[1]
+    assert "## Failing Check Details" not in seen_prompts[1]
+
+
+@pytest.mark.parametrize(
+    "response_text",
+    [
+        "Fixed the issue successfully after the denial.",
+        "## Summary\nDenied grep replaced with rg.\nSTATUS: READY",
+        "Completed work.\nVERDICT: PASS",
+    ],
+)
+async def test_run_factory_recover_on_reject_still_runs_checks(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    response_text: str,
+) -> None:
+    """AC-4: recovered turns with a denial still execute configured stage checks."""
+    _allow_rg_lookup(monkeypatch)
+    cfg = _abort_retry_config(tmp_path, max_attempts=1)
+    cfg.checks = [
+        CheckConfig(
+            name="checks-ran",
+            cmd="printf ran > checks-ran.txt",
+        )
+    ]
+    agent = _AbortOnRejectAgent(
+        _grep_denial_frames(),
+        responses=[response_text],
+        stop_reasons=["end_turn"],
+        on_success=lambda: None,
+    )
+    spawner = _ObservingSpawner(agent)
+
+    outcome = await run_factory(
+        cfg,
+        tmp_path,
+        spawner=cast(ProcessSpawner, spawner),
+    )
+
+    assert outcome.succeeded is True
+    assert outcome.attempts_used == 1
+    assert len(outcome.check_history) == 1
+    assert (tmp_path / "checks-ran.txt").read_text(encoding="utf-8") == "ran"
