@@ -5,11 +5,12 @@ from __future__ import annotations
 import re
 from collections.abc import Mapping, Sequence
 from pathlib import Path
+from typing import Any
 
+from ..acp.permissions import redact_denial_text
 from ..config import BudgetConfig, CheckConfig
 from ..task import TaskContext, extract_factory_findings
 from .checks import CheckResult
-from .redact import redact_secrets
 
 EMPTY_OUTPUT_FAILURE_REASON = "Agent produced no output (session aborted or failed)"
 
@@ -167,7 +168,7 @@ def build_retry_prompt(
     *,
     captured_response: str | None = None,
     workspace: Path | None = None,
-    denied_permissions: Sequence[Mapping[str, str]] | None = None,
+    denied_permissions: Sequence[Mapping[str, Any]] | None = None,
 ) -> str:
     """Construct a structured feedback prompt when a check fails."""
     failed_check = check_results[-1]
@@ -215,31 +216,58 @@ def build_retry_prompt(
         lines.append("````")
         lines.append("")
 
-    denied_items: list[tuple[str, str]] = []
-    seen_denied: set[tuple[str, str]] = set()
+    denied_items: list[tuple[str, str, str, str, str]] = []
+    seen_denied: set[tuple[str, str, str, str]] = set()
     for entry in denied_permissions or ():
-        if entry.get("outcome", "denied") != "denied":
+        outcome = str(entry.get("outcome", "denied")).lower()
+        if outcome not in ("denied", "cancelled"):
             continue
         kind = str(entry.get("kind") or "tool")
-        title = redact_secrets(str(entry.get("title") or "")).strip()
+        title = redact_denial_text(str(entry.get("title") or "")).strip()
         if not title:
             continue
-        key = (kind, title)
-        if key not in seen_denied:
-            seen_denied.add(key)
-            denied_items.append(key)
+        source = str(entry.get("denial_source") or "").strip()
+        category = str(entry.get("denial_category") or "").strip()
+        raw_reason = str(entry.get("denial_reason") or "").strip()
+        reason = redact_denial_text(raw_reason) if raw_reason else ""
+        if source == "factory-guardrails" and reason.startswith(
+            "[guardrails] DENIED: "
+        ):
+            reason = reason.removeprefix("[guardrails] DENIED: ").strip()
+        dedupe_key = (kind, title, source, reason)
+        if dedupe_key not in seen_denied:
+            seen_denied.add(dedupe_key)
+            denied_items.append((kind, title, source, category, reason))
             if len(denied_items) >= 10:
                 break
 
     if denied_items:
-        lines.append("## Guardrail Denials from Previous Attempt")
+        lines.append("## Denied Tool Calls from Previous Attempt")
         lines.append(
-            "The following tool call(s) were denied by `factory-guardrails` on the previous attempt "
-            "(which may have aborted the turn). Do NOT repeat them:"
+            "The following tool call(s) were denied on the previous attempt "
+            "(which may have aborted the turn). Follow the reason/alternative for each "
+            "instead of repeating the blocked call:"
         )
-        for kind, title in denied_items:
-            lines.append(f"- `{kind}`: `{title}`")
-        if workspace is not None:
+        for kind, title, source, _category, reason in denied_items:
+            if source and reason:
+                lines.append(f"- `{kind}`: `{title}` — denied by `{source}`: {reason}")
+            elif source:
+                lines.append(f"- `{kind}`: `{title}` — denied by `{source}`")
+            elif reason:
+                lines.append(f"- `{kind}`: `{title}` — {reason}")
+            else:
+                lines.append(f"- `{kind}`: `{title}`")
+        has_outside_workspace = any(
+            category == "outside_workspace"
+            or (
+                not source
+                and not category
+                and kind.lower() in ("read", "view", "edit", "write", "delete", "move")
+                and title.startswith("/")
+            )
+            for kind, title, source, category, _reason in denied_items
+        )
+        if workspace is not None and has_outside_workspace:
             resolved_ws = workspace.resolve()
             lines.append(
                 f"- Active workspace: `{resolved_ws}`. Use workspace-relative paths "

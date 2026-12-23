@@ -377,11 +377,12 @@ class FactoryACPClient:
     def _compose_stream_observer(self) -> Callable[[StreamEvent], None] | None:
         """Compose the denial observer with any caller-supplied stream observer.
 
-        With ``stop_on_denial`` disabled the caller's observer (possibly None)
-        is passed through untouched, preserving zero-overhead default behavior.
+        The observer is always installed in passive mode so permission denials
+        (including source, category, reason, and ``gh`` shim blocks) are
+        recorded in transcripts and retry prompts even when ``stop_on_denial``
+        is disabled. Guardrail evaluation only runs when a call is actually
+        denied, keeping normal-turn overhead negligible.
         """
-        if not self.stop_on_denial:
-            return self.stream_observer
         observer = PermissionDenialObserver(
             read_only=self.read_only,
             guardrails_enabled=self.guardrails.enabled,
@@ -774,6 +775,8 @@ class FactoryACPClient:
             self._persona_injected = True
 
         self.tracker.begin_turn(effective_prompt)
+        if self._denial_observer is not None:
+            self._denial_observer.clear_turn_denials()
 
         breach_reason: str | None = None
         breach_event: asyncio.Event | None = None
@@ -790,6 +793,13 @@ class FactoryACPClient:
                     denial_event.set()
 
             denial_observer.set_denial_callback(_on_denial)
+
+        def _turn_denials() -> list[PermissionEvent]:
+            return (
+                self._denial_observer.denials
+                if self._denial_observer is not None
+                else []
+            )
 
         def _on_usage(usage: dict[str, Any]) -> None:
             nonlocal breach_reason
@@ -844,14 +854,16 @@ class FactoryACPClient:
                         with contextlib.suppress(asyncio.CancelledError, Exception):
                             await prompt_task
                 finally:
-                    self.tracker.end_turn("cancelled")
+                    self.tracker.end_turn("cancelled", denied_events=_turn_denials())
                 raise
 
             if prompt_task in done:
                 await self._cancel_waiter(breach_task)
                 await self._cancel_waiter(denial_task)
                 stop_reason = prompt_task.result()
-                summary = self.tracker.end_turn(stop_reason or "end_turn")
+                summary = self.tracker.end_turn(
+                    stop_reason or "end_turn", denied_events=_turn_denials()
+                )
                 return TurnResult(
                     stop_reason=stop_reason or "end_turn",
                     summary=summary,
@@ -866,7 +878,9 @@ class FactoryACPClient:
                 stop_reason = await self._cancel_in_flight(
                     prompt_task, grace_seconds=cancel_grace_seconds
                 )
-                summary = self.tracker.end_turn(stop_reason or "cancelled")
+                summary = self.tracker.end_turn(
+                    stop_reason or "cancelled", denied_events=_turn_denials()
+                )
                 return TurnResult(
                     stop_reason=stop_reason or "cancelled",
                     summary=summary,
@@ -878,7 +892,9 @@ class FactoryACPClient:
                 stop_reason = await self._cancel_in_flight(
                     prompt_task, grace_seconds=cancel_grace_seconds
                 )
-                summary = self.tracker.end_turn(stop_reason or "cancelled")
+                summary = self.tracker.end_turn(
+                    stop_reason or "cancelled", denied_events=_turn_denials()
+                )
                 return TurnResult(
                     stop_reason=stop_reason or "cancelled",
                     summary=summary,
@@ -888,7 +904,7 @@ class FactoryACPClient:
             await self._cancel_in_flight(
                 prompt_task, grace_seconds=cancel_grace_seconds
             )
-            self.tracker.end_turn("cancelled")
+            self.tracker.end_turn("cancelled", denied_events=_turn_denials())
             raise TimeoutError(f"Timed out after {effective_timeout}s")
         finally:
             self.tracker.set_usage_callback(None)
