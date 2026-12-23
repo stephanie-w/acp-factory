@@ -4,14 +4,17 @@ from __future__ import annotations
 
 import math
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from acp.schema import Cost
 from acpterm.output import _state as acpterm_output_state
 from acpterm.transcript import TranscriptRecorder
+
+if TYPE_CHECKING:
+    from .permissions import PermissionEvent
 
 type JsonValue = (
     str | int | float | bool | list[JsonValue] | dict[str, JsonValue] | None
@@ -145,7 +148,7 @@ class TurnSummary:
     usage: dict[str, Any] | None = None
     transcript_markdown: str = ""
     tool_calls: list[dict[str, Any]] = field(default_factory=list)
-    permissions: list[dict[str, str]] = field(default_factory=list)
+    permissions: list[dict[str, Any]] = field(default_factory=list)
     thought_max_chars: int | None = None
 
     @property
@@ -336,6 +339,118 @@ class _TurnTranscriptRecorder(TranscriptRecorder):
         )
 
 
+_DENIED_PERMISSION_OUTCOMES: frozenset[str] = frozenset({"denied", "cancelled"})
+_PERMISSIONS_SLOT_TITLE = "__ACP_FACTORY_PERMISSIONS_SLOT__"
+_PERMISSIONS_SLOT_LINE = f"- ✅ **{_PERMISSIONS_SLOT_TITLE}** (slot) — approved"
+
+
+def _normalize_perm_field(value: object, *, lower: bool = False) -> str:
+    """Normalize a permission title or kind for matching recorder vs stream events."""
+    text = str(value or "").strip() or "unknown"
+    return text.lower() if lower else text
+
+
+def _merge_permission_denials(
+    recorded: Sequence[Mapping[str, Any]],
+    denied_events: Sequence[PermissionEvent],
+) -> list[dict[str, Any]]:
+    """Enrich recorded permissions with observed denial attribution and shim blocks."""
+    if not denied_events:
+        return [dict(entry) for entry in recorded]
+
+    request_denials: list[tuple[PermissionEvent, dict[str, Any]]] = []
+    shim_denials: list[dict[str, Any]] = []
+    for event in denied_events:
+        serialized = event.to_transcript_permission()
+        if event.denial_source == "gh read-only shim":
+            shim_denials.append(serialized)
+        else:
+            request_denials.append((event, serialized))
+
+    used: set[int] = set()
+    merged: list[dict[str, Any]] = []
+
+    def _find_match(entry_kind: str, entry_title: str) -> int | None:
+        for idx, (event, cand) in enumerate(request_denials):
+            if idx in used:
+                continue
+            cand_kind = _normalize_perm_field(event.kind, lower=True)
+            if cand_kind == entry_kind and (
+                _normalize_perm_field(event.title) == entry_title
+                or _normalize_perm_field(cand.get("title")) == entry_title
+            ):
+                return idx
+        for idx, (event, cand) in enumerate(request_denials):
+            if idx in used:
+                continue
+            if (
+                _normalize_perm_field(event.title) == entry_title
+                or _normalize_perm_field(cand.get("title")) == entry_title
+            ):
+                return idx
+        return None
+
+    for entry in recorded:
+        item: dict[str, Any] = dict(entry)
+        outcome = str(item.get("outcome") or "").lower()
+        if outcome in _DENIED_PERMISSION_OUTCOMES:
+            match_idx = _find_match(
+                _normalize_perm_field(item.get("kind"), lower=True),
+                _normalize_perm_field(item.get("title")),
+            )
+            if match_idx is not None:
+                used.add(match_idx)
+                _event, cand = request_denials[match_idx]
+                item["title"] = cand["title"]
+                for key in (
+                    "denial_source",
+                    "denial_category",
+                    "denial_reason",
+                    "is_nudge",
+                ):
+                    if key in cand:
+                        item[key] = cand[key]
+        merged.append(item)
+
+    for idx, (_event, cand) in enumerate(request_denials):
+        if idx not in used:
+            merged.append(cand)
+    merged.extend(shim_denials)
+    return merged
+
+
+def _format_permission_markdown_lines(
+    permissions: Sequence[Mapping[str, Any]],
+) -> list[str]:
+    """Render permission entries as Markdown bullets, including denial attribution."""
+    lines: list[str] = []
+    for perm in permissions:
+        title = str(perm.get("title") or "unknown")
+        kind = str(perm.get("kind") or "unknown")
+        outcome = str(perm.get("outcome") or "unknown")
+        icon = "✅" if outcome == "approved" else "❌"
+        base = f"- {icon} **{title}** ({kind}) — {outcome}"
+        source = perm.get("denial_source")
+        reason = perm.get("denial_reason")
+        category = perm.get("denial_category")
+        is_nudge = bool(perm.get("is_nudge"))
+        details: list[str] = []
+        if isinstance(source, str) and source:
+            tag = source
+            if isinstance(category, str) and category:
+                tag = f"{tag}/{category}"
+            if is_nudge:
+                tag = f"{tag}, nudge"
+            details.append(f"[{tag}]")
+        if isinstance(reason, str) and reason:
+            details.append(reason)
+        if details:
+            lines.append(f"{base} — {' '.join(details)}")
+        else:
+            lines.append(base)
+    return lines
+
+
 class TurnEventTracker:
     """Wraps acpterm's TranscriptRecorder to track per-turn metrics and reset state between retries."""
 
@@ -370,25 +485,58 @@ class TurnEventTracker:
         acpterm_output_state.end_stream()
         acpterm_output_state.flush_md()
 
-    def _render_transcript_markdown(self) -> str:
-        """Render markdown, applying the thought cap without mutating recorder state."""
-        if self.thought_max_chars is None:
-            return self.recorder.to_markdown()
+    def _render_transcript_markdown(
+        self, permissions: Sequence[Mapping[str, Any]] | None = None
+    ) -> str:
+        """Render markdown, applying thought cap and enriched permissions without mutating recorder state."""
+        effective_perms = (
+            list(permissions) if permissions is not None else self.recorder.permissions
+        )
+        needs_custom_perms = bool(effective_perms) and (
+            len(effective_perms) != len(self.recorder.permissions)
+            or any(
+                "denial_source" in p or "denial_reason" in p for p in effective_perms
+            )
+        )
 
         original_thoughts = self.recorder.thoughts
-        thought_text = "".join(original_thoughts).strip()
+        original_permissions = self.recorder.permissions
         try:
-            if self.thought_max_chars == 0 or not thought_text:
-                self.recorder.thoughts = []
-            else:
-                self.recorder.thoughts = [
-                    _truncate_text(thought_text, self.thought_max_chars)
+            if self.thought_max_chars is not None:
+                thought_text = "".join(original_thoughts).strip()
+                if self.thought_max_chars == 0 or not thought_text:
+                    self.recorder.thoughts = []
+                else:
+                    self.recorder.thoughts = [
+                        _truncate_text(thought_text, self.thought_max_chars)
+                    ]
+            if needs_custom_perms:
+                self.recorder.permissions = [
+                    {
+                        "title": _PERMISSIONS_SLOT_TITLE,
+                        "kind": "slot",
+                        "outcome": "approved",
+                    }
                 ]
-            return self.recorder.to_markdown()
+            rendered = self.recorder.to_markdown()
         finally:
             self.recorder.thoughts = original_thoughts
+            self.recorder.permissions = original_permissions
 
-    def end_turn(self, stop_reason: str) -> TurnSummary:
+        if not needs_custom_perms:
+            return rendered
+
+        perm_lines = "\n".join(_format_permission_markdown_lines(effective_perms))
+        if _PERMISSIONS_SLOT_LINE in rendered:
+            return rendered.replace(_PERMISSIONS_SLOT_LINE, perm_lines, 1)
+        return f"{rendered.rstrip()}\n\n## Permissions\n{perm_lines}\n"
+
+    def end_turn(
+        self,
+        stop_reason: str,
+        *,
+        denied_events: Sequence[PermissionEvent] = (),
+    ) -> TurnSummary:
         """Finalize the turn, record duration, and return a TurnSummary snapshot."""
         duration = max(0.0, time.monotonic() - self._turn_start)
         self.recorder.set_stop_reason(stop_reason)
@@ -417,6 +565,9 @@ class TurnEventTracker:
                 rec_entry["duration_seconds"] = tc["duration_seconds"]
             recorded_tools.append(rec_entry)
 
+        merged_permissions = _merge_permission_denials(
+            self.recorder.permissions, denied_events
+        )
         final_text = "".join(self.recorder.final_messages).strip()
         summary = TurnSummary(
             prompt=self.recorder.prompt,
@@ -426,10 +577,10 @@ class TurnEventTracker:
             duration_seconds=duration,
             tool_call_count=len(self.recorder.tool_calls),
             file_operations=list(self.recorder.file_operations),
-            permissions=list(self.recorder.permissions),
+            permissions=merged_permissions,
             tool_calls=recorded_tools,
             usage=dict(self.recorder.usage) if self.recorder.usage else None,
-            transcript_markdown=self._render_transcript_markdown(),
+            transcript_markdown=self._render_transcript_markdown(merged_permissions),
             thought_max_chars=self.thought_max_chars,
         )
         self.history.append(summary)

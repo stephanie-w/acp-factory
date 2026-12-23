@@ -446,10 +446,10 @@ async def test_client_does_not_cancel_on_allowed_permission(tmp_path: Path) -> N
     assert agent.cancel_calls == 0
 
 
-async def test_default_mode_installs_no_observer_and_does_not_cancel(
+async def test_default_mode_records_denial_attribution_without_cancelling(
     tmp_path: Path,
 ) -> None:
-    """Regression: stop_on_denial=False leaves streams unobserved and turns running."""
+    """Default mode observes and records denial attribution without cancelling turns."""
     agent = _BlockingAgent(_denial_frames(), block=False)
     spawner = _ObservingSpawner(agent)
     client = FactoryACPClient(
@@ -464,9 +464,18 @@ async def test_default_mode_installs_no_observer_and_does_not_cancel(
 
     result = await client.send_prompt("do work", timeout=5)
 
-    assert spawner.create_agent_kwargs[0]["stream_observer"] is None
+    assert isinstance(
+        spawner.create_agent_kwargs[0]["stream_observer"], PermissionDenialObserver
+    )
     assert result.permission_denial is None
     assert agent.cancel_calls == 0
+    assert len(result.summary.permissions) == 1
+    perm = result.summary.permissions[0]
+    assert perm["outcome"] == "denied"
+    assert perm["denial_source"] == "factory-guardrails"
+    assert "denial_reason" in perm
+    assert "## Permissions" in result.summary.transcript_markdown
+    assert "factory-guardrails" in result.summary.transcript_markdown
 
 
 async def test_stop_on_denial_composes_caller_stream_observer(
@@ -535,7 +544,7 @@ async def test_run_factory_halts_after_first_denial(tmp_path: Path) -> None:
 
 
 async def test_run_factory_default_keeps_retry_behavior(tmp_path: Path) -> None:
-    """Regression: without the flag, denial frames do not stop the run or install hooks."""
+    """Regression: without stop_on_denial, denials are recorded but do not stop the run."""
     agent = _BlockingAgent(_denial_frames(), block=False)
     spawner = _ObservingSpawner(agent)
 
@@ -548,7 +557,9 @@ async def test_run_factory_default_keeps_retry_behavior(tmp_path: Path) -> None:
     assert outcome.succeeded is True
     assert outcome.exit_code == 0
     assert outcome.permission_denial is None
-    assert spawner.create_agent_kwargs[0]["stream_observer"] is None
+    assert isinstance(
+        spawner.create_agent_kwargs[0]["stream_observer"], PermissionDenialObserver
+    )
     assert (tmp_path / "must-not-run-marker.txt").exists()
 
 
@@ -1018,6 +1029,7 @@ def test_guardrails_source_command_reason_is_redacted_in_diagnostic(
     assert "[REDACTED]" in text
     assert "denied_commands" in text
     serialized = event.to_dict()
+    assert serialized["denial_category"] == "custom_denied"
     serialized_reason = serialized["denial_reason"]
     assert isinstance(serialized_reason, str)
     assert secret not in serialized_reason
@@ -1592,3 +1604,225 @@ def test_read_only_safe_fallback_matches_acpterm(
     assert _is_read_only_safe_fallback(raw_kind, title=title, name=name) == bool(
         upstream(raw_kind, title=title, name=name)
     )
+
+
+async def test_default_mode_records_nudge_reason_in_transcript_artifacts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Default mode preserves guardrail nudge category/reason in JSON and Markdown."""
+    monkeypatch.setattr(
+        "acp_factory.runner.guardrails.shutil.which",
+        lambda binary: f"/usr/bin/{binary}" if binary == "rg" else None,
+    )
+    grep_tc = {
+        "toolCallId": "tc-grep",
+        "kind": "execute",
+        "title": "grep -rn foo src/",
+        "rawInput": {"command": "grep -rn foo src/"},
+    }
+    frames = [
+        _tool_call_update(grep_tc),
+        _permission_request(1, {"toolCallId": "tc-grep"}),
+        _permission_response(
+            1, {"outcome": {"outcome": "selected", "optionId": "reject-once"}}
+        ),
+    ]
+
+    class _RecordingAgent(_BlockingAgent):
+        async def send_prompt(self, prompt: str, *, resources: Any = None) -> str:
+            self.recorder.add_permission("git status", "execute", "approved")
+            self.recorder.add_permission("grep -rn foo src/", "execute", "denied")
+            return await super().send_prompt(prompt, resources=resources)
+
+    agent = _RecordingAgent(frames, block=False)
+    spawner = _ObservingSpawner(agent)
+    client = FactoryACPClient(
+        workspace=tmp_path,
+        agent_config=AgentConfig(name="copilot", read_only=False),
+        guardrails=GuardrailsConfig(enabled=True),
+        resource_dirs=[],
+        discover_apm_resources=False,
+        silent=True,
+        spawner=cast(ProcessSpawner, spawner),
+    )
+    await client.start()
+
+    result = await client.send_prompt("search code", timeout=5)
+
+    assert result.permission_denial is None
+    assert agent.cancel_calls == 0
+    assert len(result.summary.permissions) == 2
+    assert result.summary.permissions[0] == {
+        "title": "git status",
+        "kind": "execute",
+        "outcome": "approved",
+    }
+    denied = result.summary.permissions[1]
+    assert denied["title"] == "grep -rn foo src/"
+    assert denied["outcome"] == "denied"
+    assert denied["denial_source"] == "factory-guardrails"
+    assert denied["denial_category"] == "grep_redirect"
+    assert denied["is_nudge"] is True
+    assert "use 'rg' instead" in denied["denial_reason"]
+
+    full_json = result.summary.to_dict()
+    condensed_json = result.summary.to_condensed_dict()
+    assert full_json["permissions"][1]["denial_category"] == "grep_redirect"
+    assert condensed_json["permissions"][1]["denial_source"] == "factory-guardrails"
+    assert (
+        "factory-guardrails/grep_redirect, nudge" in result.summary.transcript_markdown
+    )
+    assert "use 'rg' instead" in result.summary.transcript_markdown
+
+
+async def test_default_mode_merges_redacted_title_and_deduped_gh_shim_and_resets_per_turn(
+    tmp_path: Path,
+) -> None:
+    """Recorded permissions merge with inline-redacted titles, append gh shim once, and reset per turn."""
+    secret = "hunter2secretpass"
+    mysql_title = f"mysql --password={secret} -e 'select 1'"
+    mysql_tc = {
+        "toolCallId": "tc-mysql",
+        "kind": "execute",
+        "title": mysql_title,
+        "rawInput": {"command": mysql_title},
+    }
+    gh_start = {
+        "toolCallId": "tc-gh",
+        "kind": "execute",
+        "title": "gh issue comment 1 --body hi",
+        "rawInput": {"command": "gh issue comment 1 --body hi"},
+    }
+    gh_fail_update = {
+        "toolCallId": "tc-gh",
+        "status": "failed",
+        "content": "[acp-factory policy] Mutating 'gh' commands are disabled for agents.",
+        "rawOutput": {"exitCode": 1},
+    }
+    turn1_frames = [
+        _tool_call_update(mysql_tc),
+        _permission_request(1, {"toolCallId": "tc-mysql"}),
+        _permission_response(
+            1, {"outcome": {"outcome": "selected", "optionId": "reject-once"}}
+        ),
+        _tool_call_update(gh_start),
+        _session_update("tool_call_update", gh_fail_update),
+        _session_update("tool_call_update", gh_fail_update),
+    ]
+
+    class _MultiTurnAgent(_BlockingAgent):
+        def __init__(self) -> None:
+            super().__init__(turn1_frames, block=False)
+            self.turn_index = 0
+
+        async def send_prompt(self, prompt: str, *, resources: Any = None) -> str:
+            self.turn_index += 1
+            if self.turn_index == 1:
+                self.recorder.add_permission(mysql_title, "execute", "denied")
+                return await super().send_prompt(prompt, resources=resources)
+            self.recorder.add_message("clean turn 2")
+            self.recorder.usage = {"total_tokens": 2}
+            return "end_turn"
+
+    agent = _MultiTurnAgent()
+    spawner = _ObservingSpawner(agent)
+    client = FactoryACPClient(
+        workspace=tmp_path,
+        agent_config=AgentConfig(name="opencode", read_only=False),
+        guardrails=GuardrailsConfig(enabled=True, denied_commands=["mysql"]),
+        resource_dirs=[],
+        discover_apm_resources=False,
+        silent=True,
+        spawner=cast(ProcessSpawner, spawner),
+    )
+    await client.start()
+
+    turn1 = await client.send_prompt("turn 1", timeout=5)
+    turn2 = await client.send_prompt("turn 2", timeout=5)
+
+    assert len(turn1.summary.permissions) == 2
+    mysql_perm, gh_perm = turn1.summary.permissions
+    assert secret not in mysql_perm["title"]
+    assert "[REDACTED]" in mysql_perm["title"]
+    assert mysql_perm["denial_source"] == "factory-guardrails"
+    assert mysql_perm["denial_category"] == "custom_denied"
+    assert secret not in mysql_perm["denial_reason"]
+    assert secret not in turn1.summary.transcript_markdown
+
+    assert gh_perm["denial_source"] == "gh read-only shim"
+    assert gh_perm["outcome"] == "denied"
+    assert "[acp-factory policy]" in gh_perm["denial_reason"]
+    assert "gh read-only shim" in turn1.summary.transcript_markdown
+
+    assert turn2.summary.permissions == []
+
+
+async def test_run_factory_retry_prompt_includes_exact_denial_source_and_reason(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Default run_factory forwards attributed denial reason to the retry prompt."""
+    monkeypatch.setattr(
+        "acp_factory.runner.guardrails.shutil.which",
+        lambda binary: f"/usr/bin/{binary}" if binary == "rg" else None,
+    )
+    grep_tc = {
+        "toolCallId": "tc-grep",
+        "kind": "execute",
+        "title": "grep -rn needle .",
+        "rawInput": {"command": "grep -rn needle ."},
+    }
+    grep_frames = [
+        _tool_call_update(grep_tc),
+        _permission_request(1, {"toolCallId": "tc-grep"}),
+        _permission_response(
+            1, {"outcome": {"outcome": "selected", "optionId": "reject-once"}}
+        ),
+    ]
+    seen_prompts: list[str] = []
+    marker = tmp_path / "pass.flag"
+
+    class _RetryAgent(_BlockingAgent):
+        def __init__(self) -> None:
+            super().__init__(grep_frames, block=False)
+            self.attempt = 0
+
+        async def send_prompt(self, prompt: str, *, resources: Any = None) -> str:
+            seen_prompts.append(prompt)
+            self.attempt += 1
+            if self.attempt == 1:
+                self.recorder.add_permission("grep -rn needle .", "execute", "denied")
+                return await super().send_prompt(prompt, resources=resources)
+            marker.write_text("ok", encoding="utf-8")
+            self.recorder.add_message("fixed with rg")
+            self.recorder.usage = {"total_tokens": 4}
+            return "end_turn"
+
+    agent = _RetryAgent()
+    spawner = _ObservingSpawner(agent)
+    cfg = FactoryConfig(
+        task="Find needle",
+        agent=AgentConfig(name="copilot", read_only=False, timeout=5),
+        guardrails=GuardrailsConfig(enabled=True),
+        checks=[
+            CheckConfig(
+                name="flag-check",
+                cmd="test -f pass.flag",
+            )
+        ],
+        retry=RetryConfig(max_attempts=2),
+    )
+
+    outcome = await run_factory(
+        cfg,
+        tmp_path,
+        spawner=cast(ProcessSpawner, spawner),
+    )
+
+    assert outcome.succeeded is True
+    assert outcome.attempts_used == 2
+    assert len(seen_prompts) == 2
+    retry_prompt = seen_prompts[1]
+    assert "## Denied Tool Calls from Previous Attempt" in retry_prompt
+    assert "denied by `factory-guardrails`" in retry_prompt
+    assert "use 'rg' instead" in retry_prompt
+    assert "never copy a parent-repository path prefix" not in retry_prompt

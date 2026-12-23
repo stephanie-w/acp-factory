@@ -139,6 +139,8 @@ class PermissionEvent:
         }
         if self.denial_source is not None:
             data["denial_source"] = self.denial_source
+            if self.denial_category is not None:
+                data["denial_category"] = self.denial_category
             data["denial_reason"] = (
                 _redact_inline_secrets(redact_secrets(self.denial_reason))
                 if self.denial_reason
@@ -146,6 +148,30 @@ class PermissionEvent:
             )
             data["is_nudge"] = self.is_nudge
         return data
+
+    def to_transcript_permission(self) -> dict[str, Any]:
+        """Serialize this event as a compact, redacted transcript permission entry."""
+        from ..runner.redact import redact_secrets
+
+        entry: dict[str, Any] = {
+            "title": _redact_inline_secrets(redact_secrets(self.title)),
+            "kind": self.kind or "unknown",
+            "outcome": self.outcome,
+        }
+        if self.denial_source is not None:
+            entry["denial_source"] = self.denial_source
+            if self.denial_category is not None:
+                entry["denial_category"] = self.denial_category
+            if self.denial_reason:
+                entry["denial_reason"] = _redact_inline_secrets(
+                    redact_secrets(self.denial_reason)
+                )
+            entry["is_nudge"] = self.is_nudge
+        elif self.denial_reason:
+            entry["denial_reason"] = _redact_inline_secrets(
+                redact_secrets(self.denial_reason)
+            )
+        return entry
 
 
 @dataclass
@@ -336,6 +362,18 @@ class PermissionDenialObserver:
         self._tool_calls: dict[str, _ToolCallMetadata] = {}
         self._callback: Callable[[PermissionEvent], None] | None = None
         self._notified = False
+        self._denials: list[PermissionEvent] = []
+        self._seen_gh_denials: set[str] = set()
+
+    @property
+    def denials(self) -> list[PermissionEvent]:
+        """Return a snapshot of all denials observed during the current turn."""
+        return list(self._denials)
+
+    def clear_turn_denials(self) -> None:
+        """Reset per-turn denial tracking before dispatching a new prompt."""
+        self._denials.clear()
+        self._seen_gh_denials.clear()
 
     def set_denial_callback(
         self, callback: Callable[[PermissionEvent], None] | None
@@ -415,6 +453,7 @@ class PermissionDenialObserver:
         event.outcome, event.option_id = classify_permission_response(msg, option_kinds)
         if event.outcome in _DENIED_OUTCOMES:
             self._classify_denial(event)
+            self._denials.append(event)
             self._handle_denial(event)
 
     def _classify_denial(self, event: PermissionEvent) -> None:
@@ -514,20 +553,22 @@ class PermissionDenialObserver:
             update.get("rawOutput")
         )
         if policy_line is not None:
-            self._notify(
-                PermissionEvent(
-                    request_id=None,
-                    tool_call_id=tool_call_id,
-                    kind=cached.kind or "execute",
-                    title=cached.title or "gh",
-                    locations=list(cached.locations),
-                    raw_input=dict(cached.raw_input),
-                    outcome="denied",
-                    denial_source="gh read-only shim",
-                    denial_reason=policy_line,
-                    is_nudge=False,
-                )
+            gh_event = PermissionEvent(
+                request_id=None,
+                tool_call_id=tool_call_id,
+                kind=cached.kind or "execute",
+                title=cached.title or "gh",
+                locations=list(cached.locations),
+                raw_input=dict(cached.raw_input),
+                outcome="denied",
+                denial_source="gh read-only shim",
+                denial_reason=policy_line,
+                is_nudge=False,
             )
+            if tool_call_id not in self._seen_gh_denials:
+                self._seen_gh_denials.add(tool_call_id)
+                self._denials.append(gh_event)
+            self._notify(gh_event)
 
     def _notify(self, event: PermissionEvent) -> None:
         callback = self._callback
@@ -632,6 +673,13 @@ def _redact_inline_secrets(text: str) -> str:
     return _MYSQL_PASSWORD_FLAG_RE.sub(
         lambda match: f"{match.group(1)}{match.group(2)} -p{_REDACTED}", text
     )
+
+
+def redact_denial_text(text: str) -> str:
+    """Mask both token-denylist and inline credential patterns in denial text."""
+    from ..runner.redact import redact_secrets
+
+    return _redact_inline_secrets(redact_secrets(text))
 
 
 def _redact_diagnostic_raw_input(value: object) -> object:

@@ -651,7 +651,7 @@ def test_build_retry_prompt_for_response_file_check() -> None:
     assert "### Summary\nI looked at the repo.\nSTATUS: OK" in prompt
     assert "Do NOT inspect orchestrator/runner code" in prompt
     assert "apply all changes directly to the workspace" not in prompt
-    assert "Guardrail Denials from Previous Attempt" not in prompt
+    assert "Denied Tool Calls from Previous Attempt" not in prompt
 
 
 def test_build_retry_prompt_includes_prior_guardrail_denials_and_workspace(
@@ -685,11 +685,17 @@ def test_build_retry_prompt_includes_prior_guardrail_denials_and_workspace(
                 "kind": "read",
                 "title": "/parent/repo/src/acp_factory/ui/display.py",
                 "outcome": "denied",
+                "denial_source": "factory-guardrails",
+                "denial_category": "outside_workspace",
+                "denial_reason": "[guardrails] DENIED: Target path '/parent/repo/src/acp_factory/ui/display.py' escapes workspace",
             },
             {
                 "kind": "read",
                 "title": "/parent/repo/src/acp_factory/ui/display.py",
                 "outcome": "denied",
+                "denial_source": "factory-guardrails",
+                "denial_category": "outside_workspace",
+                "denial_reason": "[guardrails] DENIED: Target path '/parent/repo/src/acp_factory/ui/display.py' escapes workspace",
             },
             {
                 "kind": "execute",
@@ -698,11 +704,81 @@ def test_build_retry_prompt_includes_prior_guardrail_denials_and_workspace(
             },
         ],
     )
-    assert "## Guardrail Denials from Previous Attempt" in prompt
-    assert prompt.count("/parent/repo/src/acp_factory/ui/display.py") == 1
+    assert "## Denied Tool Calls from Previous Attempt" in prompt
+    assert (
+        "- `read`: `/parent/repo/src/acp_factory/ui/display.py` — denied by `factory-guardrails`: "
+        "Target path '/parent/repo/src/acp_factory/ui/display.py' escapes workspace"
+        in prompt
+    )
+    assert prompt.count("escapes workspace") == 1
     assert "rg -n foo src/" not in prompt
     assert f"Active workspace: `{ws.resolve()}`" in prompt
     assert "never copy a parent-repository path prefix from `# Active Skills`" in prompt
+
+
+def test_build_retry_prompt_attributes_sources_and_omits_path_hint_for_non_path_denials(
+    tmp_path: Path,
+) -> None:
+    from acp_factory.runner.checks import CheckResult
+
+    ws = tmp_path / "repo"
+    ws.mkdir()
+    results = [
+        CheckResult(
+            name="validate-spec",
+            check_type="cmd",
+            command_or_prompt='uv run --frozen python "$FACTORY_SKILLS_DIR/spec-writer/scripts/validate_spec.py" "$FACTORY_RESPONSE_FILE"',
+            passed=False,
+            exit_code=1,
+            raw_output="Missing STATUS line.",
+            truncated_output="Missing STATUS line.",
+            duration_seconds=0.1,
+        )
+    ]
+    secret = "s3cr3tp4ss"
+    prompt = build_retry_prompt(
+        "Draft spec",
+        attempt=2,
+        max_attempts=3,
+        check_results=results,
+        captured_response="Operation canceled by the user",
+        workspace=ws,
+        denied_permissions=[
+            {
+                "kind": "execute",
+                "title": "grep -rn foo src/",
+                "outcome": "denied",
+                "denial_source": "factory-guardrails",
+                "denial_category": "grep_redirect",
+                "denial_reason": "[guardrails] DENIED: Command blocked by guardrail: Recursive grep is blocked when 'rg' is available; use 'rg' instead for gitignore-aware searches ('grep -rn foo src/')",
+                "is_nudge": True,
+            },
+            {
+                "kind": "execute",
+                "title": "git diff --stat",
+                "outcome": "cancelled",
+                "denial_source": "acpterm read_only",
+                "denial_reason": "read_only = true hard-denies non-read/search tool kind 'execute' before permission hooks run",
+            },
+            {
+                "kind": "execute",
+                "title": f"gh issue comment 1 --body token={secret}",
+                "outcome": "denied",
+                "denial_source": "gh read-only shim",
+                "denial_reason": "[acp-factory policy] Mutating 'gh' commands are disabled for agents.",
+            },
+        ],
+    )
+    assert "## Denied Tool Calls from Previous Attempt" in prompt
+    assert "denied by `factory-guardrails`:" in prompt
+    assert "use 'rg' instead" in prompt
+    assert "denied by `acpterm read_only`:" in prompt
+    assert "read_only = true hard-denies" in prompt
+    assert "denied by `gh read-only shim`:" in prompt
+    assert "Mutating 'gh' commands are disabled" in prompt
+    assert secret not in prompt
+    assert "[REDACTED]" in prompt
+    assert "never copy a parent-repository path prefix" not in prompt
 
 
 async def test_spec_validation_check_self_heals_via_factory_response_file(

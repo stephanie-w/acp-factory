@@ -1045,7 +1045,8 @@ async def _run_session_loop(
                         prior_denials = [
                             p
                             for p in getattr(turn_res.summary, "permissions", ())
-                            if p.get("outcome") == "denied"
+                            if str(p.get("outcome") or "").lower()
+                            in ("denied", "cancelled")
                         ]
                         prompt = build_retry_prompt(
                             session_task,
