@@ -17,9 +17,13 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
-from ..acp.client import FactoryACPClient
+from ..acp.client import FactoryACPClient, TurnResult
 from ..acp.events import UsageTotals
-from ..acp.permissions import PermissionEvent, format_permission_denial_diagnostic
+from ..acp.permissions import (
+    PermissionEvent,
+    format_permission_denial_diagnostic,
+    redact_denial_text,
+)
 from ..acp.spawn import ProcessSpawner
 from ..config import (
     AgentConfig,
@@ -46,6 +50,7 @@ from .artifacts import (
 from .checks import CheckResult, run_checks_sequential, run_shell_command
 from .prompts import (
     EMPTY_OUTPUT_FAILURE_REASON,
+    build_denial_abort_retry_prompt,
     build_initial_prompt,
     build_retry_prompt,
     check_turn_cap,
@@ -106,6 +111,108 @@ _MARKDOWN_HEADING_PATTERN = re.compile(r"(?m)^#{1,6}\s")
 _TERMINAL_STAGE_MARKER_PATTERN = re.compile(r"(?m)^\s*(?:STATUS|VERDICT)\s*:")
 _HTTP_STATUS_KEYS = frozenset({"status", "status_code", "http_status", "code"})
 _RETRY_AFTER_KEYS = frozenset({"retry_after", "retryafter"})
+_MAX_DENIAL_ABORT_TEXT_CHARS = 240
+_DENIAL_ABORT_TEXT_PATTERN = re.compile(
+    r"^(?:(?:error|warning)\s*[:\-]\s*)?(?:(?:the\s+)?(?:"
+    r"operation\s+cancell?ed(?:\s+by\s+(?:the\s+)?user)?"
+    r"|request\s+cancell?ed(?:\s+by\s+(?:the\s+)?user)?"
+    r"|action\s+cancell?ed(?:\s+by\s+(?:the\s+)?user)?"
+    r"|tool\s+call\s+(?:was\s+)?cancell?ed(?:\s+by\s+(?:the\s+)?user)?"
+    r"|cancell?ed\s+by\s+(?:the\s+)?user"
+    r"|aborted\s+by\s+(?:the\s+)?user"
+    r"|(?:user\s+)?(?:rejected|denied|cancell?ed|aborted)\s+the\s+"
+    r"(?:tool\s+call|operation|request|action)"
+    r"|user\s+(?:rejected|denied|cancell?ed|aborted)\s+"
+    r"(?:the\s+)?(?:tool\s+call|operation|request|action)"
+    r"|permission\s+(?:request\s+)?(?:was\s+)?denied"
+    r"))[.!?]*$",
+    re.IGNORECASE,
+)
+
+
+def _extract_denied_permissions(turn_res: TurnResult) -> list[dict[str, Any]]:
+    """Return denied/cancelled permission entries recorded for a turn."""
+    summary = getattr(turn_res, "summary", None)
+    permissions = getattr(summary, "permissions", ()) if summary is not None else ()
+    denied: list[dict[str, Any]] = []
+    for entry in permissions or ():
+        if not isinstance(entry, Mapping):
+            continue
+        outcome = str(entry.get("outcome") or "").strip().lower()
+        if outcome in ("denied", "cancelled"):
+            denied.append(dict(entry))
+    return denied
+
+
+def _is_denial_aborted_turn(
+    turn_res: TurnResult,
+    response_text: str,
+    denied_permissions: Sequence[Mapping[str, Any]],
+) -> bool:
+    """Return whether a denied turn terminated as an abort/cancellation."""
+    if not denied_permissions:
+        return False
+    stop_reason = str(getattr(turn_res, "stop_reason", "") or "").strip().lower()
+    if stop_reason == "cancelled":
+        return True
+    text = (response_text or "").strip()
+    if not text:
+        return True
+    if len(text) > _MAX_DENIAL_ABORT_TEXT_CHARS:
+        return False
+    if _MARKDOWN_HEADING_PATTERN.search(text):
+        return False
+    if _TERMINAL_STAGE_MARKER_PATTERN.search(text):
+        return False
+    return _DENIAL_ABORT_TEXT_PATTERN.fullmatch(text) is not None
+
+
+def _format_denial_abort_failure_reason(
+    attempt: int,
+    stop_reason: str | None,
+    denied_permissions: Sequence[Mapping[str, Any]],
+) -> str:
+    """Format a final-attempt failure reason for a denial-aborted turn."""
+    header = f"Denial-aborted turn on attempt {attempt}"
+    normalized_stop_reason = redact_secrets(str(stop_reason or "").strip())
+    if normalized_stop_reason:
+        header += f" (stop_reason: {normalized_stop_reason})"
+
+    items: list[str] = []
+    seen: set[tuple[str, str, str, str]] = set()
+    for entry in denied_permissions:
+        outcome = str(entry.get("outcome") or "").strip().lower()
+        if outcome and outcome not in ("denied", "cancelled"):
+            continue
+        kind = str(entry.get("kind") or "tool").strip() or "tool"
+        title = redact_secrets(
+            redact_denial_text(str(entry.get("title") or "").strip())
+        )
+        source = redact_secrets(
+            redact_denial_text(str(entry.get("denial_source") or "").strip())
+        )
+        reason = redact_secrets(
+            redact_denial_text(str(entry.get("denial_reason") or "").strip())
+        )
+        if not title:
+            if not source and not reason:
+                continue
+            title = "(unnamed)"
+        dedupe_key = (kind, title, source, reason)
+        if dedupe_key in seen:
+            continue
+        seen.add(dedupe_key)
+        detail = f"{kind}: {title}"
+        if source:
+            detail += f" [denial_source: {source}]"
+        if reason:
+            detail += f" [denial_reason: {reason}]"
+        items.append(detail)
+        if len(items) >= 3:
+            break
+    if items:
+        return f"{header}: {'; '.join(items)}"
+    return f"{header} (no recorded denial details)"
 
 
 class FailureKind(StrEnum):
@@ -926,6 +1033,41 @@ async def _run_session_loop(
                             continue
                         break
 
+                    denied_permissions = _extract_denied_permissions(turn_res)
+                    if _is_denial_aborted_turn(
+                        turn_res,
+                        outcome.last_response_text,
+                        denied_permissions,
+                    ):
+                        if attempt < effective_max_attempts:
+                            warning = (
+                                f"Attempt {attempt}/{effective_max_attempts} aborted "
+                                "after a denied tool call; skipping validation checks "
+                                "and retrying with denial context."
+                            )
+                            logger.warning(warning)
+                            ui.console.print(
+                                f"[yellow]{_safe_markup(warning)}[/yellow]"
+                            )
+                            prompt = build_denial_abort_retry_prompt(
+                                session_task,
+                                attempt=attempt + 1,
+                                max_attempts=effective_max_attempts,
+                                denied_permissions=denied_permissions,
+                                stop_reason=getattr(turn_res, "stop_reason", None),
+                                captured_response=outcome.last_response_text,
+                                workspace=active_cwd,
+                            )
+                            continue
+                        outcome.failure_reason = _format_denial_abort_failure_reason(
+                            attempt,
+                            getattr(turn_res, "stop_reason", None),
+                            denied_permissions,
+                        )
+                        logger.error(outcome.failure_reason)
+                        outcome.succeeded = False
+                        break
+
                     if not checks:
                         if not outcome.last_response_text.strip():
                             outcome.failure_reason = EMPTY_OUTPUT_FAILURE_REASON
@@ -1042,12 +1184,6 @@ async def _run_session_loop(
                         f"Check '{failed.name}' failed on attempt {attempt}"
                     )
                     if attempt < effective_max_attempts:
-                        prior_denials = [
-                            p
-                            for p in getattr(turn_res.summary, "permissions", ())
-                            if str(p.get("outcome") or "").lower()
-                            in ("denied", "cancelled")
-                        ]
                         prompt = build_retry_prompt(
                             session_task,
                             attempt=attempt + 1,
@@ -1055,7 +1191,7 @@ async def _run_session_loop(
                             check_results=results,
                             captured_response=outcome.last_response_text,
                             workspace=active_cwd,
-                            denied_permissions=prior_denials or None,
+                            denied_permissions=denied_permissions or None,
                         )
 
                 # Resolve the title before the client context closes and the
