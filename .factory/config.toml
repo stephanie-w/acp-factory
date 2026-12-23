@@ -3,6 +3,7 @@ version = "1"
 
 [agent]
 name = "opencode"
+suppress_reads = true
 timeout = 600
 
 [retry]
