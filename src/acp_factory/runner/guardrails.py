@@ -150,7 +150,7 @@ NOISY_DIRECTORIES: frozenset[str] = frozenset(
 
 _FILE_DUMP_COMMANDS: frozenset[str] = frozenset({"cat", "head", "tail", "less", "more"})
 _GREP_COMMANDS: frozenset[str] = frozenset({"grep", "egrep", "fgrep"})
-_BROAD_FIND_ROOTS: frozenset[str] = frozenset({".", "./", "$PWD", "${PWD}"})
+_BROAD_SEARCH_ROOTS: frozenset[str] = frozenset({".", "./", "$PWD", "${PWD}"})
 # Short/long grep options that consume a value. They must be skipped so a value
 # such as `-r` passed to `-e` is not mistaken for recursive traversal.
 _GREP_SHORT_OPTIONS_WITH_VALUE: frozenset[str] = frozenset(
@@ -889,26 +889,38 @@ def _check_dump_command(
     return _allowed()
 
 
-def _is_recursive_grep(args: Sequence[str]) -> bool:
-    """Return True when grep arguments request recursive traversal."""
+def _is_broad_recursive_grep(
+    args: Sequence[str], workspace: str | Path | None = None
+) -> bool:
+    """Return True for workspace-wide recursive ``grep`` invocations."""
+    is_recursive = False
+    has_explicit_pattern = False
+    operands: list[str] = []
     index = 0
     while index < len(args):
         arg = args[index]
         index += 1
         if arg == "--":
+            operands.extend(args[index:])
             break
         if not arg.startswith("-") or arg == "-":
+            operands.append(arg)
             continue
         if arg.startswith("--"):
             name, separator, value = arg.partition("=")
             if name in ("--recursive", "--dereference-recursive"):
-                return True
+                is_recursive = True
+                continue
             if name == "--directories":
                 directories = (
                     value if separator else (args[index] if index < len(args) else "")
                 )
                 if directories == "recurse":
-                    return True
+                    is_recursive = True
+                if not separator:
+                    index += 1
+            elif name in ("--regexp", "--file"):
+                has_explicit_pattern = True
                 if not separator:
                     index += 1
             elif name in _GREP_LONG_OPTIONS_WITH_VALUE and not separator:
@@ -927,12 +939,17 @@ def _is_recursive_grep(args: Sequence[str]) -> bool:
                     value = args[index]
                     index += 1
                 if option == "d" and value == "recurse":
-                    return True
+                    is_recursive = True
+                if option in ("e", "f"):
+                    has_explicit_pattern = True
                 break
             if option in "rR":
-                return True
+                is_recursive = True
             position += 1
-    return False
+    if not is_recursive:
+        return False
+    targets = operands if has_explicit_pattern else operands[1:]
+    return _targets_broad_root(targets, workspace)
 
 
 def _find_maxdepth(args: Sequence[str]) -> int | None:
@@ -965,6 +982,24 @@ def _workspace_search_roots(workspace: str | Path | None) -> set[Path]:
     return roots
 
 
+def _targets_broad_root(targets: Sequence[str], workspace: str | Path | None) -> bool:
+    """Return True when any search target is empty or resolves to a workspace root."""
+    if not targets:
+        return True
+    search_roots = _workspace_search_roots(workspace)
+    for target in targets:
+        if os.path.normpath(target) in _BROAD_SEARCH_ROOTS:
+            return True
+        if not Path(target).is_absolute():
+            continue
+        try:
+            if Path(target).expanduser().resolve() in search_roots:
+                return True
+        except (OSError, RuntimeError):
+            continue
+    return False
+
+
 def _is_broad_find(args: Sequence[str], workspace: str | Path | None = None) -> bool:
     """Return True for workspace-wide ``find`` invocations without a shallow bound."""
     if any(arg in ("--help", "--version") for arg in args):
@@ -980,21 +1015,7 @@ def _is_broad_find(args: Sequence[str], workspace: str | Path | None = None) -> 
     maxdepth = _find_maxdepth(args)
     if maxdepth is not None and maxdepth <= 1:
         return False
-    if not roots:
-        return True
-
-    search_roots = _workspace_search_roots(workspace)
-    for root in roots:
-        if os.path.normpath(root) in _BROAD_FIND_ROOTS:
-            return True
-        if not Path(root).is_absolute():
-            continue
-        try:
-            if Path(root).expanduser().resolve() in search_roots:
-                return True
-        except (OSError, RuntimeError):
-            continue
-    return False
+    return _targets_broad_root(roots, workspace)
 
 
 def _check_resource_tokens(
@@ -1018,11 +1039,11 @@ def _check_resource_tokens(
     if name in _FILE_DUMP_COMMANDS:
         return _check_dump_command(name, args, blocked_paths)
     if name in _GREP_COMMANDS:
-        if rg_available and _is_recursive_grep(args):
+        if rg_available and _is_broad_recursive_grep(args, workspace):
             return GuardrailDecision(
                 allowed=False,
                 reason=(
-                    "Recursive grep is blocked when 'rg' is available; "
+                    "Broad recursive grep is blocked when 'rg' is available; "
                     "use 'rg' instead for gitignore-aware searches"
                 ),
                 category="grep_redirect",

@@ -1617,8 +1617,8 @@ async def test_default_mode_records_nudge_reason_in_transcript_artifacts(
     grep_tc = {
         "toolCallId": "tc-grep",
         "kind": "execute",
-        "title": "grep -rn foo src/",
-        "rawInput": {"command": "grep -rn foo src/"},
+        "title": "grep -rn foo .",
+        "rawInput": {"command": "grep -rn foo ."},
     }
     frames = [
         _tool_call_update(grep_tc),
@@ -1631,7 +1631,7 @@ async def test_default_mode_records_nudge_reason_in_transcript_artifacts(
     class _RecordingAgent(_BlockingAgent):
         async def send_prompt(self, prompt: str, *, resources: Any = None) -> str:
             self.recorder.add_permission("git status", "execute", "approved")
-            self.recorder.add_permission("grep -rn foo src/", "execute", "denied")
+            self.recorder.add_permission("grep -rn foo .", "execute", "denied")
             return await super().send_prompt(prompt, resources=resources)
 
     agent = _RecordingAgent(frames, block=False)
@@ -1658,7 +1658,7 @@ async def test_default_mode_records_nudge_reason_in_transcript_artifacts(
         "outcome": "approved",
     }
     denied = result.summary.permissions[1]
-    assert denied["title"] == "grep -rn foo src/"
+    assert denied["title"] == "grep -rn foo ."
     assert denied["outcome"] == "denied"
     assert denied["denial_source"] == "factory-guardrails"
     assert denied["denial_category"] == "grep_redirect"
