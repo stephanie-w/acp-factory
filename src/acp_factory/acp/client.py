@@ -289,6 +289,8 @@ class FactoryACPClient:
         hooks: list[HookDefinition] = []
         if self.guardrails and self.guardrails.enabled:
             hook_cmd = f'"{sys.executable}" -m acp_factory.runner.guardrails'
+            if not self.guardrails.nudges:
+                hook_cmd += " --no-nudges"
             for res_dir in self.resource_dirs:
                 hook_cmd += f' --resources-dir "{res_dir}"'
             for p in self.guardrails.allowed_paths:
@@ -423,6 +425,7 @@ class FactoryACPClient:
             allow_runs=self.allow_runs,
             runs_dir=self.runs_dir,
             deny_writes=self.deny_writes,
+            nudges=self.guardrails.nudges,
         )
 
     @staticmethod

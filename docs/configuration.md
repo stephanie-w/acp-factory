@@ -69,7 +69,11 @@ max_turns = 8
 
 [guardrails]
 enabled = true
+nudges = false
+
 ```
+
+The `[guardrails]` section supports `enabled`, `nudges`, `allowed_paths`, `blocked_paths`, and `denied_commands`. Named profiles (`.factory/profiles/<name>.toml`) may override any of these under `[guardrails]`; omitting `nudges` in a profile preserves the base value. `nudges = false` disables the token-economy redirect nudges (`grep_redirect`, `find_redirect`, `lockfile_redirect`) while keeping all security and containment guardrails enforced.
 
 Run `acp-factory audit --profile work-copilot --json` to validate the merged config
 with the resolved profile agent(s) at zero tokens (preserving ADR-0002: `read_only =
@@ -213,7 +217,10 @@ prompt = "prompts/security.md"
 
 [guardrails]
 enabled = true
+nudges = false
 ```
+
+For Copilot CLI, `nudges = false` is recommended because Copilot aborts the entire turn on `reject_once`; disabling token-economy redirects avoids burning retry attempts while `enabled = true` keeps security and containment guardrails active.
 
 ### C. Recommended `~/.acpterm/config.json` Aliases (Isolation Without Permission Bypasses)
 
@@ -327,10 +334,13 @@ max_turns = 5
 
 [guardrails]
 enabled = true
+nudges = true
 allowed_paths = []
 blocked_paths = ["dist", ".venv"]
 denied_commands = []
 ```
+
+- `nudges` (default `true`): set `false` to allow token-economy redirect nudges (`grep_redirect`, `find_redirect`, `lockfile_redirect`) while keeping security and containment guardrails enforced; overridable per profile.
 
 - `rate_limit_max_retries` (default `1`, `>= 0`): maximum bounded-backoff retries on transient provider rate limits (HTTP 429 / RPM or TPM throttling) before the run defers. `0` defers immediately.
 - `rate_limit_backoff_seconds` (default `5.0`, `>= 0`): base exponential backoff delay (`min(base * 2**retry_idx, 60.0)`, or `min(retry_after, 60.0)` when the provider supplies `Retry-After`). Hard quota/credit exhaustion always aborts with `0` retries without mutating issue labels.
@@ -355,6 +365,7 @@ keep_worktree_on_failure = true
 
 [guardrails]
 enabled = true
+nudges = false
 
 [stages.triage]
 agent = "copilot"

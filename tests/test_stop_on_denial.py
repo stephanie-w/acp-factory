@@ -2094,3 +2094,49 @@ async def test_run_factory_recover_on_reject_still_runs_checks(
     assert outcome.attempts_used == 1
     assert len(outcome.check_history) == 1
     assert (tmp_path / "checks-ran.txt").read_text(encoding="utf-8") == "ran"
+
+
+async def test_client_guardrails_nudges_hook_and_evaluator(tmp_path: Path) -> None:
+    """AC-4: hook flag and in-process evaluator both honor guardrails.nudges."""
+    event = PermissionEvent(
+        request_id=1,
+        tool_call_id="tc-lock",
+        kind="execute",
+        title="cat uv.lock",
+        raw_input={"command": "cat uv.lock"},
+    )
+
+    spawner_no_nudges = _ObservingSpawner(_BlockingAgent([], block=False))
+    client_no_nudges = FactoryACPClient(
+        workspace=tmp_path,
+        agent_config=AgentConfig(name="opencode"),
+        resource_dirs=[],
+        discover_apm_resources=False,
+        silent=True,
+        guardrails=GuardrailsConfig(enabled=True, nudges=False),
+        spawner=cast(ProcessSpawner, spawner_no_nudges),
+    )
+    await client_no_nudges.start()
+    hook = spawner_no_nudges.create_agent_kwargs[-1]["permission_hooks"][0]
+    assert "--no-nudges" in hook.run
+    decision = client_no_nudges._evaluate_guardrail_denial(event)
+    assert decision.allowed is True
+    assert decision.is_nudge is False
+
+    spawner_default = _ObservingSpawner(_BlockingAgent([], block=False))
+    client_default = FactoryACPClient(
+        workspace=tmp_path,
+        agent_config=AgentConfig(name="opencode"),
+        resource_dirs=[],
+        discover_apm_resources=False,
+        silent=True,
+        guardrails=GuardrailsConfig(enabled=True),
+        spawner=cast(ProcessSpawner, spawner_default),
+    )
+    await client_default.start()
+    default_hook = spawner_default.create_agent_kwargs[-1]["permission_hooks"][0]
+    assert "--no-nudges" not in default_hook.run
+    default_decision = client_default._evaluate_guardrail_denial(event)
+    assert default_decision.allowed is False
+    assert default_decision.category == "lockfile_redirect"
+    assert default_decision.is_nudge is True

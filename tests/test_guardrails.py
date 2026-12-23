@@ -20,6 +20,7 @@ from acp_factory.config import (
     GuardrailsConfig,
 )
 from acp_factory.runner.guardrails import (
+    evaluate_permission_request,
     is_command_safe,
     is_path_contained,
 )
@@ -1952,3 +1953,231 @@ def test_guardrails_deny_writes_allows_read_search_and_safe_execute(
     with pytest.raises(SystemExit) as exc:
         guardrails_main(["--deny-writes"])
     assert exc.value.code == 0
+
+
+@pytest.mark.parametrize(
+    ("kind", "path", "command"),
+    [
+        ("read", "uv.lock", ""),
+        ("read", "package-lock.json", ""),
+        ("execute", "", "cat uv.lock"),
+        ("execute", "", "grep -rn foo ."),
+        ("execute", "", "find . -name '*.py'"),
+    ],
+    ids=[
+        "lockfile-read",
+        "lockfile-read-json",
+        "lockfile-dump",
+        "grep-redirect",
+        "find-redirect",
+    ],
+)
+def test_evaluate_permission_request_nudges_false_allows_redirects(
+    tmp_path: Path, kind: str, path: str, command: str
+) -> None:
+    """AC-2: disabling nudges allows all three redirect categories."""
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    for lockfile in ("uv.lock", "package-lock.json"):
+        (ws / lockfile).touch()
+    decision = evaluate_permission_request(
+        kind=kind,
+        path=path,
+        command=command,
+        cwd=ws,
+        nudges=False,
+        rg_available=True,
+        fd_available=True,
+    )
+    assert decision.allowed is True
+
+
+@pytest.mark.parametrize(
+    ("request_kwargs", "expected_category"),
+    [
+        ({"kind": "execute", "command": "git push origin main"}, "dangerous_command"),
+        ({"kind": "execute", "command": "cat .env"}, "env_secret"),
+        ({"kind": "read", "path": "{outside}"}, "outside_workspace"),
+        (
+            {
+                "kind": "execute",
+                "command": "cat .factory/runs/run.json",
+                "deny_runs": True,
+            },
+            "runs_dir",
+        ),
+        (
+            {"kind": "write", "path": "src.py", "deny_writes": True},
+            "deny_writes",
+        ),
+        (
+            {
+                "kind": "read",
+                "path": "secret.txt",
+                "blocked_paths": ["secret.txt"],
+            },
+            "blocked_path",
+        ),
+        ({"kind": "read", "path": "node_modules/pkg/index.js"}, "noisy_dir"),
+        (
+            {
+                "kind": "execute",
+                "command": "npm publish",
+                "custom_denied": ["npm publish"],
+            },
+            "custom_denied",
+        ),
+        ({"kind": "read", "path": ""}, "missing_path"),
+        (
+            {"kind": "read", "path": "uv.lock", "blocked_paths": ["uv.lock"]},
+            "blocked_path",
+        ),
+        (
+            {
+                "kind": "execute",
+                "command": "cat uv.lock node_modules/pkg/index.js",
+            },
+            "noisy_dir",
+        ),
+        (
+            {
+                "kind": "execute",
+                "command": "grep -rn foo .",
+                "custom_denied": ["grep -rn"],
+            },
+            "custom_denied",
+        ),
+        (
+            {
+                "kind": "execute",
+                "command": "grep -rn foo . && cat node_modules/pkg/index.js",
+            },
+            "noisy_dir",
+        ),
+        (
+            {
+                "kind": "execute",
+                "command": "find . -name '*.py' && cat uv.lock",
+                "blocked_paths": ["uv.lock"],
+            },
+            "blocked_path",
+        ),
+    ],
+    ids=[
+        "dangerous-command",
+        "env-secret",
+        "outside-workspace",
+        "runs-dir",
+        "deny-writes",
+        "blocked-path",
+        "noisy-dir",
+        "custom-denied",
+        "missing-path",
+        "lockfile-blocked-path",
+        "multi-arg-dump-noisy",
+        "grep-custom-denied",
+        "chained-grep-noisy",
+        "chained-find-blocked",
+    ],
+)
+def test_evaluate_permission_request_nudges_false_enforces_other_rules(
+    tmp_path: Path,
+    request_kwargs: dict[str, Any],
+    expected_category: str,
+) -> None:
+    """AC-2: non-nudge rules stay enforced and are never shadowed by skipped nudges."""
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    outside = tmp_path / "outside.txt"
+    outside.touch()
+    kwargs = dict(request_kwargs)
+    if kwargs.get("path") == "{outside}":
+        kwargs["path"] = str(outside)
+    decision = evaluate_permission_request(
+        **kwargs,
+        cwd=ws,
+        nudges=False,
+        rg_available=True,
+        fd_available=True,
+    )
+    assert decision.allowed is False
+    assert decision.category == expected_category
+    assert decision.is_nudge is False
+
+
+def test_guardrails_hook_nudges_cli_flag(tmp_path: Path) -> None:
+    """AC-3: --no-nudges allows redirect nudges via the hook CLI."""
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    (ws / "uv.lock").touch()
+    env = {
+        "ACPTERM_PERMISSION_KIND": "execute",
+        "ACPTERM_PERMISSION_COMMAND": "cat uv.lock",
+        "ACPTERM_CWD": str(ws),
+    }
+    with (
+        patch.dict("os.environ", env, clear=True),
+        pytest.raises(SystemExit) as exc,
+    ):
+        guardrails_main(["--no-nudges"])
+    assert exc.value.code == 0
+
+
+@pytest.mark.parametrize("env_value", ["0", "false", "no", "off", " FALSE "])
+def test_guardrails_hook_nudges_env_values(tmp_path: Path, env_value: str) -> None:
+    """AC-3: FACTORY_GUARDRAILS_NUDGES falsey values disable nudges."""
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    (ws / "uv.lock").touch()
+    env = {
+        "ACPTERM_PERMISSION_KIND": "execute",
+        "ACPTERM_PERMISSION_COMMAND": "cat uv.lock",
+        "ACPTERM_CWD": str(ws),
+        "FACTORY_GUARDRAILS_NUDGES": env_value,
+    }
+    with (
+        patch.dict("os.environ", env, clear=True),
+        pytest.raises(SystemExit) as exc,
+    ):
+        guardrails_main([])
+    assert exc.value.code == 0
+
+
+def test_guardrails_hook_nudges_cli_precedence_and_security(
+    tmp_path: Path,
+) -> None:
+    """AC-3: --no-nudges overrides env and security denials still exit 1."""
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    (ws / "uv.lock").touch()
+    env = {
+        "ACPTERM_PERMISSION_KIND": "execute",
+        "ACPTERM_PERMISSION_COMMAND": "cat uv.lock",
+        "ACPTERM_CWD": str(ws),
+        "FACTORY_GUARDRAILS_NUDGES": "true",
+    }
+    with (
+        patch.dict("os.environ", env, clear=True),
+        pytest.raises(SystemExit) as exc,
+    ):
+        guardrails_main(["--no-nudges"])
+    assert exc.value.code == 0
+
+    with (
+        patch.dict("os.environ", env, clear=True),
+        pytest.raises(SystemExit) as exc,
+    ):
+        guardrails_main([])
+    assert exc.value.code == 1
+
+    security_env = {
+        **env,
+        "ACPTERM_PERMISSION_COMMAND": "git push origin main",
+        "FACTORY_GUARDRAILS_NUDGES": "false",
+    }
+    with (
+        patch.dict("os.environ", security_env, clear=True),
+        pytest.raises(SystemExit) as exc,
+    ):
+        guardrails_main(["--no-nudges"])
+    assert exc.value.code == 1

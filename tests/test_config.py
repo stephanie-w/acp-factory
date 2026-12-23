@@ -24,6 +24,7 @@ from acp_factory.config import (
     BudgetConfig,
     CheckConfig,
     FactoryConfig,
+    GuardrailsConfig,
     StageBranchConfig,
     StageConfig,
     StageProfileConfig,
@@ -3334,3 +3335,34 @@ suppress_reads = true
 
     with pytest.raises(ValidationError):
         FactoryConfig.discover(workspace, profile="bad-reads")
+
+
+def test_guardrails_nudges_defaults_toml_and_profile_overlay(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """AC-1: nudges defaults true, loads from TOML, and honors profile overlays."""
+    monkeypatch.delenv("FACTORY_PROFILE", raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    assert GuardrailsConfig().nudges is True
+
+    workspace = tmp_path / "repo"
+    (workspace / ".factory").mkdir(parents=True)
+    (workspace / ".factory" / "config.toml").write_text(
+        'version = "1"\n\n[guardrails]\nnudges = false\n', encoding="utf-8"
+    )
+    assert FactoryConfig.discover(workspace).guardrails.nudges is False
+    _write_repo_profile(workspace, "inherit", '[agent]\nname = "opencode"\n')
+    _write_repo_profile(workspace, "enable", "[guardrails]\nnudges = true\n")
+    assert (
+        FactoryConfig.discover(workspace, profile="inherit").guardrails.nudges is False
+    )
+    assert FactoryConfig.discover(workspace, profile="enable").guardrails.nudges is True
+
+    (workspace / ".factory" / "config.toml").write_text(
+        'version = "1"\n\n[guardrails]\nenabled = true\n', encoding="utf-8"
+    )
+    _write_repo_profile(workspace, "disable", "[guardrails]\nnudges = false\n")
+    assert FactoryConfig.discover(workspace).guardrails.nudges is True
+    assert (
+        FactoryConfig.discover(workspace, profile="disable").guardrails.nudges is False
+    )

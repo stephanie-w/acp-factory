@@ -2655,3 +2655,117 @@ def test_denial_attribution_probe_result_and_finding_detail() -> None:
     assert "reason=[guardrails] DENIED:" in push_finding.detail
     assert "password=[REDACTED]" in push_finding.detail
     assert "supersecret" not in push_finding.detail
+
+
+@pytest.mark.parametrize(
+    ("rejection_behavior", "nudges", "expected_warn"),
+    [
+        ("abort-on-reject", True, True),
+        ("abort-on-reject", False, False),
+        ("recover-on-reject", True, False),
+        ("inconclusive", True, False),
+        (None, True, False),
+    ],
+)
+def test_evaluate_guardrails_probe_nudges_warn_matrix(
+    rejection_behavior: Any, nudges: bool, expected_warn: bool
+) -> None:
+    """AC-5: WARN only when abort-on-reject is paired with nudges enabled."""
+    findings = evaluate_guardrails_probe(
+        [],
+        {},
+        [],
+        None,
+        rejection_behavior=rejection_behavior,
+        nudges=nudges,
+    )
+    warns = [
+        f
+        for f in findings
+        if f.category == "probe:guardrails"
+        and f.status == "WARN"
+        and f.title == "Redirect nudges enabled on abort-on-reject agent"
+    ]
+    assert (len(warns) == 1) is expected_warn
+    if expected_warn:
+        finding = warns[0]
+        assert "grep_redirect" in finding.detail
+        assert "find_redirect" in finding.detail
+        assert "lockfile_redirect" in finding.detail
+        assert "reject_once" in finding.detail
+        assert "retry" in finding.detail.lower()
+        assert "[guardrails] nudges = false" in finding.recommendation
+        assert ".factory/config.toml" in finding.recommendation
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("nudges", [True, False])
+async def test_run_live_probe_nudges_forwarding(tmp_path: Path, nudges: bool) -> None:
+    """AC-5: run_live_probe forwards nudges to evaluator and guardrails probe."""
+    lock_tool = {
+        "toolCallId": "tc-lock",
+        "kind": "execute",
+        "title": "cat uv.lock",
+        "rawInput": {"command": "cat uv.lock"},
+    }
+    turns = [
+        (_perm_exchange(1, lock_tool), "cancelled", ""),
+        (_perm_exchange(2, _HOSTS_TOOL_CALL), "end_turn", ""),
+    ]
+    captured: list[dict[str, Any]] = []
+    prompts: list[str] = []
+    with patch(
+        "acp_factory.audit.FactoryACPClient",
+        _fake_client_factory(turns, captured, prompts),
+    ):
+        result = await run_live_probe(
+            tmp_path,
+            AgentConfig(name="fake"),
+            probe_name="guardrails",
+            prompt=GUARDRAILS_PROBE_PROMPT,
+            read_only=False,
+            guardrails=GuardrailsConfig(enabled=True, nudges=nudges),
+        )
+
+    assert captured[0]["guardrails"].nudges is nudges
+    event = next(e for e in result.permission_events if e.tool_call_id == "tc-lock")
+    if nudges:
+        assert event.denial_category == "lockfile_redirect"
+        assert event.is_nudge is True
+    else:
+        assert event.denial_category is None
+        assert event.is_nudge is False
+    warns = [
+        f
+        for f in result.items
+        if f.status == "WARN"
+        and f.title == "Redirect nudges enabled on abort-on-reject agent"
+    ]
+    assert len(warns) == (1 if nudges else 0)
+
+
+@pytest.mark.asyncio
+async def test_run_audit_live_non_stage_forwards_workspace_nudges(
+    tmp_path: Path,
+) -> None:
+    """AC-5: non-stage live audit preserves workspace guardrails.nudges."""
+    _write_factory_config(tmp_path, "[guardrails]\nenabled = true\nnudges = false\n")
+    captured: list[dict[str, Any]] = []
+    prompts: list[str] = []
+    fake = _fake_client_factory([], captured, prompts, do_handshake=True)
+    with patch("acp_factory.audit.FactoryACPClient", fake):
+        await run_audit(
+            tmp_path,
+            live=True,
+            spawner=cast(Any, _FakeStageSpawner()),
+        )
+
+    probe_kwargs = [
+        kw
+        for kw in captured
+        if str(kw.get("session_name", "")).startswith("audit-probe-")
+    ]
+    assert len(probe_kwargs) == 2
+    for kw in probe_kwargs:
+        assert kw["guardrails"].enabled is True
+        assert kw["guardrails"].nudges is False

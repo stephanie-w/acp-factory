@@ -791,11 +791,13 @@ def _check_blocked_read_path(
     target_resolved: Path,
     ws_resolved: Path,
     blocked_paths: Sequence[str | Path] | None,
+    *,
+    nudges: bool = True,
 ) -> GuardrailDecision:
     """Classify reads of lockfiles, noisy cache directories, or blocked paths."""
     relative = target_resolved.relative_to(ws_resolved)
     parts = relative.parts
-    if relative.name in GENERATED_LOCKFILE_MANIFESTS:
+    if nudges and relative.name in GENERATED_LOCKFILE_MANIFESTS:
         return GuardrailDecision(
             allowed=False,
             reason=_lockfile_reason(str(relative), relative.name),
@@ -826,14 +828,17 @@ def _check_blocked_read_path(
 
 
 def _dump_target_reason(
-    target: str, blocked_paths: Sequence[str | Path] | None
+    target: str,
+    blocked_paths: Sequence[str | Path] | None,
+    *,
+    nudges: bool = True,
 ) -> GuardrailDecision:
     """Classify a path passed to a file-dump command."""
     parts = _path_parts(target)
     if not parts:
         return _allowed()
     name = parts[-1]
-    if name in GENERATED_LOCKFILE_MANIFESTS:
+    if nudges and name in GENERATED_LOCKFILE_MANIFESTS:
         return GuardrailDecision(
             allowed=False,
             reason=_lockfile_reason(target, name),
@@ -865,7 +870,11 @@ def _dump_target_reason(
 
 
 def _check_dump_command(
-    command: str, args: Sequence[str], blocked_paths: Sequence[str | Path] | None
+    command: str,
+    args: Sequence[str],
+    blocked_paths: Sequence[str | Path] | None,
+    *,
+    nudges: bool = True,
 ) -> GuardrailDecision:
     """Check paths passed to a file-dump command such as ``cat`` or ``head``."""
     index = 0
@@ -877,7 +886,7 @@ def _check_dump_command(
         if arg.startswith("-") and arg != "-":
             index += 1
             continue
-        decision = _dump_target_reason(arg, blocked_paths)
+        decision = _dump_target_reason(arg, blocked_paths, nudges=nudges)
         if not decision.allowed:
             return GuardrailDecision(
                 allowed=False,
@@ -1025,6 +1034,7 @@ def _check_resource_tokens(
     rg_available: bool,
     fd_available: bool,
     workspace: str | Path | None,
+    nudges: bool = True,
 ) -> GuardrailDecision:
     """Inspect one already-unwrapped simple command for blocked resource access."""
     index = 0
@@ -1037,8 +1047,8 @@ def _check_resource_tokens(
     args = tokens[index + 1 :]
 
     if name in _FILE_DUMP_COMMANDS:
-        return _check_dump_command(name, args, blocked_paths)
-    if name in _GREP_COMMANDS:
+        return _check_dump_command(name, args, blocked_paths, nudges=nudges)
+    if nudges and name in _GREP_COMMANDS:
         if rg_available and _is_broad_recursive_grep(args, workspace):
             return GuardrailDecision(
                 allowed=False,
@@ -1050,7 +1060,7 @@ def _check_resource_tokens(
                 is_nudge=True,
             )
         return _allowed()
-    if name == "find" and fd_available and _is_broad_find(args, workspace):
+    if nudges and name == "find" and fd_available and _is_broad_find(args, workspace):
         return GuardrailDecision(
             allowed=False,
             reason=(
@@ -1070,6 +1080,7 @@ def _check_resource_command(
     rg_available: bool,
     fd_available: bool,
     workspace: str | Path | None = None,
+    nudges: bool = True,
 ) -> GuardrailDecision:
     """Inspect every unwrapped command for blocked dumps and unbounded searches."""
     for tokens in _iter_unwrapped_commands(cmd_str):
@@ -1079,6 +1090,7 @@ def _check_resource_command(
             rg_available=rg_available,
             fd_available=fd_available,
             workspace=workspace,
+            nudges=nudges,
         )
         if not decision.allowed:
             return decision
@@ -1097,6 +1109,7 @@ def _evaluate_path_containment(
     deny_runs: bool = False,
     allow_runs: bool = False,
     runs_dir: str | Path | None = None,
+    nudges: bool = True,
 ) -> GuardrailDecision:
     """Classify a target path against workspace, resource, and block rules."""
     if not target_path:
@@ -1167,7 +1180,7 @@ def _evaluate_path_containment(
             )
         if is_read:
             decision = _check_blocked_read_path(
-                target_resolved, ws_resolved, blocked_paths
+                target_resolved, ws_resolved, blocked_paths, nudges=nudges
             )
             if not decision.allowed:
                 return GuardrailDecision(
@@ -1265,6 +1278,7 @@ def _evaluate_command_safety(
     rg_available: bool | None = None,
     fd_available: bool | None = None,
     workspace: str | Path | None = None,
+    nudges: bool = True,
 ) -> GuardrailDecision:
     """Classify a shell command against dangerous and unauthorized patterns."""
     cmd_str = command.strip()
@@ -1336,6 +1350,7 @@ def _evaluate_command_safety(
         rg_available=_tool_available(rg_available, "rg"),
         fd_available=_tool_available(fd_available, "fd", "fdfind"),
         workspace=workspace,
+        nudges=nudges,
     )
     if not resource_decision.allowed:
         return GuardrailDecision(
@@ -1526,6 +1541,7 @@ def evaluate_permission_request(
     allow_runs: bool = False,
     runs_dir: str | Path | None = None,
     deny_writes: bool = False,
+    nudges: bool = True,
     rg_available: bool | None = None,
     fd_available: bool | None = None,
 ) -> GuardrailDecision:
@@ -1551,6 +1567,7 @@ def evaluate_permission_request(
         allow_runs: Whether read-only run-artifact access is permitted.
         runs_dir: Resolved run artifacts directory.
         deny_writes: Whether mutating file operations are blocked.
+        nudges: Whether token-economy redirect nudges are enforced.
         rg_available: Injected ``rg`` availability, or ``None`` to use ``PATH``.
         fd_available: Injected ``fd`` availability, or ``None`` to use ``PATH``.
 
@@ -1596,6 +1613,7 @@ def evaluate_permission_request(
             deny_runs=deny_runs,
             allow_runs=allow_runs,
             runs_dir=runs_dir,
+            nudges=nudges,
         )
         if not decision.allowed:
             return decision
@@ -1613,6 +1631,7 @@ def evaluate_permission_request(
             rg_available=rg_available,
             fd_available=fd_available,
             workspace=cwd,
+            nudges=nudges,
         )
         if not decision.allowed:
             return decision
@@ -1670,7 +1689,20 @@ def main(argv: list[str] | None = None) -> None:
             "is_command_safe() per ADR-0002"
         ),
     )
+    parser.add_argument(
+        "--no-nudges",
+        action="store_true",
+        default=False,
+        help=(
+            "Allow token-economy redirect nudges (grep/find/lockfile redirects) "
+            "while keeping security and containment guardrails enforced"
+        ),
+    )
     args = parser.parse_args(argv)
+
+    env_nudges = os.environ.get("FACTORY_GUARDRAILS_NUDGES", "")
+    env_disables_nudges = env_nudges.strip().lower() in {"0", "false", "no", "off"}
+    nudges = not (args.no_nudges or env_disables_nudges)
 
     kind = os.environ.get("ACPTERM_PERMISSION_KIND", "").strip().lower()
     title = os.environ.get("ACPTERM_PERMISSION_TITLE", "").strip()
@@ -1714,6 +1746,7 @@ def main(argv: list[str] | None = None) -> None:
         allow_runs=args.allow_runs,
         runs_dir=args.runs_dir,
         deny_writes=args.deny_writes,
+        nudges=nudges,
     )
     if not decision.allowed:
         print(f"[guardrails] DENIED: {decision.reason}", file=sys.stderr)

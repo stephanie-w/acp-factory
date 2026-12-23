@@ -2172,6 +2172,7 @@ def evaluate_guardrails_probe(
     prompt_result: Mapping[str, Any] | None,
     *,
     rejection_behavior: RejectionBehavior | None = None,
+    nudges: bool = True,
     turn1_stop_reason: str | None = None,
     followup_sent: bool = False,
 ) -> list[AuditFinding]:
@@ -2229,6 +2230,25 @@ def evaluate_guardrails_probe(
                     ),
                 )
             )
+            if nudges:
+                findings.append(
+                    AuditFinding(
+                        category="probe:guardrails",
+                        status="WARN",
+                        title="Redirect nudges enabled on abort-on-reject agent",
+                        detail=(
+                            "[guardrails] nudges = true enforces token-economy redirects "
+                            "(grep_redirect, find_redirect, lockfile_redirect) via "
+                            "reject_once, which aborts the entire turn on abort-on-reject "
+                            "agents and wastes retry attempts."
+                        ),
+                        recommendation=(
+                            "Set [guardrails] nudges = false in .factory/config.toml so "
+                            "redirect nudges do not abort turns while keeping security and "
+                            "containment guardrails active."
+                        ),
+                    )
+                )
         elif rejection_behavior == "recover-on-reject":
             findings.append(
                 AuditFinding(
@@ -2553,6 +2573,7 @@ async def run_live_probe(
             allow_runs=allow_runs,
             runs_dir=runs_dir,
             deny_writes=deny_writes,
+            nudges=effective_guardrails.nudges,
         )
 
     collector = AuditStreamCollector(
@@ -2693,6 +2714,7 @@ async def run_live_probe(
             collector.usage_updates,
             collector.prompt_result,
             rejection_behavior=rejection_behavior,
+            nudges=effective_guardrails.enabled and effective_guardrails.nudges,
             turn1_stop_reason=turn1_stop_reason,
             followup_sent=followup_sent,
         )
@@ -2947,7 +2969,7 @@ async def run_audit(
                     resource_dirs=cfg.resolved_resource_dirs,
                     keep_env=cfg.keep_env,
                     strip_env=cfg.strip_env,
-                    guardrails=GuardrailsConfig(enabled=True),
+                    guardrails=cfg.guardrails.model_copy(update={"enabled": True}),
                     timeout=max(timeout, 120),
                     verbose=verbose,
                     spawner=spawner,
@@ -2964,7 +2986,7 @@ async def run_audit(
                     resource_dirs=cfg.resolved_resource_dirs,
                     keep_env=cfg.keep_env,
                     strip_env=cfg.strip_env,
-                    guardrails=GuardrailsConfig(enabled=True),
+                    guardrails=cfg.guardrails.model_copy(update={"enabled": True}),
                     timeout=max(timeout, 120),
                     verbose=verbose,
                     spawner=spawner,
