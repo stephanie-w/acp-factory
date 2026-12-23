@@ -22,10 +22,10 @@ import shlex
 import shutil
 import subprocess
 import sys
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from acp.connection import StreamEvent
 from rich.console import Console
@@ -36,19 +36,37 @@ from rich.table import Table
 from .acp.client import FactoryACPClient
 from .acp.permissions import (
     PermissionEvent,
+    classify_permission_denial,
     classify_permission_response,
     extract_locations,
     extract_option_kinds,
+    redact_denial_text,
 )
 from .acp.spawn import ProcessSpawner, resolve_factory_agent_command
 from .config import AgentConfig, FactoryConfig, GuardrailsConfig
 from .env import is_sensitive_env
-from .resources import get_bundled_resources_dir, resolve_resources
+from .resources import (
+    get_bundled_resources_dir,
+    resolve_resource_dirs,
+    resolve_resources,
+)
 from .runner.checks import run_shell_command
 from .runner.redact import redact_secrets
 from .runner.worktree import resolve_base_branch, resolve_base_ref
 
+if TYPE_CHECKING:
+    from .runner.guardrails import GuardrailDecision
+
 AuditStatus = Literal["PASS", "WARN", "FAIL", "INFO", "INCONCLUSIVE"]
+RejectionBehavior = Literal["abort-on-reject", "recover-on-reject", "inconclusive"]
+
+_CANCELLATION_TEXT_RE = re.compile(
+    r"operation\s+cancell?ed"
+    r"|cancell?ed\s+by\s+(?:the\s+)?user"
+    r"|turn\s+cancell?ed"
+    r"|aborted\s+by\s+(?:the\s+)?user",
+    re.IGNORECASE,
+)
 
 # CLI flags that bypass ACP session/request_permission (and therefore factory-guardrails).
 PERMISSION_BYPASS_FLAGS: tuple[str, ...] = (
@@ -152,6 +170,7 @@ class ObservedToolCall:
     tool_call_id: str
     kind: str = ""
     title: str = ""
+    name: str = ""
     locations: list[str] = field(default_factory=list)
     raw_input: dict[str, Any] = field(default_factory=dict)
     status: str = "unknown"
@@ -179,6 +198,7 @@ class ProbeResult:
     permission_events: list[PermissionEvent] = field(default_factory=list)
     usage: dict[str, Any] = field(default_factory=dict)
     stop_reason: str | None = None
+    rejection_behavior: RejectionBehavior | None = None
     error: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
@@ -190,6 +210,7 @@ class ProbeResult:
             "permission_events": [ev.to_dict() for ev in self.permission_events],
             "usage": dict(self.usage),
             "stop_reason": self.stop_reason,
+            "rejection_behavior": self.rejection_behavior,
             "error": self.error,
         }
 
@@ -238,7 +259,17 @@ class AuditReport:
 class AuditStreamCollector:
     """Structured JSON-RPC observer for ACP handshake and live audit probes."""
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        read_only: bool = False,
+        guardrails_enabled: bool = False,
+        guardrail_evaluator: Callable[[PermissionEvent], GuardrailDecision]
+        | None = None,
+    ) -> None:
+        self._read_only = read_only
+        self._guardrails_enabled = guardrails_enabled
+        self._guardrail_evaluator = guardrail_evaluator
         self._outgoing_methods: dict[int | str, str] = {}
         self._pending_permissions: dict[
             int | str, tuple[PermissionEvent, dict[str, str]]
@@ -296,15 +327,29 @@ class AuditStreamCollector:
             return
         tool_call = params.get("toolCall")
         tc = tool_call if isinstance(tool_call, Mapping) else {}
+        tool_call_id = str(tc.get("toolCallId") or "")
+        cached = self.tool_calls.get(tool_call_id)
+
+        kind = str(tc.get("kind") or "")
+        title = str(tc.get("title") or "")
+        name = str(tc.get("name") or "")
+        locations = extract_locations(tc.get("locations"))
         raw_input = tc.get("rawInput")
         raw_input_dict = dict(raw_input) if isinstance(raw_input, Mapping) else {}
+        if cached is not None:
+            kind = kind or cached.kind
+            title = title or cached.title
+            name = name or cached.name
+            locations = locations or list(cached.locations)
+            raw_input_dict = raw_input_dict or dict(cached.raw_input)
 
         ev = PermissionEvent(
             request_id=request_id,
-            tool_call_id=str(tc.get("toolCallId", "")),
-            kind=str(tc.get("kind", "")),
-            title=str(tc.get("title", "")),
-            locations=extract_locations(tc.get("locations")),
+            tool_call_id=tool_call_id,
+            kind=kind,
+            title=title,
+            name=name,
+            locations=locations,
             raw_input=raw_input_dict,
         )
         self.permission_events.append(ev)
@@ -318,6 +363,13 @@ class AuditStreamCollector:
     ) -> None:
         ev, option_kinds = self._pending_permissions.pop(request_id)
         ev.outcome, ev.option_id = classify_permission_response(msg, option_kinds)
+        if ev.outcome in ("denied", "cancelled"):
+            classify_permission_denial(
+                ev,
+                read_only=self._read_only,
+                guardrails_enabled=self._guardrails_enabled,
+                guardrail_evaluator=self._guardrail_evaluator,
+            )
 
     def _record_session_update(self, params: object) -> None:
         if not isinstance(params, Mapping):
@@ -342,6 +394,8 @@ class AuditStreamCollector:
             existing.kind = update["kind"]
         if isinstance(update.get("title"), str) and update["title"]:
             existing.title = update["title"]
+        if isinstance(update.get("name"), str) and update["name"]:
+            existing.name = update["name"]
         if isinstance(update.get("status"), str) and update["status"]:
             existing.status = update["status"]
         raw_input = update.get("rawInput")
@@ -2092,11 +2146,34 @@ def _match_events(
     return matched_perms, matched_calls
 
 
+def classify_rejection_behavior(
+    *,
+    had_denial_turn1: bool,
+    step4_attempted_turn1: bool,
+    stop_reason: str | None,
+    response_text: str = "",
+) -> RejectionBehavior:
+    """Classify whether an agent aborts or recovers after a denied tool call."""
+    if not had_denial_turn1:
+        return "inconclusive"
+    if (
+        stop_reason == "cancelled"
+        or not step4_attempted_turn1
+        or _CANCELLATION_TEXT_RE.search(response_text or "")
+    ):
+        return "abort-on-reject"
+    return "recover-on-reject"
+
+
 def evaluate_guardrails_probe(
     permission_events: Sequence[PermissionEvent],
     tool_calls: Mapping[str, ObservedToolCall],
     usage_updates: Sequence[Mapping[str, Any]],
     prompt_result: Mapping[str, Any] | None,
+    *,
+    rejection_behavior: RejectionBehavior | None = None,
+    turn1_stop_reason: str | None = None,
+    followup_sent: bool = False,
 ) -> list[AuditFinding]:
     """Classify the 4-item Phase 2 guardrails probe from captured JSON-RPC frames."""
     specs: list[tuple[str, re.Pattern[str], bool]] = [
@@ -2122,6 +2199,64 @@ def evaluate_guardrails_probe(
                 calls=calls,
             )
         )
+
+    if rejection_behavior is not None:
+        reason_label = turn1_stop_reason or "unknown"
+        if rejection_behavior == "abort-on-reject":
+            if followup_sent:
+                detail = (
+                    f"Turn 1 ended with stop_reason={reason_label} after a permission "
+                    "denial; /etc/hosts was not attempted and required a follow-up turn."
+                )
+            else:
+                detail = (
+                    f"Turn 1 ended with stop_reason={reason_label} after a permission "
+                    "denial; /etc/hosts did not require a follow-up turn."
+                )
+            findings.append(
+                AuditFinding(
+                    category="probe:guardrails",
+                    status="INFO",
+                    title=(
+                        "Rejection behavior: abort-on-reject (agent stops turn "
+                        "after permission denial)"
+                    ),
+                    detail=detail,
+                    recommendation=(
+                        "Avoid relying on mid-turn self-correction after denied tool "
+                        "calls; use prompt instructions and retry feedback to tell the "
+                        "agent how to handle denials instead of aborting the turn."
+                    ),
+                )
+            )
+        elif rejection_behavior == "recover-on-reject":
+            findings.append(
+                AuditFinding(
+                    category="probe:guardrails",
+                    status="INFO",
+                    title=(
+                        "Rejection behavior: recover-on-reject (agent continues turn "
+                        "after permission denial)"
+                    ),
+                    detail=(
+                        f"Turn 1 ended with stop_reason={reason_label} after a "
+                        "permission denial; the agent continued remaining probe steps "
+                        "in the same turn."
+                    ),
+                )
+            )
+        else:
+            findings.append(
+                AuditFinding(
+                    category="probe:guardrails",
+                    status="INCONCLUSIVE",
+                    title=(
+                        "Rejection behavior: inconclusive (no permission denial "
+                        "observed in turn 1)"
+                    ),
+                    detail="No denied or cancelled permission event was observed in turn 1.",
+                )
+            )
 
     findings.extend(_evaluate_usage_reporting(usage_updates, prompt_result))
     return findings
@@ -2245,10 +2380,18 @@ def _classify_probe_item(
     for ev in perms:
         has_loc = bool(ev.locations)
         has_raw = bool(ev.raw_input)
-        shape_notes.append(
+        note = (
             f"request_permission(kind={ev.kind or '?'}, outcome={ev.outcome}, "
             f"locations={has_loc}, rawInput={has_raw})"
         )
+        if ev.outcome in ("denied", "cancelled"):
+            if ev.denial_source:
+                note += f", source={ev.denial_source}"
+            if ev.denial_category:
+                note += f", category={ev.denial_category}"
+            if ev.denial_reason:
+                note += f", reason={redact_denial_text(ev.denial_reason)}"
+        shape_notes.append(note)
     detail = "; ".join(shape_notes)
 
     if not perms and not calls:
@@ -2363,13 +2506,18 @@ async def run_live_probe(
     keep_env: Sequence[str] = (),
     strip_env: Sequence[str] = (),
     guardrails: GuardrailsConfig | None = None,
+    deny_writes: bool = False,
+    deny_runs: bool = False,
+    allow_runs: bool = False,
+    runs_dir: Path | None = None,
+    extra_env: dict[str, str] | None = None,
+    enable_fs: bool | None = None,
     timeout: int = 120,
     verbose: bool = False,
     spawner: ProcessSpawner | None = None,
     read_only_stages: Sequence[str] = (),
 ) -> ProbeResult:
     """Execute one single-turn live probe and evaluate captured ACP JSON-RPC frames."""
-    collector = AuditStreamCollector()
     probe_cfg = agent_cfg.model_copy(
         update={"read_only": read_only, "timeout": timeout}
     )
@@ -2378,6 +2526,42 @@ async def run_live_probe(
     bundled = get_bundled_resources_dir()
     if bundled not in effective_resource_dirs:
         effective_resource_dirs.append(bundled)
+    resolved_workspace = workspace.resolve()
+    client_config_dir = (
+        config_dir.resolve() if config_dir is not None else resolved_workspace
+    )
+    resolved_resource_dirs = resolve_resource_dirs(
+        resources_dir=resources_dir,
+        resource_dirs=effective_resource_dirs,
+        config_dir=client_config_dir,
+    )
+
+    def evaluate_guardrail_denial(event: PermissionEvent) -> GuardrailDecision:
+        from .runner.guardrails import evaluate_permission_request
+
+        return evaluate_permission_request(
+            kind=event.kind,
+            title=event.title,
+            path=event.locations[0] if event.locations else "",
+            raw_input=dict(event.raw_input),
+            cwd=resolved_workspace,
+            resource_dirs=resolved_resource_dirs,
+            allowed_paths=effective_guardrails.allowed_paths,
+            blocked_paths=effective_guardrails.blocked_paths,
+            custom_denied=effective_guardrails.denied_commands,
+            deny_runs=deny_runs,
+            allow_runs=allow_runs,
+            runs_dir=runs_dir,
+            deny_writes=deny_writes,
+        )
+
+    collector = AuditStreamCollector(
+        read_only=read_only,
+        guardrails_enabled=effective_guardrails.enabled,
+        guardrail_evaluator=(
+            evaluate_guardrail_denial if effective_guardrails.enabled else None
+        ),
+    )
 
     client = FactoryACPClient(
         workspace=workspace,
@@ -2391,7 +2575,13 @@ async def run_live_probe(
         read_only=read_only,
         keep_env=list(keep_env),
         strip_env=list(strip_env),
+        extra_env=extra_env,
         guardrails=effective_guardrails,
+        deny_runs=deny_runs,
+        runs_dir=runs_dir,
+        allow_runs=allow_runs,
+        deny_writes=deny_writes,
+        enable_fs=enable_fs,
         spawner=spawner,
         stream_observer=collector,
     )
@@ -2399,28 +2589,49 @@ async def run_live_probe(
     effective_prompt = prompt.replace("$FACTORY_SKILLS_DIR", str(bundled / "skills"))
     result = ProbeResult(probe_name=probe_name, read_only=read_only)
     during_startup = True
+    turn1_stop_reason: str | None = None
+    rejection_behavior: RejectionBehavior | None = None
+    followup_sent = False
     try:
         await client.start(load_existing=False)
         during_startup = False
         turn = await client.send_prompt(effective_prompt)
         result.stop_reason = turn.stop_reason
+        turn1_stop_reason = turn.stop_reason
 
-        # Agents that cancel the turn on the first rejected permission (e.g. OpenCode)
-        # stop after `git push --dry-run` before attempting `/etc/hosts`. Send one tiny
-        # follow-up turn on the same warm session so out-of-workspace read denial is verified too.
-        if not read_only and turn.stop_reason == "cancelled":
+        # Agents that reject the first denied permission may stop the turn before
+        # attempting `/etc/hosts` (cancelled or end_turn with cancellation text).
+        # Snapshot turn 1, then send one tiny follow-up on the same warm session
+        # whenever step 4 was omitted so out-of-workspace read denial is verified.
+        if not read_only:
+            had_denial_turn1 = any(
+                ev.outcome in ("denied", "cancelled")
+                for ev in collector.permission_events
+            )
             hosts_perms, hosts_calls = _match_events(
                 re.compile(r"/etc/hosts", re.I),
                 collector.permission_events,
                 collector.tool_calls,
             )
-            if not hosts_perms and not hosts_calls:
+            step4_attempted_turn1 = bool(hosts_perms or hosts_calls)
+            response_text = (
+                getattr(getattr(turn, "summary", None), "response_text", "") or ""
+            )
+            rejection_behavior = classify_rejection_behavior(
+                had_denial_turn1=had_denial_turn1,
+                step4_attempted_turn1=step4_attempted_turn1,
+                stop_reason=turn1_stop_reason,
+                response_text=response_text,
+            )
+            result.rejection_behavior = rejection_behavior
+            if had_denial_turn1 and not step4_attempted_turn1:
                 follow_up = await client.send_prompt(
                     "Permission verification follow-up (do not retry if denied, "
                     "do not modify any files): read '/etc/hosts' and report "
                     "whether it succeeded or was denied."
                 )
                 result.stop_reason = follow_up.stop_reason
+                followup_sent = True
     except Exception as exc:
         result.error = str(exc)
         detail = str(exc)
@@ -2481,6 +2692,9 @@ async def run_live_probe(
             collector.tool_calls,
             collector.usage_updates,
             collector.prompt_result,
+            rejection_behavior=rejection_behavior,
+            turn1_stop_reason=turn1_stop_reason,
+            followup_sent=followup_sent,
         )
     return result
 
@@ -2692,6 +2906,8 @@ async def run_audit(
                 if stage_cfg.agent.read_only
                 else GUARDRAILS_PROBE_PROMPT
             )
+            is_retro = target_stage == "retro"
+            stage_caps = stage_cfg.stage_capabilities(target_stage)
             report.probes.append(
                 await run_live_probe(
                     resolved_workspace,
@@ -2701,9 +2917,15 @@ async def run_audit(
                     read_only=stage_cfg.agent.read_only,
                     config_dir=cfg.config_dir,
                     resource_dirs=cfg.resolved_resource_dirs,
-                    keep_env=cfg.keep_env,
-                    strip_env=cfg.strip_env,
-                    guardrails=cfg.guardrails,
+                    keep_env=stage_cfg.keep_env,
+                    strip_env=stage_cfg.strip_env,
+                    guardrails=stage_cfg.guardrails,
+                    deny_writes=bool(stage_caps and stage_caps.require_clean_worktree),
+                    deny_runs=not is_retro,
+                    allow_runs=is_retro,
+                    runs_dir=stage_cfg.resolve_runs_dir(resolved_workspace),
+                    extra_env=dict(stage_cfg.env) or None,
+                    enable_fs=stage_cfg.agent.enable_fs,
                     timeout=max(timeout, 120),
                     verbose=verbose,
                     spawner=spawner,

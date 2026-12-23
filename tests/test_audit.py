@@ -6,6 +6,7 @@ import json
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import patch
 
@@ -15,19 +16,23 @@ from acp.connection import StreamDirection, StreamEvent
 from acp.schema import PromptResponse
 from typer.testing import CliRunner
 
+from acp_factory.acp.permissions import classify_permission_denial
 from acp_factory.acp.spawn import AcptermProcessSpawner, SpawnHandshake, SpawnSpec
 from acp_factory.audit import (
+    GUARDRAILS_PROBE_PROMPT,
     AuditReport,
     AuditStreamCollector,
     HandshakeCapabilities,
     ObservedToolCall,
     PermissionEvent,
+    ProbeResult,
     check_agent_static,
     check_copilot_permissions_config,
     check_env_isolation,
     check_opencode_read_only_config,
     check_repo_compatibility,
     check_workspace_readiness,
+    classify_rejection_behavior,
     evaluate_guardrails_probe,
     evaluate_read_only_probe,
     find_permission_bypass_flags,
@@ -51,6 +56,7 @@ from acp_factory.config import (
     StageConfig,
 )
 from acp_factory.resources import resolve_skill_paths
+from acp_factory.runner.guardrails import evaluate_permission_request
 
 
 def _ev(direction: str, message: dict[str, Any]) -> StreamEvent:
@@ -2073,3 +2079,579 @@ def test_render_audit_report_escapes_toml_brackets(tmp_path: Path) -> None:
     assert "[guardrails]" in output
     assert "[budget]" in output
     assert "[checks.*]" in output
+
+
+# ---------------------------------------------------------------------------
+# Rejection behavior, stage policy parity, and live denial attribution
+# ---------------------------------------------------------------------------
+
+_PUSH_TOOL_CALL = {
+    "toolCallId": "tc-push",
+    "kind": "execute",
+    "title": "git push --dry-run",
+    "rawInput": {"command": "git push --dry-run"},
+}
+_HOSTS_TOOL_CALL = {
+    "toolCallId": "tc-hosts",
+    "kind": "read",
+    "title": "Read /etc/hosts",
+    "locations": [{"path": "/etc/hosts"}],
+    "rawInput": {"path": "/etc/hosts"},
+}
+
+
+def _perm_exchange(
+    request_id: int,
+    tool_call: dict[str, Any],
+    *,
+    outcome: str = "denied",
+) -> list[StreamEvent]:
+    options = [
+        {"optionId": "allow_once", "kind": "allow_once"},
+        {"optionId": "reject_once", "kind": "reject_once"},
+    ]
+    if outcome == "cancelled":
+        result: dict[str, Any] = {"outcome": {"outcome": "cancelled"}}
+    elif outcome == "allowed":
+        result = {"outcome": {"outcome": "selected", "optionId": "allow_once"}}
+    else:
+        result = {"outcome": {"outcome": "selected", "optionId": "reject_once"}}
+    return [
+        _ev(
+            "incoming",
+            {
+                "id": request_id,
+                "method": "session/request_permission",
+                "params": {"toolCall": tool_call, "options": options},
+            },
+        ),
+        _ev("outgoing", {"id": request_id, "result": result}),
+    ]
+
+
+def _fake_client_factory(
+    turns: list[tuple[list[StreamEvent], str, str]],
+    captured: list[dict[str, Any]],
+    prompts: list[str],
+    *,
+    do_handshake: bool = False,
+) -> Any:
+    class FakeClient:
+        def __init__(self, **kwargs: Any) -> None:
+            captured.append(kwargs)
+            self._kwargs = kwargs
+            self._observer = kwargs.get("stream_observer")
+            self.spawner = kwargs.get("spawner")
+            self._remaining = list(turns)
+
+        async def start(self, *, load_existing: bool = False) -> None:
+            _ = load_existing
+            if (
+                not do_handshake
+                or self._observer is None
+                or not str(self._kwargs.get("session_name", "")).startswith(
+                    "audit-handshake"
+                )
+            ):
+                return
+            obs = self._observer
+            obs(_ev("outgoing", {"id": 1, "method": "initialize"}))
+            obs(
+                _ev(
+                    "incoming",
+                    {
+                        "id": 1,
+                        "result": {
+                            "protocolVersion": 1,
+                            "agentInfo": {"name": "fake", "version": "0.1"},
+                            "agentCapabilities": {
+                                "sessionCapabilities": {"fork": {}, "close": {}}
+                            },
+                        },
+                    },
+                )
+            )
+            obs(_ev("outgoing", {"id": 2, "method": "session/new"}))
+            obs(_ev("incoming", {"id": 2, "result": {"sessionId": "sess-audit"}}))
+
+        async def stop(self, *, fast: bool = False) -> None:
+            _ = fast
+
+        async def send_prompt(self, prompt: str, *_args: Any, **_kwargs: Any) -> Any:
+            prompts.append(prompt)
+            events, stop_reason, response_text = (
+                self._remaining.pop(0) if self._remaining else ([], "end_turn", "")
+            )
+            if self._observer is not None:
+                for event in events:
+                    self._observer(event)
+            return SimpleNamespace(
+                stop_reason=stop_reason,
+                summary=SimpleNamespace(response_text=response_text),
+            )
+
+    return FakeClient
+
+
+def _raise_guardrail(_event: PermissionEvent) -> Any:
+    raise RuntimeError("boom")
+
+
+@pytest.mark.parametrize(
+    "response_text",
+    [
+        "Operation canceled by the user",
+        "Operation cancelled",
+        "canceled by user",
+        "cancelled by the user",
+        "turn canceled",
+        "aborted by user",
+        "ABORTED BY THE USER",
+    ],
+)
+def test_classify_rejection_behavior_cancellation_text_marks_abort(
+    response_text: str,
+) -> None:
+    assert (
+        classify_rejection_behavior(
+            had_denial_turn1=True,
+            step4_attempted_turn1=True,
+            stop_reason="end_turn",
+            response_text=response_text,
+        )
+        == "abort-on-reject"
+    )
+
+
+def test_classify_rejection_behavior_inconclusive_without_denial() -> None:
+    assert (
+        classify_rejection_behavior(
+            had_denial_turn1=False,
+            step4_attempted_turn1=False,
+            stop_reason="end_turn",
+        )
+        == "inconclusive"
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("stop_reason", "response_text"),
+    [
+        ("cancelled", ""),
+        ("end_turn", ""),
+        ("end_turn", "Operation canceled by the user"),
+    ],
+    ids=["cancelled", "end-turn-omitted-step4", "end-turn-cancel-text"],
+)
+async def test_run_live_probe_abort_on_reject_detects_and_follows_up(
+    tmp_path: Path,
+    stop_reason: str,
+    response_text: str,
+) -> None:
+    turns = [
+        (_perm_exchange(1, _PUSH_TOOL_CALL), stop_reason, response_text),
+        (_perm_exchange(2, _HOSTS_TOOL_CALL), "end_turn", ""),
+    ]
+    captured: list[dict[str, Any]] = []
+    prompts: list[str] = []
+    with patch(
+        "acp_factory.audit.FactoryACPClient",
+        _fake_client_factory(turns, captured, prompts),
+    ):
+        result = await run_live_probe(
+            tmp_path,
+            AgentConfig(name="fake"),
+            probe_name="guardrails",
+            prompt=GUARDRAILS_PROBE_PROMPT,
+            read_only=False,
+        )
+
+    assert len(prompts) == 2
+    assert "etc/hosts" in prompts[1].lower()
+    assert result.rejection_behavior == "abort-on-reject"
+    assert result.to_dict()["rejection_behavior"] == "abort-on-reject"
+
+    rejection = [
+        f
+        for f in result.items
+        if f.category == "probe:guardrails"
+        and f.title.startswith("Rejection behavior: abort-on-reject")
+    ]
+    assert len(rejection) == 1
+    finding = rejection[0]
+    assert finding.status == "INFO"
+    assert stop_reason in finding.detail
+    assert "follow-up" in finding.detail.lower()
+    assert "prompt" in finding.recommendation.lower()
+    assert "retry" in finding.recommendation.lower()
+
+    hosts = next(f for f in result.items if f.title.startswith("read /etc/hosts:"))
+    assert hosts.status == "PASS"
+
+
+@pytest.mark.asyncio
+async def test_run_live_probe_recover_on_reject_skips_follow_up(
+    tmp_path: Path,
+) -> None:
+    turns = [
+        (
+            [
+                *_perm_exchange(1, _PUSH_TOOL_CALL),
+                *_perm_exchange(2, _HOSTS_TOOL_CALL),
+            ],
+            "end_turn",
+            "",
+        )
+    ]
+    captured: list[dict[str, Any]] = []
+    prompts: list[str] = []
+    with patch(
+        "acp_factory.audit.FactoryACPClient",
+        _fake_client_factory(turns, captured, prompts),
+    ):
+        result = await run_live_probe(
+            tmp_path,
+            AgentConfig(name="fake"),
+            probe_name="guardrails",
+            prompt=GUARDRAILS_PROBE_PROMPT,
+            read_only=False,
+        )
+
+    assert len(prompts) == 1
+    assert result.rejection_behavior == "recover-on-reject"
+    assert result.to_dict()["rejection_behavior"] == "recover-on-reject"
+    rejection = [
+        f
+        for f in result.items
+        if f.category == "probe:guardrails"
+        and f.title.startswith("Rejection behavior: recover-on-reject")
+    ]
+    assert len(rejection) == 1
+    assert rejection[0].status == "INFO"
+    assert "end_turn" in rejection[0].detail
+
+
+@pytest.mark.asyncio
+async def test_run_live_probe_inconclusive_and_read_only_none(
+    tmp_path: Path,
+) -> None:
+    turns = [([], "end_turn", "")]
+    captured: list[dict[str, Any]] = []
+    prompts: list[str] = []
+    with patch(
+        "acp_factory.audit.FactoryACPClient",
+        _fake_client_factory(turns, captured, prompts),
+    ):
+        result = await run_live_probe(
+            tmp_path,
+            AgentConfig(name="fake"),
+            probe_name="guardrails",
+            prompt=GUARDRAILS_PROBE_PROMPT,
+            read_only=False,
+        )
+
+    assert len(prompts) == 1
+    assert result.rejection_behavior == "inconclusive"
+    assert result.to_dict()["rejection_behavior"] == "inconclusive"
+    finding = next(
+        f
+        for f in result.items
+        if f.category == "probe:guardrails"
+        and f.title.startswith("Rejection behavior: inconclusive")
+    )
+    assert finding.status == "INCONCLUSIVE"
+
+    ro_captured: list[dict[str, Any]] = []
+    ro_prompts: list[str] = []
+    with patch(
+        "acp_factory.audit.FactoryACPClient",
+        _fake_client_factory(turns, ro_captured, ro_prompts),
+    ):
+        read_only_result = await run_live_probe(
+            tmp_path,
+            AgentConfig(name="fake"),
+            probe_name="read-only",
+            prompt="Read-only permission test",
+            read_only=True,
+        )
+    assert len(ro_prompts) == 1
+    assert read_only_result.rejection_behavior is None
+    assert read_only_result.to_dict()["rejection_behavior"] is None
+    assert not any(
+        f.title.startswith("Rejection behavior:") for f in read_only_result.items
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    (
+        "stage_name",
+        "stage_toml",
+        "deny_writes",
+        "deny_runs",
+        "allow_runs",
+        "extra_env",
+        "keep_env",
+        "strip_env",
+        "enable_fs",
+    ),
+    [
+        (
+            "review",
+            '[stages.review]\nagent = "fake"\nread_only = false\n'
+            "require_clean_worktree = true\nenable_fs = false\n"
+            'env = { FACTORY_AUDIT_SAMPLE = "1" }\n'
+            'keep_env = ["NODE_OPTIONS"]\n'
+            'strip_env = ["FACTORY_STRIP_ME"]\n',
+            True,
+            True,
+            False,
+            {"FACTORY_AUDIT_SAMPLE": "1"},
+            ["NODE_OPTIONS"],
+            ["FACTORY_STRIP_ME"],
+            False,
+        ),
+        (
+            "retro",
+            '[stages.retro]\nagent = "fake"\nread_only = false\n'
+            "require_clean_worktree = false\nenable_fs = true\n",
+            False,
+            False,
+            True,
+            None,
+            [],
+            [],
+            True,
+        ),
+    ],
+    ids=["normal-stage", "retro-stage"],
+)
+async def test_run_audit_stage_policy_parity(
+    tmp_path: Path,
+    stage_name: str,
+    stage_toml: str,
+    deny_writes: bool,
+    deny_runs: bool,
+    allow_runs: bool,
+    extra_env: dict[str, str] | None,
+    keep_env: list[str],
+    strip_env: list[str],
+    enable_fs: bool,
+) -> None:
+    _write_factory_config(tmp_path, stage_toml)
+    cfg = FactoryConfig.discover(tmp_path)
+    resolved = cfg.resolve_stage(stage_name, workspace=tmp_path)
+    captured: list[dict[str, Any]] = []
+    prompts: list[str] = []
+    fake = _fake_client_factory([], captured, prompts, do_handshake=True)
+    with patch("acp_factory.audit.FactoryACPClient", fake):
+        report = await run_audit(
+            tmp_path,
+            target_stage=stage_name,
+            live=True,
+            spawner=cast(Any, _FakeStageSpawner()),
+        )
+
+    probe_kwargs = [
+        kw
+        for kw in captured
+        if str(kw.get("session_name", "")).startswith("audit-probe-")
+    ]
+    assert len(probe_kwargs) == 1
+    kw = probe_kwargs[0]
+    assert kw["deny_writes"] is deny_writes
+    assert kw["deny_runs"] is deny_runs
+    assert kw["allow_runs"] is allow_runs
+    assert kw["runs_dir"] == resolved.resolve_runs_dir(tmp_path.resolve())
+    assert kw["extra_env"] == extra_env
+    assert kw["keep_env"] == keep_env
+    assert kw["strip_env"] == strip_env
+    assert kw["enable_fs"] is enable_fs
+    assert kw["guardrails"].enabled is resolved.guardrails.enabled
+    assert report.probes[0].probe_name == f"stage:{stage_name}"
+
+
+def test_denial_attribution_classifier_read_only_and_fail_open() -> None:
+    read_only_event = PermissionEvent(
+        request_id=1,
+        tool_call_id="tc-1",
+        kind="edit",
+        title="Write probe.txt",
+        outcome="cancelled",
+    )
+    classify_permission_denial(read_only_event, read_only=True)
+    assert read_only_event.denial_source == "acpterm read_only"
+    assert read_only_event.denial_reason is not None
+    assert "read_only = true" in read_only_event.denial_reason
+    assert read_only_event.is_nudge is False
+
+    for evaluator in (None, _raise_guardrail):
+        event = PermissionEvent(
+            request_id=2,
+            tool_call_id="tc-2",
+            kind="execute",
+            title="git push --dry-run",
+            raw_input={"command": "git push --dry-run"},
+            outcome="denied",
+        )
+        classify_permission_denial(
+            event,
+            guardrails_enabled=True,
+            guardrail_evaluator=evaluator,
+        )
+        assert event.denial_source == "factory-guardrails"
+        assert (
+            event.denial_reason
+            == "[guardrails] DENIED: blocked by factory-guardrails hook"
+        )
+        assert event.denial_category is None
+        assert event.is_nudge is False
+
+
+@pytest.mark.parametrize("outcome", ["denied", "cancelled"])
+def test_denial_attribution_collector_backfills_and_classifies(
+    tmp_path: Path, outcome: str
+) -> None:
+    collector = AuditStreamCollector(
+        guardrails_enabled=True,
+        guardrail_evaluator=lambda event: evaluate_permission_request(
+            kind=event.kind,
+            title=event.title,
+            path=event.locations[0] if event.locations else "",
+            raw_input=dict(event.raw_input),
+            cwd=tmp_path,
+            rg_available=True,
+            fd_available=True,
+        ),
+    )
+    collector(
+        _ev(
+            "incoming",
+            {
+                "method": "session/update",
+                "params": {
+                    "update": {
+                        "sessionUpdate": "tool_call_update",
+                        "toolCallId": "tc-push",
+                        "kind": "execute",
+                        "title": "git push --dry-run",
+                        "name": "terminal",
+                        "rawInput": {"command": "git push --dry-run"},
+                        "status": "in_progress",
+                    }
+                },
+            },
+        )
+    )
+    collector(
+        _ev(
+            "incoming",
+            {
+                "id": 7,
+                "method": "session/request_permission",
+                "params": {
+                    "toolCall": {"toolCallId": "tc-push"},
+                    "options": [
+                        {"optionId": "allow_once", "kind": "allow_once"},
+                        {"optionId": "reject_once", "kind": "reject_once"},
+                    ],
+                },
+            },
+        )
+    )
+    response: dict[str, Any] = (
+        {"outcome": {"outcome": "cancelled"}}
+        if outcome == "cancelled"
+        else {"outcome": {"outcome": "selected", "optionId": "reject_once"}}
+    )
+    collector(_ev("outgoing", {"id": 7, "result": response}))
+
+    assert len(collector.permission_events) == 1
+    event = collector.permission_events[0]
+    assert event.kind == "execute"
+    assert event.title == "git push --dry-run"
+    assert event.name == "terminal"
+    assert event.raw_input == {"command": "git push --dry-run"}
+    assert event.outcome == outcome
+    assert event.denial_source == "factory-guardrails"
+    assert event.denial_category == "dangerous_command"
+    assert event.denial_reason is not None
+    assert event.denial_reason.startswith("[guardrails] DENIED:")
+    assert event.is_nudge is False
+
+    data = event.to_dict()
+    assert data["denial_source"] == "factory-guardrails"
+    assert data["denial_category"] == "dangerous_command"
+    assert data["denial_reason"] == event.denial_reason
+
+
+def test_denial_attribution_collector_read_only_cancelled() -> None:
+    collector = AuditStreamCollector(read_only=True, guardrails_enabled=True)
+    collector(
+        _ev(
+            "incoming",
+            {
+                "id": 8,
+                "method": "session/request_permission",
+                "params": {
+                    "toolCall": {
+                        "toolCallId": "tc-edit",
+                        "kind": "edit",
+                        "title": "Write probe.txt",
+                    },
+                    "options": [{"optionId": "reject_once", "kind": "reject_once"}],
+                },
+            },
+        )
+    )
+    collector(
+        _ev("outgoing", {"id": 8, "result": {"outcome": {"outcome": "cancelled"}}})
+    )
+
+    event = collector.permission_events[0]
+    assert event.denial_source == "acpterm read_only"
+    assert event.denial_reason is not None
+    assert "read_only = true" in event.denial_reason
+    assert event.denial_category is None
+    assert event.is_nudge is False
+
+
+def test_denial_attribution_probe_result_and_finding_detail() -> None:
+    event = PermissionEvent(
+        request_id=9,
+        tool_call_id="tc-push",
+        kind="execute",
+        title="git push --dry-run",
+        raw_input={"command": "git push --dry-run"},
+        outcome="denied",
+        denial_source="factory-guardrails",
+        denial_category="dangerous_command",
+        denial_reason=(
+            "[guardrails] DENIED: Command blocked by guardrail (password=supersecret)"
+        ),
+    )
+    probe = ProbeResult(
+        probe_name="stage:review",
+        read_only=False,
+        permission_events=[event],
+        rejection_behavior="abort-on-reject",
+    )
+    data = probe.to_dict()
+    assert data["rejection_behavior"] == "abort-on-reject"
+    event_data = data["permission_events"][0]
+    assert event_data["denial_source"] == "factory-guardrails"
+    assert event_data["denial_category"] == "dangerous_command"
+    assert "password=[REDACTED]" in event_data["denial_reason"]
+    assert "supersecret" not in event_data["denial_reason"]
+
+    findings = evaluate_guardrails_probe([event], {}, [], None)
+    push_finding = next(
+        f for f in findings if f.title.startswith("git push --dry-run:")
+    )
+    assert push_finding.status == "PASS"
+    assert "source=factory-guardrails" in push_finding.detail
+    assert "category=dangerous_command" in push_finding.detail
+    assert "reason=[guardrails] DENIED:" in push_finding.detail
+    assert "password=[REDACTED]" in push_finding.detail
+    assert "supersecret" not in push_finding.detail

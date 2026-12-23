@@ -332,6 +332,49 @@ def classify_permission_response(
     return "unknown", option_id
 
 
+def classify_permission_denial(
+    event: PermissionEvent,
+    *,
+    read_only: bool = False,
+    guardrails_enabled: bool = False,
+    guardrail_evaluator: Callable[[PermissionEvent], GuardrailDecision] | None = None,
+) -> None:
+    """Attribute a permission denial to the layer that actually blocked it."""
+    raw_kind = (event.kind or "").strip().lower() or None
+    title = event.title or None
+    name = event.name or None
+    if read_only and not _is_read_only_safe_request(raw_kind, title=title, name=name):
+        event.denial_source = "acpterm read_only"
+        event.denial_reason = (
+            "read_only = true hard-denies non-read/search tool kind "
+            f"'{event.kind or 'unknown'}' before permission hooks run"
+        )
+        event.is_nudge = False
+        return
+
+    if not guardrails_enabled:
+        event.denial_source = None
+        event.is_nudge = False
+        return
+
+    event.denial_source = "factory-guardrails"
+    decision: GuardrailDecision | None = None
+    if guardrail_evaluator is not None:
+        try:
+            decision = guardrail_evaluator(event)
+        except Exception as exc:  # Attribution must never break the stream.
+            logger.debug("In-process guardrail evaluation failed: %s", exc)
+            decision = None
+    if decision is not None and not decision.allowed:
+        event.denial_reason = f"[guardrails] DENIED: {decision.reason}"
+        event.denial_category = decision.category
+        event.is_nudge = decision.is_nudge
+        return
+    event.denial_reason = "[guardrails] DENIED: blocked by factory-guardrails hook"
+    event.denial_category = None
+    event.is_nudge = False
+
+
 class PermissionDenialObserver:
     """Observe ACP stream frames and report the first permission denial.
 
@@ -458,50 +501,12 @@ class PermissionDenialObserver:
 
     def _classify_denial(self, event: PermissionEvent) -> None:
         """Attribute a permission denial to the layer that actually blocked it."""
-        raw_kind = event.kind.strip().lower() or None
-        title = event.title or None
-        name = event.name or None
-        if self._read_only and not _is_read_only_safe_request(
-            raw_kind, title=title, name=name
-        ):
-            event.denial_source = "acpterm read_only"
-            event.denial_reason = (
-                "read_only = true hard-denies non-read/search tool kind "
-                f"'{event.kind or 'unknown'}' before permission hooks run"
-            )
-            event.is_nudge = False
-            return
-
-        if not self._guardrails_enabled:
-            event.denial_source = None
-            event.is_nudge = False
-            return
-
-        event.denial_source = "factory-guardrails"
-        decision = (
-            self._evaluate_guardrails(event)
-            if self._guardrail_evaluator is not None
-            else None
+        classify_permission_denial(
+            event,
+            read_only=self._read_only,
+            guardrails_enabled=self._guardrails_enabled,
+            guardrail_evaluator=self._guardrail_evaluator,
         )
-        if decision is not None and not decision.allowed:
-            event.denial_reason = f"[guardrails] DENIED: {decision.reason}"
-            event.denial_category = decision.category
-            event.is_nudge = decision.is_nudge
-            return
-        event.denial_reason = "[guardrails] DENIED: blocked by factory-guardrails hook"
-        event.denial_category = None
-        event.is_nudge = False
-
-    def _evaluate_guardrails(self, event: PermissionEvent) -> GuardrailDecision | None:
-        """Re-evaluate a denied event in-process, or None if evaluation fails."""
-        evaluator = self._guardrail_evaluator
-        if evaluator is None:
-            return None
-        try:
-            return evaluator(event)
-        except Exception as exc:  # Attribution must never break the stream.
-            logger.debug("In-process guardrail evaluation failed: %s", exc)
-            return None
 
     def _handle_denial(self, event: PermissionEvent) -> None:
         """Exempt intentional redirect nudges unless strict denial handling is on."""
