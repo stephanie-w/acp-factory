@@ -8,6 +8,7 @@ from collections import Counter
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+from urllib.parse import urlparse
 
 from pydantic import BaseModel, Field, field_validator
 
@@ -593,11 +594,13 @@ def format_blocker_ref(
 
 
 def extract_repo_slug(url: str) -> str | None:
-    """Extract a lowercased `owner/repo` slug from a GitHub issue URL."""
-    if not url or "github.com/" not in url:
+    """Extract a lowercased `owner/repo` slug from a GitHub or GHES URL."""
+    if not url:
         return None
-    tail = url.split("github.com/", 1)[1].strip("/")
-    parts = tail.split("/")
+    parsed = urlparse(url.strip())
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        return None
+    parts = parsed.path.removeprefix("/").split("/")
     if len(parts) >= 2 and parts[0] and parts[1]:
         return f"{parts[0]}/{parts[1]}".lower()
     return None

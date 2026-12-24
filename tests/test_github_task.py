@@ -3929,3 +3929,77 @@ async def test_branch_review_base_branch_resolution(
             dry_run=False,
         )
         assert mock_pr.call_args.kwargs["base"] == expected
+
+
+@pytest.mark.parametrize(
+    ("url", "expected"),
+    [
+        ("https://github.com/acme/api/issues/42", "acme/api"),
+        ("https://github.com/Acme/My.Repo/pull/7?w=1#top", "acme/my.repo"),
+        ("https://github.corp.example.com/org/service/issues/12", "org/service"),
+        ("https://ghe.internal:8443/Team-A/Core_Lib/pull/99", "team-a/core_lib"),
+        ("http://git.company.local/owner/repo/", "owner/repo"),
+        ("", None),
+        ("not-a-url", None),
+        ("ftp://github.com/owner/repo/issues/1", None),
+        ("https://github.com/only-owner", None),
+        ("https://github.com/only-owner/", None),
+        ("https://github.com//repo/issues/1", None),
+        ("https://github.com/owner//issues/1", None),
+        ("https:///owner/repo/issues/1", None),
+    ],
+)
+def test_extract_repo_slug_supports_github_and_ghes(
+    url: str, expected: str | None
+) -> None:
+    from acp_factory.task import extract_repo_slug
+
+    assert extract_repo_slug(url) == expected
+
+
+def test_ghes_issue_blockers_and_admission_resolve_same_repo() -> None:
+    from acp_factory.github import build_repo_admission
+    from acp_factory.task import format_blocker_ref
+
+    raw_blocker = {
+        "number": 10,
+        "title": "Prerequisite",
+        "state": "OPEN",
+        "body": "",
+        "labels": [{"name": "factory:build"}],
+        "comments": [],
+        "url": "https://github.corp.example.com/Org/Service/issues/10",
+        "blockedBy": [],
+    }
+    raw_dependent = {
+        "number": 11,
+        "title": "Follow-up",
+        "state": "OPEN",
+        "body": "",
+        "labels": [{"name": "factory:spec"}],
+        "comments": [],
+        "url": "https://github.corp.example.com/Org/Service/issues/11",
+        "blockedBy": [
+            {
+                "number": 10,
+                "state": "OPEN",
+                "url": "https://github.corp.example.com/Org/Service/issues/10",
+            }
+        ],
+    }
+
+    blocker_task = TaskContext.from_gh_json(raw_blocker)
+    dependent_task = TaskContext.from_gh_json(raw_dependent)
+
+    assert len(dependent_task.blocked_by) == 1
+    assert dependent_task.blocked_by[0].repo_slug == "org/service"
+    assert (
+        format_blocker_ref(
+            dependent_task.blocked_by[0], current_repo_slug="org/service"
+        )
+        == "#10"
+    )
+
+    admission = build_repo_admission("org/service", [blocker_task, dependent_task])
+    assert [t.issue_number for t in admission.actionable_issues] == [10]
+    assert [b.task.issue_number for b in admission.blocked_issues] == [11]

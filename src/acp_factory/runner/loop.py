@@ -197,13 +197,9 @@ async def run_issue_stage(
     task: TaskContext = await gh.fetch_issue(
         issue_number, cwd=resolved_workspace, repo_slug=repo_slug
     )
-    effective_repo_slug = repo_slug
-    if not effective_repo_slug and task.url and "github.com/" in task.url:
-        parts = task.url.split("github.com/", 1)[1].split("/")
-        if len(parts) >= 2:
-            effective_repo_slug = f"{parts[0]}/{parts[1]}"
-    if not effective_repo_slug:
-        effective_repo_slug = resolved_workspace.name
+    effective_repo_slug = (
+        repo_slug or extract_repo_slug(task.url) or resolved_workspace.name
+    )
 
     factory_labels = [lbl for lbl in task.labels if lbl.startswith("factory:")]
     if task.state.upper() != "CLOSED" and len(factory_labels) > 1 and not force:
