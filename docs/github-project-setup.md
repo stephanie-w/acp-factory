@@ -9,33 +9,53 @@ This guide outlines how to monitor `acp-factory` across repositories using **ins
 GitHub's global issue search can query across **all repositories** under your account (`stephanie-w`) simultaneously. You can save these direct URLs as bookmarks in your browser for an instant, real-time dashboard:
 
 ### 🛑 Filter 1: Human Action Required (Inbox)
-> **Direct Link**: [Issues requiring human decision](https://github.com/issues?q=is%3Aopen+user%3Astephanie-w+label%3Afactory%3Aspec-ready%2Cfactory%3Apr-ready%2Cfactory%3Aneeds-human)
+> **Direct Link**: [Issues requiring human decision](https://github.com/issues?q=is%3Aopen+user%3Astephanie-w+label%3Afactory%3Aspec-ready%2Cfactory%3Aplan-ready%2Cfactory%3Apr-ready%2Cfactory%3Aneeds-human)
 * **Search Query**:
   ```text
-  is:open user:stephanie-w label:factory:spec-ready,factory:pr-ready,factory:needs-human
+  is:open user:stephanie-w label:factory:spec-ready,factory:plan-ready,factory:pr-ready,factory:needs-human
   ```
 * **Shows**:
-  * `factory:spec-ready` — **Gate 1**: Architectural spec is ready for your review and approval.
+  * `factory:spec-ready` / `factory:plan-ready` — **Gate 1**: Architectural spec or refactor plan is ready for your review and approval.
   * `factory:pr-ready` — **Gate 2**: Reviewed PR is published with `Reviewed-SHA`; ready for you to merge.
-  * `factory:needs-human` — Escalation: Open questions, token budget cap breached, or 3-round review cap hit.
+  * `factory:needs-human` — Escalation: Open questions, budget cap breach, 3-round review limit, dirty-worktree/integrity abort, or exhausted retries.
 
 ---
 
-### 🚀 Filter 2: All Active / In-Flight Factory Tasks
-> **Direct Link**: [All active agent stages across repositories](https://github.com/issues?q=is%3Aopen+user%3Astephanie-w+label%3Afactory%3Atriage%2Cfactory%3Aspec%2Cfactory%3Abuild%2Cfactory%3Areview)
+### ⚠️ Filter 2: Escalations Only (`factory:needs-human`)
+> **Direct Link**: [Escalated issues across all repositories](https://github.com/issues?q=is%3Aopen+user%3Astephanie-w+label%3Afactory%3Aneeds-human)
 * **Search Query**:
   ```text
-  is:open user:stephanie-w label:factory:triage,factory:spec,factory:build,factory:review
+  is:open user:stephanie-w label:factory:needs-human
   ```
-* **Shows**: Issues currently being triaged, specified, built in worktrees, or reviewed by agents.
+* **Shows**: Only blocked issues that need human triage, answers, or failure investigation (see [Section 5](#5-investigating-factoryneeds-human-escalations)).
 
 ---
 
-### 📋 Filter 3: Single Repository Scope (e.g. `acp-factory`)
-> **Direct Link**: [All factory issues in acp-factory](https://github.com/stephanie-w/acp-factory/issues?q=is%3Aissue+label%3Afactory%3Atriage%2Cfactory%3Aspec%2Cfactory%3Aspec-ready%2Cfactory%3Abuild%2Cfactory%3Areview%2Cfactory%3Apr-ready%2Cfactory%3Aneeds-human%2Cfactory%3Adone)
+### 🚀 Filter 3: All Active / In-Flight Factory Tasks
+> **Direct Link**: [All active agent stages across repositories](https://github.com/issues?q=is%3Aopen+user%3Astephanie-w+label%3Afactory%3Atriage%2Cfactory%3Aspec%2Cfactory%3Abuild%2Cfactory%3Areview%2Cfactory%3Arefactor-plan%2Cfactory%3Arefactor-apply%2Cfactory%3Arefactor-review)
 * **Search Query**:
   ```text
-  repo:stephanie-w/acp-factory is:issue label:factory:triage,factory:spec,factory:spec-ready,factory:build,factory:review,factory:pr-ready,factory:needs-human,factory:done
+  is:open user:stephanie-w label:factory:triage,factory:spec,factory:build,factory:review,factory:refactor-plan,factory:refactor-apply,factory:refactor-review
+  ```
+* **Shows**: Issues currently being triaged, specified/planned, built/refactored in worktrees, or reviewed by agents.
+
+---
+
+### 🌐 Filter 4: Global Fleet Status (All Open Factory Issues)
+> **Direct Link**: [All open factory-managed issues](https://github.com/issues?q=is%3Aopen+user%3Astephanie-w+label%3Afactory%3Atriage%2Cfactory%3Aspec%2Cfactory%3Aspec-ready%2Cfactory%3Abuild%2Cfactory%3Areview%2Cfactory%3Arefactor-plan%2Cfactory%3Aplan-ready%2Cfactory%3Arefactor-apply%2Cfactory%3Arefactor-review%2Cfactory%3Apr-ready%2Cfactory%3Aneeds-human%2Cfactory%3Adone)
+* **Search Query**:
+  ```text
+  is:open user:stephanie-w label:factory:triage,factory:spec,factory:spec-ready,factory:build,factory:review,factory:refactor-plan,factory:plan-ready,factory:refactor-apply,factory:refactor-review,factory:pr-ready,factory:needs-human,factory:done
+  ```
+* **Shows**: A single cross-repository view of every open issue currently managed by the factory (replace `user:stephanie-w` with `org:<your-org>` for organization-owned fleets).
+
+---
+
+### 📋 Filter 5: Single Repository Scope (e.g. `acp-factory`)
+> **Direct Link**: [All factory issues in acp-factory](https://github.com/stephanie-w/acp-factory/issues?q=is%3Aissue+label%3Afactory%3Atriage%2Cfactory%3Aspec%2Cfactory%3Aspec-ready%2Cfactory%3Abuild%2Cfactory%3Areview%2Cfactory%3Arefactor-plan%2Cfactory%3Aplan-ready%2Cfactory%3Arefactor-apply%2Cfactory%3Arefactor-review%2Cfactory%3Apr-ready%2Cfactory%3Aneeds-human%2Cfactory%3Adone)
+* **Search Query**:
+  ```text
+  repo:stephanie-w/acp-factory is:issue label:factory:triage,factory:spec,factory:spec-ready,factory:build,factory:review,factory:refactor-plan,factory:plan-ready,factory:refactor-apply,factory:refactor-review,factory:pr-ready,factory:needs-human,factory:done
   ```
 
 ---
@@ -48,11 +68,16 @@ Without opening a browser, you can inspect the current workspace or the entire m
   ```bash
   uv run acp-factory status
   ```
-* **Multi-Repo Fleet Dashboard** *(Available in `feat/fleet-orchestration`)*:
+* **Multi-Repo Fleet Dashboard**:
   ```bash
   uv run acp-factory status --fleet
   ```
-  Outputs an instant, color-coded status table showing every repository, active issue number, stage label, worktree status, and open PR link.
+  Outputs an instant, color-coded status table showing every repository, active issue number, flow, stage label, blockers, and gate/escalation state.
+* **Cross-Repo Run History**:
+  ```bash
+  uv run acp-factory history --fleet --short
+  ```
+  Merges local run records across every repository in `[fleet.repositories]` into a single newest-first timeline (`Run ID`, `Flow`, `Stage`, `Issue`, `Repo`, `Result`).
 
 ---
 
@@ -96,7 +121,7 @@ Run the fleet dashboard to see all repositories, active stages, human gates, and
 ```bash
 uv run acp-factory status --fleet
 ```
-*(Or open the **[Human Action Required Inbox](https://github.com/issues?q=is%3Aopen+user%3Astephanie-w+label%3Afactory%3Aspec-ready%2Cfactory%3Apr-ready%2Cfactory%3Aneeds-human)** bookmark above.)*
+*(Or open the **[Human Action Required Inbox](https://github.com/issues?q=is%3Aopen+user%3Astephanie-w+label%3Afactory%3Aspec-ready%2Cfactory%3Aplan-ready%2Cfactory%3Apr-ready%2Cfactory%3Aneeds-human)** bookmark above.)*
 
 Focus on the three labels that require human decisions:
 1. `factory:pr-ready` (**Human Gate 2** — code is built & reviewed)
@@ -132,9 +157,9 @@ Always review and merge `factory:pr-ready` PRs **first**. Because `acp-factory` 
      gh issue edit <id> -R owner/repo --remove-label factory:spec-ready --add-label factory:spec
      ```
 * **For `factory:needs-human` (Escalations)**:
-  1. Read `## Open Questions` (or review findings) in the Issue Body.
-  2. Reply in a standard GitHub issue comment with your decision.
-  3. Re-trigger the stage:
+  1. Check the Issue Body (and linked PR body if one exists) for `## Open Questions`, review findings, or an escalation banner. If no diagnostic appears on GitHub (e.g. exhausted build retries), inspect the local run logs as described in [Section 5](#5-investigating-factoryneeds-human-escalations).
+  2. Reply in a standard GitHub issue comment with your decision or guidance.
+  3. Re-trigger the appropriate stage:
      ```bash
      gh issue edit <id> -R owner/repo --remove-label factory:needs-human --add-label factory:spec
      ```
@@ -175,7 +200,66 @@ This pass automatically:
 
 ---
 
-## 5. Daily Operator Cheat Sheet
+## 5. Investigating `factory:needs-human` Escalations
+
+When an issue is flagged `factory:needs-human` in fleet mode, investigate in two steps: **GitHub first**, then **local run artifacts** if GitHub only shows the label change.
+
+### Step 1: Check GitHub (Structured Escalations)
+Most escalations write their diagnostic directly into GitHub before applying `factory:needs-human`:
+
+| Escalation cause | Where to read it on GitHub |
+| :--- | :--- |
+| **Triage** (`DUPLICATE`, `TOO_BIG`, `NEEDS_HUMAN`) | Issue body (`<!-- factory:start -->` block, e.g. `### Questions for Human`) |
+| **Spec / Refactor Plan** (`NEEDS_HUMAN`) | Issue body (`## Open Questions` with 2–3 options & recommendation) |
+| **Review** (`NEEDS_HUMAN` or 3-round circuit breaker) | **PR body** (`<!-- factory:review:start/end -->`) if a PR exists; otherwise Issue body (`<!-- factory:findings:start/end -->`) |
+| **Budget cap breached** | Issue body (`## Budget Escalation` with tokens, cost, and turns) |
+| **Dirty worktree (2nd consecutive abort)** | Issue body (`## Dirty Worktree Escalation` with `git status` paths) |
+| **Pre-publish integrity drift** (`HEAD` changed during review) | Issue body (SHA / dirty-tree mismatch diagnostic) |
+
+### Step 2: Check Local Run Artifacts (Generic Failures & Exhausted Retries)
+If a stage fails **without** a structured verdict—such as `build` exhausting its retry attempts on failing checks, or an agent session aborting with empty output—the orchestrator flips the label to `factory:needs-human` without editing the GitHub issue body.
+
+To see what failed on the machine running the fleet:
+
+1. **Locate the failed run across all fleet repos:**
+   ```bash
+   uv run acp-factory history --fleet --short
+   ```
+   Find the matching `Issue`, `Repo`, and `Run ID` (marked failed).
+
+2. **Inspect the run in that repository's checkout** (`inspect` is scoped to a single workspace, so pass `-w`):
+   ```bash
+   # Failed tool calls (non-zero exit codes / errors)
+   uv run acp-factory inspect <run-id> -w ~/DEV/<repo> --failed
+
+   # Agent's final response or reasoning
+   uv run acp-factory inspect <run-id> -w ~/DEV/<repo> --response
+   uv run acp-factory inspect <run-id> -w ~/DEV/<repo> --thoughts
+
+   # Specific prompt check (if applicable)
+   uv run acp-factory inspect <run-id> -w ~/DEV/<repo> --check <slug-or-index>
+   ```
+
+3. **Inspect raw artifacts directly** under that repo's resolved `runs_dir` (`$XDG_DATA_HOME/acp-factory/runs/<repo-slug>-<hash12>/<run-id>/`, or legacy `<repo>/.factory/runs/<run-id>/`):
+   - `run.json` — top-level `failure_reason`, `failure_kind`, `attempts_used`, and `usage`
+   - `attempt-N/check-<n>-<slug>.log` — exact lint, typecheck, test, or validator failure output
+   - `attempt-N/transcript.summary.json` / `transcript.md` — full agent trace (see [`docs/transcript-inspection.md`](transcript-inspection.md) for `jq` recipes)
+
+### Step 3: Recover and Re-Trigger
+Once you have answered open questions, fixed an environment/config issue, or adjusted `[budget]` limits:
+1. Leave a comment on the GitHub issue with your decision or context (the next stage reads issue comments).
+2. Swap `factory:needs-human` back to the stage you want to re-run (e.g. `factory:spec`, `factory:build`, `factory:refactor-plan`, or `factory:refactor-apply`):
+   ```bash
+   gh issue edit <id> -R owner/repo --remove-label factory:needs-human --add-label factory:build
+   ```
+3. Wait for the next scheduled `acp-factory next --fleet` pass, or run it immediately:
+   ```bash
+   uv run acp-factory issue <id> -w ~/DEV/<repo>
+   ```
+
+---
+
+## 6. Daily Operator Cheat Sheet
 
 | Situation | Filter / Column | Your Action |
 | :--- | :--- | :--- |
