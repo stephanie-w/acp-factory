@@ -12,8 +12,10 @@ from .task import (
     LABEL_COMPLETED,
     MAX_REVIEW_ROUNDS,
     _mask_code_blocks,
+    format_seen_trees,
     parse_factory_meta,
     parse_review_round,
+    parse_seen_trees,
     replace_factory_findings,
     set_factory_meta,
     strip_factory_findings,
@@ -281,6 +283,7 @@ def parse_stage_verdict(
     current_factory_block: str = "",
     *,
     reviewed_sha: str | None = None,
+    reviewed_tree: str | None = None,
     max_review_rounds: int | None = None,
     flow: FlowConfig | None = None,
 ) -> StageVerdict:
@@ -405,7 +408,10 @@ def parse_stage_verdict(
                 stage=_stage_slug_from_label(transition.label),
                 review_round=str(review_round),
                 last_reviewed_sha=reviewed_sha,
+                seen_trees="",
             )
+        elif "seen_trees" in meta:
+            clean_block = set_factory_meta(clean_block, seen_trees="")
         return StageVerdict(
             stage=stage,
             status=status,
@@ -426,6 +432,10 @@ def parse_stage_verdict(
         else (transition.max_rounds or MAX_REVIEW_ROUNDS)
     )
     new_round = review_round + 1
+    updated_seen_trees = list(parse_seen_trees(meta))
+    if reviewed_tree and reviewed_tree not in updated_seen_trees:
+        updated_seen_trees.append(reviewed_tree)
+    seen_trees_value = format_seen_trees(updated_seen_trees)
     findings_block = replace_factory_findings(
         current_factory_block,
         cleaned_body,
@@ -443,6 +453,7 @@ def parse_stage_verdict(
             stage=_stage_slug_from_label(transition.on_max_rounds_label),
             review_round=str(new_round),
             last_reviewed_sha=reviewed_sha or "",
+            seen_trees=seen_trees_value,
         )
         return StageVerdict(
             stage=stage,
@@ -463,6 +474,7 @@ def parse_stage_verdict(
         stage=_stage_slug_from_label(transition.label),
         review_round=str(new_round),
         last_reviewed_sha=reviewed_sha or "",
+        seen_trees=seen_trees_value,
     )
     return StageVerdict(
         stage=stage,

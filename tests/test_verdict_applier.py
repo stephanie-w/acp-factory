@@ -31,6 +31,7 @@ from acp_factory.task import (
     LABEL_SPEC_READY,
     TaskContext,
     parse_factory_meta,
+    parse_seen_trees,
     render_diff_blast_radius_escalation,
     set_factory_meta,
 )
@@ -315,6 +316,190 @@ async def test_apply_dirty_worktree_abort_dry_run_does_not_transition(
     assert outcome.stage_verdict.target_label == LABEL_NEEDS_HUMAN
     assert fake.transitions == []
     assert fake.updated_blocks == []
+
+
+def _review_task_with_seen_trees(issue_number: int, seen_trees: str) -> TaskContext:
+    return TaskContext(
+        issue_number=issue_number,
+        title="Review",
+        labels=["factory:review"],
+        factory_block=set_factory_meta(
+            "## Specification\n- Keep API.",
+            stage="review",
+            review_round="2",
+            last_reviewed_sha="sha-1",
+            seen_trees=seen_trees,
+            tokens="50",
+        ),
+    )
+
+
+async def test_run_issue_stage_oscillation_aborts_noop_retry_before_review(
+    tmp_path: Path,
+) -> None:
+    """A repeated latest tree (no-op retry) escalates before spawning the reviewer."""
+    (tmp_path / ".worktrees" / "issue-31").mkdir(parents=True)
+    task = _review_task_with_seen_trees(31, "tree-a,tree-b")
+    fake = _FakeGitHubAdapter(task)
+
+    with (
+        patch(
+            "acp_factory.runner.loop.run_factory",
+            new=AsyncMock(side_effect=AssertionError("reviewer must not be spawned")),
+        ),
+        patch(
+            "acp_factory.runner.integrity.get_head_sha",
+            new=AsyncMock(return_value="sha-3"),
+        ),
+        patch(
+            "acp_factory.runner.integrity.get_head_tree_sha",
+            new=AsyncMock(return_value="tree-b"),
+        ),
+        patch(
+            "acp_factory.runner.integrity.is_worktree_clean",
+            new=AsyncMock(return_value=True),
+        ),
+    ):
+        outcome = await run_issue_stage(tmp_path, 31, github=fake, offline=True)
+
+    assert outcome.succeeded is False
+    assert outcome.exit_code == 1
+    assert outcome.attempts_used == 0
+    assert outcome.stage_verdict is not None
+    assert outcome.stage_verdict.status == "needs_human"
+    assert outcome.stage_verdict.target_label == LABEL_NEEDS_HUMAN
+    assert fake.transitions == [LABEL_NEEDS_HUMAN]
+    updated = fake.updated_blocks[0]
+    assert "## Review Oscillation Escalation" in updated
+    assert "no-op retry" in updated
+    assert "sha-3" in updated
+    assert "tree-b" in updated
+    assert "Round 2" in updated
+    meta = parse_factory_meta(updated)
+    assert meta["stage"] == "needs-human"
+    assert parse_seen_trees(meta) == ("tree-a", "tree-b")
+    assert meta["review_round"] == "2"
+    assert meta["last_reviewed_sha"] == "sha-1"
+    assert meta["tokens"] == "50"
+    assert outcome.dry_run_plan is None
+
+
+async def test_run_issue_stage_oscillation_aborts_a_b_a_dry_run(
+    tmp_path: Path,
+) -> None:
+    """Reverting to an earlier rejected tree is an oscillation and dry-run mutates nothing."""
+    (tmp_path / ".worktrees" / "issue-32").mkdir(parents=True)
+    task = _review_task_with_seen_trees(32, "tree-a,tree-b")
+    fake = _FakeGitHubAdapter(task)
+
+    with (
+        patch(
+            "acp_factory.runner.loop.run_factory",
+            new=AsyncMock(side_effect=AssertionError("reviewer must not be spawned")),
+        ),
+        patch(
+            "acp_factory.runner.integrity.get_head_sha",
+            new=AsyncMock(return_value="sha-3"),
+        ),
+        patch(
+            "acp_factory.runner.integrity.get_head_tree_sha",
+            new=AsyncMock(return_value="tree-a"),
+        ),
+        patch(
+            "acp_factory.runner.integrity.is_worktree_clean",
+            new=AsyncMock(return_value=True),
+        ),
+    ):
+        outcome = await run_issue_stage(
+            tmp_path,
+            32,
+            github=fake,
+            dry_run=True,
+            offline=True,
+        )
+
+    assert outcome.succeeded is False
+    assert outcome.attempts_used == 0
+    assert outcome.stage_verdict is not None
+    assert outcome.stage_verdict.target_label == LABEL_NEEDS_HUMAN
+    assert outcome.dry_run_plan is not None
+    assert outcome.dry_run_plan.verdict_status == "needs_human"
+    assert "oscillation" in outcome.dry_run_plan.updated_factory_block
+    assert "Round 1" in outcome.dry_run_plan.updated_factory_block
+    assert fake.transitions == []
+    assert fake.updated_blocks == []
+
+
+async def test_run_issue_stage_distinct_tree_advances_to_review(
+    tmp_path: Path,
+) -> None:
+    """A never-seen tree proceeds into run_factory normally."""
+    (tmp_path / ".worktrees" / "issue-33").mkdir(parents=True)
+    task = _review_task_with_seen_trees(33, "tree-a")
+    fake = _FakeGitHubAdapter(task)
+    outcome = _success("### Findings\n- None.\n\nSTATUS: ACCEPTED")
+    mock_run = AsyncMock(return_value=outcome)
+
+    with (
+        patch("acp_factory.runner.loop.run_factory", new=mock_run),
+        patch(
+            "acp_factory.runner.integrity.get_head_sha",
+            new=AsyncMock(return_value="sha-2"),
+        ),
+        patch(
+            "acp_factory.runner.integrity.get_head_tree_sha",
+            new=AsyncMock(return_value="tree-b"),
+        ),
+        patch(
+            "acp_factory.runner.integrity.is_worktree_clean",
+            new=AsyncMock(return_value=True),
+        ),
+    ):
+        result = await run_issue_stage(tmp_path, 33, github=fake, offline=True)
+
+    mock_run.assert_awaited_once()
+    assert result.stage_verdict is not None
+    assert result.stage_verdict.target_label == LABEL_PR_READY
+    assert "seen_trees" not in parse_factory_meta(fake.updated_blocks[0])
+
+
+async def test_run_issue_stage_dirty_repeated_tree_still_dirty_aborts(
+    tmp_path: Path,
+) -> None:
+    """Dirty worktree handling takes precedence over oscillation detection."""
+    (tmp_path / ".worktrees" / "issue-34").mkdir(parents=True)
+    task = _review_task_with_seen_trees(34, "tree-a")
+    fake = _FakeGitHubAdapter(task)
+
+    with (
+        patch(
+            "acp_factory.runner.loop.run_factory",
+            new=AsyncMock(side_effect=AssertionError("reviewer must not be spawned")),
+        ),
+        patch(
+            "acp_factory.runner.integrity.get_head_sha",
+            new=AsyncMock(return_value="sha-2"),
+        ),
+        patch(
+            "acp_factory.runner.integrity.get_head_tree_sha",
+            new=AsyncMock(return_value="tree-a"),
+        ),
+        patch(
+            "acp_factory.runner.integrity.is_worktree_clean",
+            new=AsyncMock(return_value=False),
+        ),
+        patch(
+            "acp_factory.runner.integrity.list_dirty_worktree_files",
+            new=AsyncMock(return_value=(" M src/app.py",)),
+        ),
+    ):
+        outcome = await run_issue_stage(tmp_path, 34, github=fake, offline=True)
+
+    assert outcome.stage_verdict is not None
+    assert outcome.stage_verdict.status == "dirty_worktree"
+    assert fake.transitions == [LABEL_BUILD]
+    assert "## Review Oscillation Escalation" not in fake.updated_blocks[0]
+    assert "## Dirty Worktree Abort" in fake.updated_blocks[0]
 
 
 async def test_apply_stage_outcome_success_updates_block_and_transitions(

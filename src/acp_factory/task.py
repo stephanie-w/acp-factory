@@ -157,6 +157,17 @@ def render_factory_meta(**fields: str) -> str:
     return f"<!-- factory:meta {inner} -->"
 
 
+def parse_seen_trees(meta: dict[str, str]) -> tuple[str, ...]:
+    """Parse comma-separated reviewed Git tree hashes from factory meta."""
+    raw = meta.get("seen_trees", "")
+    return tuple(token.strip() for token in raw.split(",") if token.strip())
+
+
+def format_seen_trees(trees: Sequence[str]) -> str:
+    """Format reviewed Git tree hashes for storage in `factory:meta`."""
+    return ",".join(tree.strip() for tree in trees if tree.strip())
+
+
 def set_factory_meta(factory_block: str, **updates: str) -> str:
     """Merge `updates` into the factory block's meta comment, replacing it in place."""
     existing = parse_factory_meta(factory_block)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -12,7 +13,15 @@ from ..task import (
     strip_factory_findings,
 )
 from ..verdict import StageVerdict
-from .worktree import get_head_sha, is_worktree_clean, list_dirty_worktree_files
+from .worktree import (
+    WorktreeError,
+    get_head_sha,
+    get_head_tree_sha,
+    is_worktree_clean,
+    list_dirty_worktree_files,
+)
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -23,6 +32,7 @@ class ReviewSnapshot:
     head_sha: str
     clean: bool
     dirty_files: tuple[str, ...] = ()
+    tree_sha: str = ""
 
     def dirty_failure_reason(self) -> str:
         """Return the pre-review abort message for a dirty working tree."""
@@ -80,6 +90,11 @@ class IntegrityDrift:
 async def snapshot_review_tree(path: Path) -> ReviewSnapshot:
     """Capture HEAD, cleanliness, and dirty files for `path` before review starts."""
     head_sha = await get_head_sha(path)
+    try:
+        tree_sha = await get_head_tree_sha(path)
+    except WorktreeError as exc:
+        logger.warning("Could not read HEAD^{tree} in %s: %s", path, exc)
+        tree_sha = ""
     clean = await is_worktree_clean(path)
     dirty_files = () if clean else await list_dirty_worktree_files(path)
     return ReviewSnapshot(
@@ -87,6 +102,7 @@ async def snapshot_review_tree(path: Path) -> ReviewSnapshot:
         head_sha=head_sha,
         clean=clean,
         dirty_files=dirty_files,
+        tree_sha=tree_sha,
     )
 
 
