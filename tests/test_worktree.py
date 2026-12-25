@@ -18,6 +18,8 @@ from acp_factory.runner.worktree import (
     WorktreeError,
     WorktreeManager,
     ensure_workspace_git_sync,
+    fetch_workspace_origin,
+    is_worktree_clean,
     resolve_base_branch,
     resolve_base_ref,
 )
@@ -293,6 +295,64 @@ def _push_remote_commit(
 
 
 @pytest.mark.parametrize(
+    ("change_kind", "expected_strict", "expected_ignore_untracked"),
+    [
+        ("none", True, True),
+        ("untracked", False, True),
+        ("unstaged", False, False),
+        ("staged", False, False),
+    ],
+    ids=["clean", "untracked_only", "tracked_unstaged", "tracked_staged"],
+)
+async def test_is_worktree_clean_include_untracked(
+    tmp_path: Path,
+    change_kind: str,
+    expected_strict: bool,
+    expected_ignore_untracked: bool,
+) -> None:
+    repo = _init_repo(tmp_path / "repo")
+    if change_kind == "untracked":
+        (repo / "scratch.tmp").write_text("scratch\n", encoding="utf-8")
+    elif change_kind == "unstaged":
+        (repo / "README.md").write_text("modified\n", encoding="utf-8")
+    elif change_kind == "staged":
+        (repo / "README.md").write_text("staged\n", encoding="utf-8")
+        _git("add", "README.md", cwd=repo)
+
+    assert await is_worktree_clean(repo) is expected_strict
+    assert (
+        await is_worktree_clean(repo, include_untracked=False)
+        is expected_ignore_untracked
+    )
+
+
+@pytest.mark.parametrize(
+    ("mode", "offline", "expected"),
+    [
+        ("offline", True, False),
+        ("non_git", False, False),
+        ("no_remote", False, False),
+        ("with_origin", False, True),
+    ],
+    ids=["offline", "not_git_repo", "no_remote", "with_origin"],
+)
+async def test_fetch_workspace_origin_cases(
+    tmp_path: Path, mode: str, offline: bool, expected: bool
+) -> None:
+    if mode == "non_git":
+        target = tmp_path / "non_git"
+        target.mkdir()
+    elif mode == "no_remote":
+        target = _init_repo(tmp_path / "local_no_remote")
+    elif mode == "with_origin":
+        _, target = _setup_remote_and_local(tmp_path)
+    else:
+        _, target = _setup_remote_and_local(tmp_path)
+
+    assert await fetch_workspace_origin(target, offline=offline) is expected
+
+
+@pytest.mark.parametrize(
     ("mode", "offline"),
     [
         ("non_git", True),
@@ -329,6 +389,43 @@ async def test_ensure_workspace_git_sync_auto_fast_forwards(tmp_path: Path) -> N
     synced = await ensure_workspace_git_sync(local)
     assert synced == 1
     assert (local / "feature.txt").read_text(encoding="utf-8") == "upstream feature\n"
+
+
+async def test_ensure_workspace_git_sync_fast_forwards_with_unrelated_untracked_files(
+    tmp_path: Path,
+) -> None:
+    bare, local = _setup_remote_and_local(tmp_path)
+    _push_remote_commit(
+        bare,
+        tmp_path,
+        "feature.txt",
+        "upstream feature\n",
+        "feat: new upstream feature",
+    )
+    (local / "scratch.tmp").write_text("local scratch\n", encoding="utf-8")
+
+    synced = await ensure_workspace_git_sync(local)
+
+    assert synced == 1
+    assert (local / "feature.txt").read_text(encoding="utf-8") == "upstream feature\n"
+    assert (local / "scratch.tmp").read_text(encoding="utf-8") == "local scratch\n"
+
+
+async def test_ensure_workspace_git_sync_colliding_untracked_file_aborts(
+    tmp_path: Path,
+) -> None:
+    bare, local = _setup_remote_and_local(tmp_path)
+    _push_remote_commit(
+        bare,
+        tmp_path,
+        "feature.txt",
+        "upstream feature\n",
+        "feat: new upstream feature",
+    )
+    (local / "feature.txt").write_text("local untracked collision\n", encoding="utf-8")
+
+    with pytest.raises(GitSyncError, match="could not fast-forward"):
+        await ensure_workspace_git_sync(local)
 
 
 async def test_ensure_workspace_git_sync_dirty_aborts(tmp_path: Path) -> None:
