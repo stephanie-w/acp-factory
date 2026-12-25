@@ -45,6 +45,11 @@ prompt = "prompts/build.md"
 checks = ["lint", "test"]
 thought_max_chars = 100
 
+[stages.build.env]
+GIT_CONFIG_COUNT = "1"
+GIT_CONFIG_KEY_0 = "core.hooksPath"
+GIT_CONFIG_VALUE_0 = "/dev/null"
+
 [stages.review]
 agent = "opencode"
 mode = "plan"
@@ -112,6 +117,11 @@ skills = ["refactor-builder"]
 prompt = "prompts/refactor-apply.md"
 checks = ["lint", "test"]
 thought_max_chars = 100
+
+[stages.refactor-apply.env]
+GIT_CONFIG_COUNT = "1"
+GIT_CONFIG_KEY_0 = "core.hooksPath"
+GIT_CONFIG_VALUE_0 = "/dev/null"
 
 [stages.refactor-review]
 agent = "opencode"
