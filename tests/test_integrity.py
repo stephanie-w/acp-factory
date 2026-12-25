@@ -19,7 +19,11 @@ from acp_factory.runner.integrity import (
 )
 from acp_factory.runner.loop import run_branch_review
 from acp_factory.runner.orchestrator import FactoryRunOutcome
-from acp_factory.runner.worktree import list_dirty_worktree_files
+from acp_factory.runner.worktree import (
+    WorktreeError,
+    get_head_tree_sha,
+    list_dirty_worktree_files,
+)
 from acp_factory.task import LABEL_NEEDS_HUMAN, parse_factory_meta
 
 
@@ -89,6 +93,62 @@ async def test_list_dirty_worktree_files_returns_empty_for_non_git_dir(
     tmp_path: Path,
 ) -> None:
     assert await list_dirty_worktree_files(tmp_path) == ()
+
+
+async def test_snapshot_review_tree_captures_tree_sha(tmp_path: Path) -> None:
+    with (
+        patch(
+            "acp_factory.runner.integrity.get_head_sha",
+            new=AsyncMock(return_value="abc123"),
+        ),
+        patch(
+            "acp_factory.runner.integrity.get_head_tree_sha",
+            new=AsyncMock(return_value="tree123"),
+        ) as mock_tree,
+        patch(
+            "acp_factory.runner.integrity.is_worktree_clean",
+            new=AsyncMock(return_value=True),
+        ),
+    ):
+        snapshot = await snapshot_review_tree(tmp_path)
+
+    assert snapshot.tree_sha == "tree123"
+    mock_tree.assert_awaited_once_with(tmp_path)
+
+
+async def test_get_head_tree_sha_returns_git_tree_hash(tmp_path: Path) -> None:
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+    (tmp_path / "file.txt").write_text("content\n", encoding="utf-8")
+    subprocess.run(["git", "add", "file.txt"], cwd=tmp_path, check=True)
+    subprocess.run(
+        [
+            "git",
+            "-c",
+            "user.name=tester",
+            "-c",
+            "user.email=tester@example.test",
+            "commit",
+            "-q",
+            "-m",
+            "init",
+        ],
+        cwd=tmp_path,
+        check=True,
+    )
+    expected = subprocess.run(
+        ["git", "rev-parse", "HEAD^{tree}"],
+        cwd=tmp_path,
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+
+    assert await get_head_tree_sha(tmp_path) == expected
+
+
+async def test_get_head_tree_sha_raises_outside_git_repo(tmp_path: Path) -> None:
+    with pytest.raises(WorktreeError):
+        await get_head_tree_sha(tmp_path)
 
 
 async def test_snapshot_review_tree_captures_dirty_files_when_dirty(

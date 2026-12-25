@@ -28,6 +28,7 @@ from ..task import (
     format_task_prompt_context,
     parse_factory_meta,
     parse_review_round,
+    parse_seen_trees,
     resolve_open_blockers,
 )
 from ..ui.display import FactoryDisplay, _safe_markup
@@ -53,6 +54,7 @@ from .verdict_applier import (
     IssueGitHubAdapter,
     apply_dirty_worktree_abort,
     apply_orchestrator_stage,
+    apply_oscillation_abort,
     apply_stage_outcome,
     stage_response_text,
 )
@@ -331,6 +333,33 @@ async def run_issue_stage(
                     failure_reason=review_snapshot.dirty_failure_reason(),
                     github=gh,
                     dirty_files=review_snapshot.dirty_files,
+                )
+            seen_trees = parse_seen_trees(parse_factory_meta(task.factory_block))
+            if review_snapshot.tree_sha and review_snapshot.tree_sha in seen_trees:
+                matched_round = seen_trees.index(review_snapshot.tree_sha) + 1
+                kind = (
+                    "no-op retry" if matched_round == len(seen_trees) else "oscillation"
+                )
+                failure_reason = (
+                    f"Review aborted: detected {kind} - commit "
+                    f"{review_snapshot.head_sha} has Git tree "
+                    f"{review_snapshot.tree_sha}, matching Round {matched_round}."
+                )
+                return await apply_oscillation_abort(
+                    task=task,
+                    stage=stage,
+                    workspace=resolved_workspace,
+                    repo_slug=repo_slug,
+                    dry_run=effective_dry_run,
+                    failure_reason=failure_reason,
+                    github=gh,
+                    head_sha=review_snapshot.head_sha,
+                    tree_sha=review_snapshot.tree_sha,
+                    matched_round=matched_round,
+                    seen_trees=seen_trees,
+                    display=ui,
+                    runs_dir=base_cfg.resolve_runs_dir(resolved_workspace),
+                    base_branch=base_cfg.base_branch,
                 )
 
     if caps.delta_review:

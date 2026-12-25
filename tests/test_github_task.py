@@ -44,9 +44,11 @@ from acp_factory.task import (
     extract_factory_findings,
     format_blocker_ref,
     format_dirty_files_block,
+    format_seen_trees,
     format_task_prompt_context,
     parse_dirty_bounces,
     parse_factory_meta,
+    parse_seen_trees,
     render_attribution_banner,
     render_issue_body,
     replace_dirty_worktree_note,
@@ -1195,6 +1197,93 @@ def test_findings_helpers_preserve_code_block_markers() -> None:
     # A dangling top-level start marker is still removed.
     dangling = "## Specification\n<!-- factory:findings:start -->\nleftover"
     assert "factory:findings:start" not in strip_factory_findings(dangling)
+
+
+def test_seen_trees_helpers_round_trip_and_strip() -> None:
+    assert parse_seen_trees({}) == ()
+    assert parse_seen_trees({"seen_trees": "   "}) == ()
+    assert parse_seen_trees({"seen_trees": "aaa, , bbb ,"}) == ("aaa", "bbb")
+    assert format_seen_trees(["aaa", "bbb"]) == "aaa,bbb"
+    assert format_seen_trees(["", "  "]) == ""
+
+    block = set_factory_meta(
+        "## Specification\n- X",
+        stage="review",
+        seen_trees=format_seen_trees(["aaa", "bbb"]),
+    )
+    assert parse_seen_trees(parse_factory_meta(block)) == ("aaa", "bbb")
+
+    cleared = set_factory_meta(block, seen_trees="")
+    assert "seen_trees" not in parse_factory_meta(cleared)
+    assert "## Specification" in cleared
+
+
+def test_review_verdict_records_and_clears_seen_trees() -> None:
+    spec = "## Specification\n- Add pagination."
+    v1 = parse_stage_verdict(
+        "review",
+        "finding one.\nSTATUS: REVISION_NEEDED",
+        current_factory_block=spec,
+        reviewed_sha="sha-1",
+        reviewed_tree="tree-a",
+    )
+    assert parse_seen_trees(parse_factory_meta(v1.updated_factory_block)) == ("tree-a",)
+
+    v2 = parse_stage_verdict(
+        "review",
+        "finding two.\nSTATUS: REVISION_NEEDED",
+        current_factory_block=v1.updated_factory_block,
+        reviewed_sha="sha-2",
+        reviewed_tree="tree-b",
+    )
+    assert parse_seen_trees(parse_factory_meta(v2.updated_factory_block)) == (
+        "tree-a",
+        "tree-b",
+    )
+
+    duplicate = parse_stage_verdict(
+        "review",
+        "same tree again.\nSTATUS: REVISION_NEEDED",
+        current_factory_block=v2.updated_factory_block,
+        reviewed_sha="sha-2b",
+        reviewed_tree="tree-a",
+    )
+    assert parse_seen_trees(parse_factory_meta(duplicate.updated_factory_block)) == (
+        "tree-a",
+        "tree-b",
+    )
+
+    accepted = parse_stage_verdict(
+        "review",
+        "All findings resolved.\nSTATUS: ACCEPTED",
+        current_factory_block=v2.updated_factory_block,
+        reviewed_sha="sha-3",
+    )
+    assert "seen_trees" not in parse_factory_meta(accepted.updated_factory_block)
+
+    accepted_without_sha = parse_stage_verdict(
+        "review",
+        "All findings resolved.\nSTATUS: ACCEPTED",
+        current_factory_block=v2.updated_factory_block,
+    )
+    assert "seen_trees" not in parse_factory_meta(
+        accepted_without_sha.updated_factory_block
+    )
+
+    escalated = parse_stage_verdict(
+        "review",
+        "still unresolved.\nSTATUS: REVISION_NEEDED",
+        current_factory_block=v2.updated_factory_block,
+        reviewed_sha="sha-3",
+        reviewed_tree="tree-c",
+        max_review_rounds=3,
+    )
+    assert escalated.target_label == LABEL_NEEDS_HUMAN
+    assert parse_seen_trees(parse_factory_meta(escalated.updated_factory_block)) == (
+        "tree-a",
+        "tree-b",
+        "tree-c",
+    )
 
 
 def test_factory_meta_helpers_preserve_code_block_markers() -> None:

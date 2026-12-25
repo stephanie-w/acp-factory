@@ -250,6 +250,16 @@ async def get_head_sha(cwd: Path) -> str:
     return sha
 
 
+async def get_head_tree_sha(cwd: Path) -> str:
+    """Return the current `HEAD^{tree}` Git tree SHA in `cwd`, raising on failure."""
+    rc, tree_sha, err = await _run_git(cwd, "rev-parse", "HEAD^{tree}")
+    if rc != 0 or not tree_sha:
+        raise WorktreeError(
+            f"git rev-parse HEAD^{{tree}} failed in {cwd}: {err or 'no tree SHA'}"
+        )
+    return tree_sha
+
+
 async def is_worktree_clean(cwd: Path, *, include_untracked: bool = True) -> bool:
     """Return True when `git status --porcelain` is empty in `cwd`.
 

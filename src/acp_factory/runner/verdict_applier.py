@@ -289,6 +289,83 @@ async def apply_dirty_worktree_abort(
     )
 
 
+async def apply_oscillation_abort(
+    *,
+    task: TaskContext,
+    stage: str,
+    workspace: Path,
+    repo_slug: str | None,
+    dry_run: bool,
+    failure_reason: str,
+    github: IssueGitHubAdapter,
+    head_sha: str,
+    tree_sha: str,
+    matched_round: int,
+    seen_trees: Sequence[str],
+    display: FactoryDisplay | None = None,
+    runs_dir: Path | None = None,
+    base_branch: str | None = None,
+) -> FactoryRunOutcome:
+    """Escalate a repeated rejected Git tree before spawning another reviewer.
+
+    A repeat matching the most recently recorded tree is a no-op retry; a repeat
+    matching an earlier entry is an A -> B -> A oscillation. Both escalate to
+    `factory:needs-human` with zero reviewer tokens.
+    """
+    kind = "no-op retry" if matched_round == len(seen_trees) else "oscillation"
+    section = (
+        "## Review Oscillation Escalation\n"
+        f"Detected a {kind}: pre-review commit `{head_sha}` has Git tree `{tree_sha}`, "
+        f"which matches the previously rejected tree from Round {matched_round}. "
+        "The reviewer was not spawned; a human must decide how to proceed."
+    )
+    base = strip_factory_findings(task.factory_block).strip()
+    updated_block = set_factory_meta(
+        f"{base}\n\n{section}".strip(),
+        stage="needs-human",
+    )
+    verdict = StageVerdict(
+        stage=stage,
+        status="needs_human",
+        target_label=LABEL_NEEDS_HUMAN,
+        updated_factory_block=updated_block,
+        summary=failure_reason,
+    )
+    if dry_run:
+        plan = build_dry_run_gh_plan(
+            task,
+            verdict,
+            workspace=workspace,
+            runs_dir=runs_dir,
+            base_branch=base_branch,
+        )
+        ui = display or FactoryDisplay()
+        ui.show_dry_run_plan(plan)
+        return FactoryRunOutcome(
+            succeeded=False,
+            exit_code=1,
+            attempts_used=0,
+            total_duration_seconds=0.0,
+            failure_reason=failure_reason,
+            stage_verdict=verdict,
+            dry_run_plan=plan,
+        )
+    await github.update_issue_factory_block(
+        task, updated_block, cwd=workspace, repo_slug=repo_slug
+    )
+    await github.transition_issue_label(
+        task, LABEL_NEEDS_HUMAN, cwd=workspace, repo_slug=repo_slug
+    )
+    return FactoryRunOutcome(
+        succeeded=False,
+        exit_code=1,
+        attempts_used=0,
+        total_duration_seconds=0.0,
+        failure_reason=failure_reason,
+        stage_verdict=verdict,
+    )
+
+
 def _last_failed_diff_blast_radius_check(
     outcome: FactoryRunOutcome,
 ) -> CheckResult | None:
@@ -474,6 +551,9 @@ async def apply_stage_outcome(
         stage_response_text(outcome),
         current_factory_block=task.factory_block,
         reviewed_sha=pre_review_sha,
+        reviewed_tree=(
+            review_snapshot.tree_sha or None if review_snapshot is not None else None
+        ),
         max_review_rounds=(
             base_cfg.effective_max_review_rounds if flow_name == "pr" else None
         ),
