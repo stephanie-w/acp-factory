@@ -37,15 +37,18 @@ from acp_factory.task import (
     LABEL_SPEC_READY,
     MAX_DIRTY_BOUNCES,
     MAX_DIRTY_FILES_DISPLAY,
+    BlockingFindingsSummary,
     IssueBlocker,
     IssueComment,
     TaskContext,
     clean_spec_block,
     extract_factory_findings,
     format_blocker_ref,
+    format_blocking_findings_meta,
     format_dirty_files_block,
     format_seen_trees,
     format_task_prompt_context,
+    parse_blocking_findings_meta,
     parse_dirty_bounces,
     parse_factory_meta,
     parse_seen_trees,
@@ -64,6 +67,7 @@ from acp_factory.task import (
 from acp_factory.verdict import (
     StageVerdict,
     _clean_markdown_stage_body,
+    extract_blocking_findings,
     parse_stage_verdict,
 )
 
@@ -1376,6 +1380,241 @@ def test_review_circuit_breaker_and_findings_replacement() -> None:
     assert "Review Loop Escalation" in v3.updated_factory_block
     meta3 = parse_factory_meta(v3.updated_factory_block)
     assert meta3["review_round"] == "3"
+
+
+def test_blocking_findings_meta_roundtrip_and_malformed() -> None:
+    summary = BlockingFindingsSummary(
+        count=2,
+        fingerprints=("security-audit:src/a.py", "code-review:src/b.py"),
+    )
+    rendered = format_blocking_findings_meta(summary)
+    assert rendered == ("2:security-audit:src/a.py,code-review:src/b.py")
+    assert parse_blocking_findings_meta({"blocking_findings": rendered}) == summary
+
+    assert format_blocking_findings_meta(BlockingFindingsSummary(0, ())) == ""
+    assert parse_blocking_findings_meta({}) == BlockingFindingsSummary(0, ())
+    assert parse_blocking_findings_meta(
+        {"blocking_findings": ""}
+    ) == BlockingFindingsSummary(0, ())
+
+    dirty = BlockingFindingsSummary(
+        count=1,
+        fingerprints=("security-audit:bad path,with-->arrow",),
+    )
+    sanitized = format_blocking_findings_meta(dirty)
+    assert " " not in sanitized
+    assert sanitized.count(",") == 0
+    assert "-->" not in sanitized
+
+    many = BlockingFindingsSummary(
+        count=25, fingerprints=tuple(f"code-review:src/f{i}.py" for i in range(25))
+    )
+    capped = format_blocking_findings_meta(many)
+    assert capped.startswith("25:")
+    assert (
+        len(parse_blocking_findings_meta({"blocking_findings": capped}).fingerprints)
+        == 20
+    )
+
+    for bad in ("abc", "3", "nope:src/a.py", "-1:src/a.py", "2:", "2:a.py,,b.py"):
+        assert parse_blocking_findings_meta(
+            {"blocking_findings": bad}
+        ) == BlockingFindingsSummary(0, ())
+
+
+def test_blocking_findings_extraction_normalizes_targets() -> None:
+    report = (
+        "## Code Review\n"
+        "- [blocking] `./src\\acp_factory\\env.py:42` leaked secret\n"
+        "- `[blocking]` `[unambiguous]` src/api.py:10-20:3 bounds check\n"
+        "- `[major]` src/ignored.py:1 minor issue\n"
+        "- [blocking] missing bounds validation on pagination\n"
+        "```python\n"
+        "- [blocking] src/fenced.py:1 must be ignored\n"
+        "```\n"
+        "### Security Findings\n"
+        "* [BLOCKING] `src/token.py:9` token leak\n"
+    )
+    summary = extract_blocking_findings(report)
+    assert summary.count == 4
+    assert "code-review:src/acp_factory/env.py" in summary.fingerprints
+    assert "code-review:src/api.py" in summary.fingerprints
+    assert "code-review:src/token.py" in summary.fingerprints
+    assert all("src/ignored.py" not in fp for fp in summary.fingerprints)
+    assert all("src/fenced.py" not in fp for fp in summary.fingerprints)
+    hashed = [fp for fp in summary.fingerprints if fp.startswith("code-review:#")]
+    assert len(hashed) == 1
+    assert len(hashed[0].split("#", 1)[1]) == 8
+
+    security_summary = extract_blocking_findings(
+        "### Security Findings\n- [blocking] `src/token.py:9` token leak\n"
+    )
+    assert security_summary.fingerprints == ("security-audit:src/token.py",)
+
+    shifted = extract_blocking_findings(
+        "## Code Review\n- [blocking] `src/acp_factory/env.py:99` leaked secret\n"
+    )
+    assert "code-review:src/acp_factory/env.py" in shifted.fingerprints
+
+    prose_again = extract_blocking_findings(
+        "## Code Review\n- [blocking]   Missing   bounds validation on pagination  \n"
+    )
+    assert prose_again.fingerprints == tuple(hashed)
+
+
+def test_blocking_findings_unstructured_major_minor_and_fenced_do_not_stagnate() -> (
+    None
+):
+    spec = "## Specification\n- X"
+    prior = parse_stage_verdict(
+        "review",
+        "## Code Review\n- [blocking] `src/api.py:1` missing check\nSTATUS: REVISION_NEEDED",
+        current_factory_block=spec,
+        reviewed_sha="sha-1",
+        max_review_rounds=4,
+    )
+    assert "blocking_findings" in parse_factory_meta(prior.updated_factory_block)
+
+    for body in (
+        "## Code Review\nLooks fine overall.\nSTATUS: REVISION_NEEDED",
+        "## Code Review\n- [major] `src/api.py:1` polish\n- [minor] naming\nSTATUS: REVISION_NEEDED",
+        "## Code Review\n```markdown\n- [blocking] `src/api.py:1` example\n```\nSTATUS: REVISION_NEEDED",
+    ):
+        assert extract_blocking_findings(body).count == 0
+        verdict = parse_stage_verdict(
+            "review",
+            body,
+            current_factory_block=prior.updated_factory_block,
+            reviewed_sha="sha-2",
+            max_review_rounds=4,
+        )
+        assert verdict.target_label == LABEL_BUILD
+        assert "blocking_findings" not in parse_factory_meta(
+            verdict.updated_factory_block
+        )
+
+
+def test_review_stagnation_escalates_repeated_security_findings_early() -> None:
+    def report(line: int) -> str:
+        return (
+            "## Security Audit\n"
+            "### Findings\n"
+            f"- `[blocking]` `src/acp_factory/env.py:{line}` shell injection\n"
+            "STATUS: REVISION_NEEDED"
+        )
+
+    v1 = parse_stage_verdict(
+        "review",
+        report(42),
+        current_factory_block="## Specification\n- X",
+        reviewed_sha="sha-1",
+        max_review_rounds=4,
+    )
+    assert v1.target_label == LABEL_BUILD
+    assert "blocking_findings" in parse_factory_meta(v1.updated_factory_block)
+
+    v2 = parse_stage_verdict(
+        "review",
+        report(77),
+        current_factory_block=v1.updated_factory_block,
+        reviewed_sha="sha-2",
+        max_review_rounds=4,
+    )
+    assert v2.target_label == LABEL_NEEDS_HUMAN
+    assert v2.status == "needs_human"
+    assert v2.publish_pr is False
+    assert "round 2" in v2.summary
+    assert "1 repeated blocking finding" in v2.summary
+    block = v2.updated_factory_block
+    assert "## Review Stagnation Escalation" in block
+    assert block.index("<!-- factory:findings:end -->") < block.index(
+        "## Review Stagnation Escalation"
+    )
+    assert "1 -> 1" in block
+    assert "- `security-audit:src/acp_factory/env.py`" in block
+    meta = parse_factory_meta(block)
+    assert meta["review_round"] == "2"
+    assert meta["blocking_findings"] == "1:security-audit:src/acp_factory/env.py"
+
+
+def test_review_stagnation_does_not_trigger_on_converging_findings() -> None:
+    v1 = parse_stage_verdict(
+        "review",
+        "## Code Review\n"
+        "- [blocking] `src/a.py:1` issue a\n"
+        "- [blocking] `src/b.py:2` issue b\n"
+        "STATUS: REVISION_NEEDED",
+        current_factory_block="## Specification\n- X",
+        reviewed_sha="sha-1",
+        max_review_rounds=4,
+    )
+    assert v1.target_label == LABEL_BUILD
+    assert parse_factory_meta(v1.updated_factory_block)["blocking_findings"].startswith(
+        "2:"
+    )
+
+    v2 = parse_stage_verdict(
+        "review",
+        "## Code Review\n- [blocking] `src/a.py:9` issue a\nSTATUS: REVISION_NEEDED",
+        current_factory_block=v1.updated_factory_block,
+        reviewed_sha="sha-2",
+        max_review_rounds=4,
+    )
+    assert v2.target_label == LABEL_BUILD
+    assert parse_factory_meta(v2.updated_factory_block)["blocking_findings"] == (
+        "1:code-review:src/a.py"
+    )
+
+
+def test_review_stagnation_does_not_trigger_on_distinct_regression() -> None:
+    v1 = parse_stage_verdict(
+        "review",
+        "## Code Review\n- [blocking] `src/a.py:1` issue a\nSTATUS: REVISION_NEEDED",
+        current_factory_block="## Specification\n- X",
+        reviewed_sha="sha-1",
+        max_review_rounds=4,
+    )
+    v2 = parse_stage_verdict(
+        "review",
+        "## Code Review\n- [blocking] `src/b.py:2` new regression\nSTATUS: REVISION_NEEDED",
+        current_factory_block=v1.updated_factory_block,
+        reviewed_sha="sha-2",
+        max_review_rounds=4,
+    )
+    assert v2.target_label == LABEL_BUILD
+    assert parse_factory_meta(v2.updated_factory_block)["blocking_findings"] == (
+        "1:code-review:src/b.py"
+    )
+
+
+def test_review_accepted_clears_blocking_findings_meta() -> None:
+    v1 = parse_stage_verdict(
+        "review",
+        "## Security Audit\n- [blocking] `src/env.py:1` leak\nSTATUS: REVISION_NEEDED",
+        current_factory_block="## Specification\n- X",
+        reviewed_sha="sha-1",
+        max_review_rounds=4,
+    )
+    assert "blocking_findings" in parse_factory_meta(v1.updated_factory_block)
+
+    accepted_with_sha = parse_stage_verdict(
+        "review",
+        "All resolved.\nSTATUS: ACCEPTED",
+        current_factory_block=v1.updated_factory_block,
+        reviewed_sha="sha-2",
+    )
+    assert "blocking_findings" not in parse_factory_meta(
+        accepted_with_sha.updated_factory_block
+    )
+
+    accepted_without_sha = parse_stage_verdict(
+        "review",
+        "All resolved.\nSTATUS: ACCEPTED",
+        current_factory_block=v1.updated_factory_block,
+    )
+    assert "blocking_findings" not in parse_factory_meta(
+        accepted_without_sha.updated_factory_block
+    )
 
 
 def test_review_accepted_strips_findings_and_clean_spec() -> None:

@@ -137,8 +137,9 @@ Admission is also gated on dependency blockers, not just branch contention:
    - Before a PR exists, findings fall back to the Issue Body's `<!-- factory:findings:start --> ... <!-- factory:findings:end -->` block (rendered under `## Latest Review Findings (Round N/3)`). Subsequent rounds that publish to the PR strip any leftover Issue findings block.
    - When `review` returns `STATUS: ACCEPTED`, the temporary findings section is **stripped** from `task.factory_block` so both the Issue Body specification and the Pull Request's `## Specification` remain clean, while the accepted review report is placed in the PR body.
    - `_merge_open_pr_feedback` also ingests the PR body's managed review section into `TaskContext.pr_review_body`, so the next `build` or `review` stage sees the latest findings under `## Latest PR Review Findings`.
-4. **Deterministic 3-Round Circuit Breaker**:
+4. **Deterministic 3-Round Circuit Breaker & Early Stagnation Escalation**:
    - If `review_round >= 3` (configurable via `max_review_rounds = 3`) and the verdict is still `REVISION_NEEDED`, [`parse_stage_verdict`](../src/acp_factory/verdict.py) deterministically transitions the issue to `factory:needs-human` (instead of `factory:build`) with an escalation banner explaining the remaining findings.
+   - Between rounds, blocking `[blocking]` findings are normalized into `blocking_findings=<count>:<branch>:<path>,...` in `<!-- factory:meta -->` (line numbers stripped, fenced examples ignored). On Round 2+, if the blocking count did not decrease and any normalized `(branch, file)` fingerprint repeats from the prior round, [`parse_stage_verdict`](../src/acp_factory/verdict.py) escalates early to `factory:needs-human` with a `## Review Stagnation Escalation` banner listing the repeated findings. Genuine progress (fewer blocking findings or a distinct regression) continues normally up to the 3-round limit, and `STATUS: ACCEPTED` clears `blocking_findings`.
 
 ---
 

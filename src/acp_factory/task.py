@@ -6,6 +6,7 @@ import math
 import re
 from collections import Counter
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlparse
@@ -535,6 +536,66 @@ def parse_review_round(meta: dict[str, str]) -> int:
         return int(raw)
     except (TypeError, ValueError):
         return 0
+
+
+MAX_BLOCKING_FINGERPRINTS = 20
+
+
+@dataclass(frozen=True)
+class BlockingFindingsSummary:
+    """Compact summary of blocking findings for one review round."""
+
+    count: int
+    fingerprints: tuple[str, ...]
+
+
+def _sanitize_blocking_fingerprint(fingerprint: str) -> str:
+    """Strip meta delimiters and whitespace from a blocking finding fingerprint."""
+    cleaned = re.sub(r"\s+", "", fingerprint)
+    cleaned = cleaned.replace(",", "")
+    return re.sub(r"-+>", "-", cleaned)
+
+
+def format_blocking_findings_meta(summary: BlockingFindingsSummary) -> str:
+    """Format a blocking findings summary for `factory:meta`, or empty to clear it."""
+    if summary.count <= 0:
+        return ""
+    fingerprints: list[str] = []
+    seen: set[str] = set()
+    for fingerprint in summary.fingerprints:
+        cleaned = _sanitize_blocking_fingerprint(fingerprint)
+        if not cleaned or cleaned in seen:
+            continue
+        seen.add(cleaned)
+        fingerprints.append(cleaned)
+        if len(fingerprints) >= MAX_BLOCKING_FINGERPRINTS:
+            break
+    if not fingerprints:
+        return ""
+    return f"{summary.count}:{','.join(fingerprints)}"
+
+
+def parse_blocking_findings_meta(meta: dict[str, str]) -> BlockingFindingsSummary:
+    """Parse `blocking_findings` from factory meta, returning an empty summary if malformed."""
+    raw = (meta.get("blocking_findings") or "").strip()
+    if not raw or ":" not in raw:
+        return BlockingFindingsSummary(count=0, fingerprints=())
+    count_raw, fingerprints_raw = raw.split(":", 1)
+    try:
+        count = int(count_raw)
+    except (TypeError, ValueError):
+        return BlockingFindingsSummary(count=0, fingerprints=())
+    if count <= 0 or not fingerprints_raw.strip():
+        return BlockingFindingsSummary(count=0, fingerprints=())
+    parts = fingerprints_raw.split(",")
+    if any(
+        not part or any(char.isspace() for char in part) or "-->" in part
+        for part in parts
+    ):
+        return BlockingFindingsSummary(count=0, fingerprints=())
+    if count < len(parts):
+        return BlockingFindingsSummary(count=0, fingerprints=())
+    return BlockingFindingsSummary(count=count, fingerprints=tuple(parts))
 
 
 class IssueComment(BaseModel):
