@@ -217,6 +217,12 @@ _STAGE_FIELDS: dict[str, tuple[tuple[str, Any], ...]] = {
     ),
 }
 
+_BUILD_DIFF_GUARDRAIL_COMMENTS: tuple[str, ...] = (
+    "# max_changed_files = 25  # Optional post-build diff blast-radius guardrail",
+    "# max_diff_lines = 1000",
+    '# diff_ignore_patterns = ["*.snap", "docs/generated/*"]',
+)
+
 _HEADER_BLOCK = """# .factory/config.toml — Multi-stage acp-factory configuration
 version = "1"
 
@@ -364,6 +370,8 @@ def render_multi_stage_config(
             lines.extend(
                 f"{key} = {_toml_value(value)}" for key, value in _STAGE_FIELDS[stage]
             )
+            if stage in _BUILD_MODE_STAGES:
+                lines.extend(_BUILD_DIFF_GUARDRAIL_COMMENTS)
         blocks.append("\n".join(lines))
 
     blocks.append(_CHECKS_BLOCK.rstrip("\n"))

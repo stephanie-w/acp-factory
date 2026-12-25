@@ -271,6 +271,32 @@ def render_budget_escalation(
     )
 
 
+def render_diff_blast_radius_escalation(
+    *,
+    reason: str,
+    details: str,
+    max_chars: int = 4000,
+) -> str:
+    """Render a bounded `## Diff Blast-Radius Escalation` markdown section."""
+    if max_chars < 1:
+        raise ValueError("max_chars must be positive")
+    reason_text = " ".join(reason.split()) or "Diff blast-radius limit exceeded"
+    details_text = details.strip()
+    body = (
+        "## Diff Blast-Radius Escalation\n"
+        "Execution halted because the post-build diff blast-radius guardrail failed:\n"
+        f"- **Reason:** {reason_text}"
+    )
+    if details_text:
+        body = f"{body}\n\n{details_text}"
+    if len(body) <= max_chars:
+        return body
+    suffix = "\n... (truncated)"
+    if max_chars <= len(suffix):
+        return body[:max_chars]
+    return body[: max_chars - len(suffix)].rstrip() + suffix
+
+
 def strip_factory_findings(factory_block: str) -> str:
     """Remove the delimited findings section (including a dangling start marker) from a factory block."""
     cleaned = _remove_unfenced_matches(_FACTORY_FINDINGS_RE, factory_block)

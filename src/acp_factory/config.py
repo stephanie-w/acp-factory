@@ -726,6 +726,28 @@ class StageConfig(BaseModel):
             "0 omits thoughts; unset preserves full markdown/history and the default summary preview."
         ),
     )
+    max_changed_files: int | None = Field(
+        default=None,
+        ge=1,
+        strict=True,
+        description=(
+            "Optional post-build diff blast-radius limit on changed files; unset disables."
+        ),
+    )
+    max_diff_lines: int | None = Field(
+        default=None,
+        ge=1,
+        strict=True,
+        description=(
+            "Optional post-build diff blast-radius limit on added+deleted lines; unset disables."
+        ),
+    )
+    diff_ignore_patterns: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Glob patterns (full path or basename) excluded from blast-radius counting."
+        ),
+    )
     worktree: bool | None = Field(
         default=None,
         description="Run this stage inside the persistent `.worktrees/issue-<id>` worktree.",
@@ -1325,6 +1347,9 @@ class StageProfileConfig(BaseModel):
     strip_env: list[str] | None = None
     keep_env: list[str] | None = None
     thought_max_chars: int | None = Field(default=None, ge=0, strict=True)
+    max_changed_files: int | None = Field(default=None, ge=1, strict=True)
+    max_diff_lines: int | None = Field(default=None, ge=1, strict=True)
+    diff_ignore_patterns: list[str] | None = None
     worktree: bool | None = None
     require_clean_worktree: bool | None = None
     delta_review: bool | None = None
@@ -1533,6 +1558,7 @@ def _apply_stage_profile(base: StageConfig, overlay: StageProfileConfig) -> Stag
         "branches",
         "strip_env",
         "keep_env",
+        "diff_ignore_patterns",
     ):
         if field_name in fields:
             value = getattr(overlay, field_name)
@@ -1552,6 +1578,8 @@ def _apply_stage_profile(base: StageConfig, overlay: StageProfileConfig) -> Stag
         "discover_apm_resources",
         "timeout",
         "thought_max_chars",
+        "max_changed_files",
+        "max_diff_lines",
         "worktree",
         "require_clean_worktree",
         "delta_review",
@@ -1905,6 +1933,28 @@ class FactoryConfig(BaseModel):
         description=(
             "Default maximum agent thought characters in markdown/condensed transcripts. "
             "Stage-level values override this."
+        ),
+    )
+    max_changed_files: int | None = Field(
+        default=None,
+        ge=1,
+        strict=True,
+        description=(
+            "Resolved post-build diff blast-radius limit on changed files; unset disables."
+        ),
+    )
+    max_diff_lines: int | None = Field(
+        default=None,
+        ge=1,
+        strict=True,
+        description=(
+            "Resolved post-build diff blast-radius limit on added+deleted lines; unset disables."
+        ),
+    )
+    diff_ignore_patterns: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Resolved glob patterns (full path or basename) excluded from blast-radius counting."
         ),
     )
 
@@ -2313,6 +2363,9 @@ class FactoryConfig(BaseModel):
         )
         if stage.thought_max_chars is not None:
             resolved.thought_max_chars = stage.thought_max_chars
+        resolved.max_changed_files = stage.max_changed_files
+        resolved.max_diff_lines = stage.max_diff_lines
+        resolved.diff_ignore_patterns = list(stage.diff_ignore_patterns)
         resolved.branch_concurrency = stage.branch_concurrency
 
         # 2. Merge pre-setup commands
@@ -2477,6 +2530,19 @@ class FactoryConfig(BaseModel):
         if repo_stage.keep_env:
             resolved.keep_env = list(
                 dict.fromkeys(resolved.keep_env + repo_stage.keep_env)
+            )
+        if repo_stage.max_changed_files is not None:
+            resolved.max_changed_files = repo_stage.max_changed_files
+        if repo_stage.max_diff_lines is not None:
+            resolved.max_diff_lines = repo_stage.max_diff_lines
+        if repo_stage.diff_ignore_patterns:
+            resolved.diff_ignore_patterns = list(
+                dict.fromkeys(
+                    [
+                        *resolved.diff_ignore_patterns,
+                        *repo_stage.diff_ignore_patterns,
+                    ]
+                )
             )
 
         repo_instructions = [*repo_cfg.instructions, *repo_stage.instructions]

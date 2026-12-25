@@ -60,6 +60,8 @@ from .redact import redact_secrets
 from .worktree import (
     WorktreeError,
     WorktreeManager,
+    collect_diff_stats,
+    format_diff_blast_radius_failure,
     get_head_sha,
     is_worktree_clean,
     list_dirty_worktree_files,
@@ -784,6 +786,10 @@ async def _run_session_loop(
                 else None
             )
             deny_writes = bool(stage_caps and stage_caps.require_clean_worktree)
+            has_diff_guardrail = (not deny_writes) and (
+                config.max_changed_files is not None
+                or config.max_diff_lines is not None
+            )
             client_stack = exit_stack if exit_stack is not None else local_stack
             try:
                 acp_client = await client_stack.enter_async_context(
@@ -1073,7 +1079,7 @@ async def _run_session_loop(
                             outcome.failure_reason = EMPTY_OUTPUT_FAILURE_REASON
                             logger.error(outcome.failure_reason)
                             break
-                        if not require_clean_worktree_after:
+                        if not require_clean_worktree_after and not has_diff_guardrail:
                             outcome.succeeded = True
                             break
 
@@ -1156,6 +1162,56 @@ async def _run_session_loop(
                             )
                             ui.show_check_result(clean_result)
                             results.append(clean_result)
+                            all_passed = False
+
+                    if all_passed and has_diff_guardrail:
+                        effective_ref = (
+                            base_ref.strip()
+                            if base_ref and base_ref.strip()
+                            else await resolve_base_ref(
+                                active_cwd, base_branch or "main"
+                            )
+                        )
+                        guardrail_started = time.monotonic()
+                        stats = await collect_diff_stats(
+                            active_cwd,
+                            effective_ref,
+                            ignore_patterns=config.diff_ignore_patterns,
+                        )
+                        guardrail_duration = max(
+                            0.0, time.monotonic() - guardrail_started
+                        )
+                        if stats is not None and (
+                            (
+                                config.max_changed_files is not None
+                                and stats.changed_files > config.max_changed_files
+                            )
+                            or (
+                                config.max_diff_lines is not None
+                                and stats.total_lines > config.max_diff_lines
+                            )
+                        ):
+                            output = format_diff_blast_radius_failure(
+                                stats,
+                                base_ref=effective_ref,
+                                max_changed_files=config.max_changed_files,
+                                max_diff_lines=config.max_diff_lines,
+                            )
+                            diff_result = CheckResult(
+                                name="diff-blast-radius",
+                                check_type="cmd",
+                                command_or_prompt=(
+                                    f"git diff --numstat {effective_ref}...HEAD"
+                                ),
+                                passed=False,
+                                exit_code=1,
+                                raw_output=output,
+                                truncated_output=output,
+                                duration_seconds=guardrail_duration,
+                                status="retry",
+                            )
+                            ui.show_check_result(diff_result)
+                            results.append(diff_result)
                             all_passed = False
 
                     if results:

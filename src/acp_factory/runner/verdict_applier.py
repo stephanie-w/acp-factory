@@ -23,6 +23,7 @@ from ..task import (
     parse_dirty_bounces,
     parse_factory_meta,
     render_budget_escalation,
+    render_diff_blast_radius_escalation,
     replace_dirty_worktree_note,
     set_attribution_banner,
     set_factory_meta,
@@ -36,6 +37,7 @@ from ..verdict import (
     aggregate_branch_responses,
     parse_stage_verdict,
 )
+from .checks import CheckResult
 from .integrity import ReviewSnapshot, check_review_integrity
 from .orchestrator import FactoryRunOutcome
 from .worktree import WorktreeManager
@@ -287,6 +289,18 @@ async def apply_dirty_worktree_abort(
     )
 
 
+def _last_failed_diff_blast_radius_check(
+    outcome: FactoryRunOutcome,
+) -> CheckResult | None:
+    """Return the final failed diff-blast-radius check, if the last attempt ended on it."""
+    if not outcome.check_history or not outcome.check_history[-1]:
+        return None
+    last_check = outcome.check_history[-1][-1]
+    if last_check.name == "diff-blast-radius" and not last_check.passed:
+        return last_check
+    return None
+
+
 async def apply_stage_outcome(
     *,
     task: TaskContext,
@@ -356,6 +370,59 @@ async def apply_stage_outcome(
                     target_label=LABEL_NEEDS_HUMAN,
                     updated_factory_block=escalated_block,
                     summary=outcome.failure_reason or "Budget cap breached",
+                )
+                plan = build_dry_run_gh_plan(
+                    task,
+                    fail_verdict,
+                    workspace=workspace,
+                    run_dir=outcome.run_dir,
+                    runs_dir=base_cfg.resolve_runs_dir(workspace),
+                    base_branch=cfg.base_branch,
+                )
+                outcome.dry_run_plan = plan
+                display.show_dry_run_plan(plan)
+            else:
+                await github.update_issue_factory_block(
+                    task,
+                    escalated_block,
+                    cwd=workspace,
+                    repo_slug=repo_slug,
+                )
+                await github.transition_issue_label(
+                    task, LABEL_NEEDS_HUMAN, cwd=workspace, repo_slug=repo_slug
+                )
+            return outcome
+        diff_blast_check = _last_failed_diff_blast_radius_check(outcome)
+        if diff_blast_check is not None:
+            details = (
+                diff_blast_check.truncated_output.strip()
+                or diff_blast_check.raw_output.strip()
+            )
+            escalation = render_diff_blast_radius_escalation(
+                reason=outcome.failure_reason or "Diff blast-radius limit exceeded",
+                details=details,
+            )
+            escalated_block = (
+                f"{strip_factory_findings(task.factory_block).strip()}\n\n{escalation}"
+            ).strip()
+            escalated_block = set_factory_meta(
+                escalated_block,
+                stage="needs-human",
+                tokens=str(outcome.usage.tokens),
+                cost=format_cost_usd(outcome.usage.cost_usd),
+                turns=str(outcome.usage.turns),
+            )
+            escalated_block = set_attribution_banner(
+                escalated_block, stage=stage, agent=cfg.agent.name
+            )
+            if dry_run:
+                fail_verdict = StageVerdict(
+                    stage=stage,
+                    status="diff_blast_radius",
+                    target_label=LABEL_NEEDS_HUMAN,
+                    updated_factory_block=escalated_block,
+                    summary=outcome.failure_reason
+                    or "Diff blast-radius limit exceeded",
                 )
                 plan = build_dry_run_gh_plan(
                     task,

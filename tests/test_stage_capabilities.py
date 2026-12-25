@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import subprocess
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
@@ -18,8 +19,15 @@ from acp_factory.config import (
     TransitionConfig,
 )
 from acp_factory.github import build_repo_admission, transition_issue_label
+from acp_factory.runner import worktree as worktree_module
 from acp_factory.runner.loop import run_issue_stage
 from acp_factory.runner.orchestrator import FactoryRunOutcome, run_factory
+from acp_factory.runner.worktree import (
+    DiffFileStat,
+    DiffStats,
+    collect_diff_stats,
+    format_diff_blast_radius_failure,
+)
 from acp_factory.task import (
     LABEL_NEEDS_HUMAN,
     TaskContext,
@@ -607,3 +615,274 @@ async def test_configured_checks_run_despite_empty_response(tmp_path: Path) -> N
 
     assert outcome.succeeded is True
     fake_checks.assert_awaited_once()
+
+
+def _git(*args: str, cwd: Path) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["git", *args],
+        cwd=cwd,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+
+
+async def test_collect_diff_stats_parses_filters_and_handles_binary(
+    tmp_path: Path,
+) -> None:
+    """AC-2: numstat parsing excludes lockfiles/globs and counts binaries as one file."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git("init", "-q", "-b", "main", cwd=repo)
+    _git("config", "user.email", "factory@example.com", cwd=repo)
+    _git("config", "user.name", "Factory Tests", cwd=repo)
+    (repo / "README.md").write_text("initial\n", encoding="utf-8")
+    _git("add", "README.md", cwd=repo)
+    _git("commit", "-qm", "base", cwd=repo)
+
+    _git("checkout", "-qb", "feature", cwd=repo)
+    (repo / "src").mkdir()
+    (repo / "src" / "app.py").write_text("a\nb\nc\n", encoding="utf-8")
+    (repo / "uv.lock").write_text("v1\nv2\n", encoding="utf-8")
+    (repo / "Cargo.lock").write_text("v1\n", encoding="utf-8")
+    (repo / "docs" / "generated").mkdir(parents=True)
+    (repo / "docs" / "generated" / "api.md").write_text("gen\n", encoding="utf-8")
+    (repo / "ui.snap").write_text("snap\n", encoding="utf-8")
+    (repo / "binary.bin").write_bytes(b"\x00\x01\x02\xff")
+    _git("add", ".", cwd=repo)
+    _git("commit", "-qm", "feature", cwd=repo)
+
+    stats = await collect_diff_stats(
+        repo,
+        "main",
+        ignore_patterns=("*.snap", "docs/generated/*"),
+    )
+
+    assert stats is not None
+    assert stats.changed_files == 2
+    assert stats.total_lines == 3
+    assert stats.ignored_count == 4
+    by_path = {entry.path: entry for entry in stats.files}
+    assert set(by_path) == {"src/app.py", "binary.bin"}
+    assert by_path["src/app.py"] == DiffFileStat(path="src/app.py", added=3, deleted=0)
+    assert by_path["binary.bin"] == DiffFileStat(
+        path="binary.bin", added=0, deleted=0, binary=True
+    )
+
+
+async def test_collect_diff_stats_returns_none_on_git_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """AC-2: non-git directories and unavailable git skip the guardrail safely."""
+    non_git = tmp_path / "not-a-repo"
+    non_git.mkdir()
+    assert await collect_diff_stats(non_git, "main") is None
+
+    async def fail_git(*_args: object) -> tuple[int, str, str]:
+        raise FileNotFoundError("git missing")
+
+    monkeypatch.setattr(worktree_module, "_run_git", fail_git)
+    assert await collect_diff_stats(non_git, "main") is None
+
+
+def test_format_diff_blast_radius_failure_lists_sorted_files_and_truncates() -> None:
+    """AC-3: failure output lists breached limits and top offenders largest-first."""
+    stats = DiffStats(
+        files=(
+            DiffFileStat(path="b.py", added=1, deleted=1),
+            DiffFileStat(path="a.py", added=10, deleted=5),
+            DiffFileStat(path="bin.dat", added=0, deleted=0, binary=True),
+        ),
+        ignored_count=2,
+    )
+
+    output = format_diff_blast_radius_failure(
+        stats,
+        base_ref="main",
+        max_changed_files=2,
+        max_diff_lines=5,
+        max_listed_files=2,
+    )
+
+    assert "main...HEAD" in output
+    assert "Changed files: 3 (max 2)" in output
+    assert "Diff lines: 17 (max 5)" in output
+    assert "+10/-5 (15 lines)  a.py" in output
+    assert "+1/-1 (2 lines)  b.py" in output
+    assert "bin.dat" not in output
+    assert "... and 1 more file(s)" in output
+    assert "2 path(s)" in output.lower()
+    assert "git checkout main -- <file>" in output
+    assert output.index("a.py") < output.index("b.py")
+
+
+async def test_diff_blast_radius_threshold_pass(tmp_path: Path) -> None:
+    """AC-3: stats at or below configured limits succeed without a retry."""
+    cfg = FactoryConfig(
+        task="Build feature",
+        active_stage="build",
+        retry=RetryConfig(max_attempts=1),
+        max_changed_files=2,
+        max_diff_lines=10,
+    )
+    stats = DiffStats(
+        files=(
+            DiffFileStat(path="a.py", added=3, deleted=2),
+            DiffFileStat(path="b.py", added=4, deleted=1),
+        )
+    )
+    mock_stats = AsyncMock(return_value=stats)
+
+    with (
+        patch(
+            "acp_factory.runner.orchestrator.FactoryACPClient",
+            _fake_client_with_prompts("Implementation complete.", []),
+        ),
+        patch(
+            "acp_factory.runner.orchestrator.collect_diff_stats",
+            new=mock_stats,
+        ),
+    ):
+        outcome = await run_factory(cfg, tmp_path)
+
+    assert outcome.succeeded is True
+    assert outcome.attempts_used == 1
+    assert outcome.check_history == []
+    mock_stats.assert_awaited_once()
+
+
+async def test_diff_blast_radius_breach_retries_then_succeeds(tmp_path: Path) -> None:
+    """AC-3: a line-count breach retries with actionable feedback then succeeds."""
+    prompts: list[str] = []
+    cfg = FactoryConfig(
+        task="Build feature",
+        active_stage="build",
+        retry=RetryConfig(max_attempts=2),
+        max_diff_lines=5,
+        diff_ignore_patterns=["*.snap"],
+    )
+    breached = DiffStats(
+        files=(DiffFileStat(path="src/app.py", added=10, deleted=0),),
+        ignored_count=1,
+    )
+    within = DiffStats(files=(DiffFileStat(path="src/app.py", added=1, deleted=0),))
+    mock_stats = AsyncMock(side_effect=[breached, within])
+
+    with (
+        patch(
+            "acp_factory.runner.orchestrator.FactoryACPClient",
+            _fake_client_with_prompts("Implementation complete.", prompts),
+        ),
+        patch(
+            "acp_factory.runner.orchestrator.collect_diff_stats",
+            new=mock_stats,
+        ),
+    ):
+        outcome = await run_factory(cfg, tmp_path)
+
+    assert outcome.succeeded is True
+    assert outcome.attempts_used == 2
+    assert len(prompts) == 2
+    assert "diff-blast-radius" in prompts[1]
+    assert "src/app.py" in prompts[1]
+    assert "+10/-0 (10 lines)" in prompts[1]
+    assert len(outcome.check_history) == 1
+    check = outcome.check_history[0][0]
+    assert check.name == "diff-blast-radius"
+    assert check.passed is False
+    assert check.status == "retry"
+    assert "+10/-0 (10 lines)" in check.truncated_output
+    assert mock_stats.await_args_list[0].kwargs["ignore_patterns"] == ["*.snap"]
+
+
+async def test_diff_blast_radius_breach_exhaustion_fails_without_review(
+    tmp_path: Path,
+) -> None:
+    """AC-3: repeated file-count breaches exhaust retries with checks=[]."""
+    cfg = FactoryConfig(
+        task="Build feature",
+        active_stage="build",
+        retry=RetryConfig(max_attempts=2),
+        max_changed_files=1,
+    )
+    breached = DiffStats(
+        files=(
+            DiffFileStat(path="a.py", added=1, deleted=0),
+            DiffFileStat(path="b.py", added=1, deleted=0),
+        )
+    )
+    mock_stats = AsyncMock(return_value=breached)
+
+    with (
+        patch(
+            "acp_factory.runner.orchestrator.FactoryACPClient",
+            _fake_client_with_prompts("Implementation complete.", []),
+        ),
+        patch(
+            "acp_factory.runner.orchestrator.collect_diff_stats",
+            new=mock_stats,
+        ),
+    ):
+        outcome = await run_factory(cfg, tmp_path)
+
+    assert outcome.succeeded is False
+    assert outcome.exit_code == 1
+    assert outcome.failure_reason == "Check 'diff-blast-radius' failed on attempt 2"
+    assert len(outcome.check_history) == 2
+    assert outcome.check_history[-1][-1].name == "diff-blast-radius"
+    assert mock_stats.await_count == 2
+
+
+async def test_diff_blast_radius_disabled_zero_overhead(tmp_path: Path) -> None:
+    """AC-4: unconfigured stages never invoke collect_diff_stats."""
+    cfg = FactoryConfig(
+        task="Build feature",
+        active_stage="build",
+        retry=RetryConfig(max_attempts=1),
+    )
+    mock_stats = AsyncMock(side_effect=AssertionError("guardrail must not run"))
+
+    with (
+        patch(
+            "acp_factory.runner.orchestrator.FactoryACPClient",
+            _fake_client_with_prompts("Implementation complete.", []),
+        ),
+        patch(
+            "acp_factory.runner.orchestrator.collect_diff_stats",
+            new=mock_stats,
+        ),
+    ):
+        outcome = await run_factory(cfg, tmp_path)
+
+    assert outcome.succeeded is True
+    assert outcome.attempts_used == 1
+    mock_stats.assert_not_awaited()
+
+
+async def test_diff_blast_radius_skipped_on_clean_worktree_stage(
+    tmp_path: Path,
+) -> None:
+    """AC-4: read-only clean-worktree review stages skip the blast-radius guardrail."""
+    cfg = FactoryConfig(
+        task="Review change",
+        active_stage="review",
+        retry=RetryConfig(max_attempts=1),
+        max_changed_files=1,
+        stages={"review": StageConfig(require_clean_worktree=True)},
+    )
+    mock_stats = AsyncMock(side_effect=AssertionError("guardrail must not run"))
+
+    with (
+        patch(
+            "acp_factory.runner.orchestrator.FactoryACPClient",
+            _fake_client_with_prompts("Review complete.", []),
+        ),
+        patch(
+            "acp_factory.runner.orchestrator.collect_diff_stats",
+            new=mock_stats,
+        ),
+    ):
+        outcome = await run_factory(cfg, tmp_path)
+
+    assert outcome.succeeded is True
+    mock_stats.assert_not_awaited()

@@ -25,6 +25,7 @@ from acp_factory.config import (
     CheckConfig,
     FactoryConfig,
     GuardrailsConfig,
+    ProfileConfig,
     StageBranchConfig,
     StageConfig,
     StageProfileConfig,
@@ -359,7 +360,7 @@ def test_scaffolded_config_files_come_from_bundled_templates(tmp_path: Path) -> 
     # template content drift that would silently change `init` output.
     expected_sha256 = {
         "factory.yaml": "a78a8c059033fec87c4c7a884fe5ceba1c4d548e3719ffbe1ffbe652e68f4a3d",
-        ".factory/config.toml": "00696245cf3090f0e370e99996a048547966942322b39715d877fa3ad7f48e7c",
+        ".factory/config.toml": "95b310c7afdbcca3f28fb52100a9960dd0063bfccfbd9617918bfff97529f628",
         "apm.yml": "95140312db2d7109299f321c36662e74b322085d784d549b60d251b673b6f1ce",
     }
     for relative_path, expected_digest in expected_sha256.items():
@@ -3366,3 +3367,102 @@ def test_guardrails_nudges_defaults_toml_and_profile_overlay(
     assert (
         FactoryConfig.discover(workspace, profile="disable").guardrails.nudges is False
     )
+
+
+def test_blast_radius_config_defaults_and_stage_resolution() -> None:
+    """AC-1: blast-radius fields default off and resolve from the active stage."""
+    assert StageConfig().max_changed_files is None
+    assert StageConfig().max_diff_lines is None
+    assert StageConfig().diff_ignore_patterns == []
+    assert FactoryConfig().max_changed_files is None
+    assert FactoryConfig().max_diff_lines is None
+    assert FactoryConfig().diff_ignore_patterns == []
+
+    cfg = FactoryConfig(
+        stages={
+            "build": StageConfig(
+                max_changed_files=15,
+                max_diff_lines=500,
+                diff_ignore_patterns=["*.snap", "docs/generated/*"],
+            ),
+            "review": StageConfig(require_clean_worktree=True),
+        }
+    )
+    resolved = cfg.resolve_stage("build")
+    assert resolved.max_changed_files == 15
+    assert resolved.max_diff_lines == 500
+    assert resolved.diff_ignore_patterns == ["*.snap", "docs/generated/*"]
+
+    review = cfg.resolve_stage("review")
+    assert review.max_changed_files is None
+    assert review.max_diff_lines is None
+    assert review.diff_ignore_patterns == []
+
+
+@pytest.mark.parametrize("field", ["max_changed_files", "max_diff_lines"])
+@pytest.mark.parametrize("bad", [0, -1, -100, True, False, "10", 1.5])
+def test_blast_radius_thresholds_reject_invalid_values(field: str, bad: Any) -> None:
+    """AC-1: zero, negative, boolean, and non-integer thresholds are rejected."""
+    with pytest.raises(ValidationError):
+        StageConfig.model_validate({field: bad})
+    with pytest.raises(ValidationError):
+        StageProfileConfig.model_validate({field: bad})
+    with pytest.raises(ValidationError):
+        FactoryConfig.model_validate({field: bad})
+    with pytest.raises(ValidationError):
+        FactoryConfig.model_validate({"stages": {"build": {field: bad}}})
+
+
+def test_blast_radius_profile_overlay_and_repo_stage(tmp_path: Path) -> None:
+    """AC-1: profile overlays and repo stages propagate blast-radius settings."""
+    cfg = FactoryConfig(
+        stages={
+            "build": StageConfig(
+                max_changed_files=10,
+                max_diff_lines=100,
+                diff_ignore_patterns=["*.snap"],
+            )
+        }
+    )
+    profile = ProfileConfig.model_validate(
+        {
+            "stage_defaults": {
+                "max_changed_files": 20,
+                "max_diff_lines": 200,
+                "diff_ignore_patterns": ["*.log"],
+            },
+            "stages": {
+                "build": {
+                    "max_diff_lines": 300,
+                    "diff_ignore_patterns": ["docs/*", "*.log"],
+                }
+            },
+        }
+    )
+    profiled = cfg.with_profile(profile, name="tight")
+    stage = profiled.stages["build"]
+    assert stage.max_changed_files == 20
+    assert stage.max_diff_lines == 300
+    assert stage.diff_ignore_patterns == ["docs/*", "*.log"]
+
+    resolved = profiled.resolve_stage("build")
+    assert resolved.max_changed_files == 20
+    assert resolved.max_diff_lines == 300
+    assert resolved.diff_ignore_patterns == ["docs/*", "*.log"]
+
+    repo = tmp_path / "repo"
+    (repo / ".factory").mkdir(parents=True)
+    (repo / ".factory" / "config.toml").write_text(
+        """\
+version = "1"
+
+[stages.build]
+max_changed_files = 7
+diff_ignore_patterns = ["*.snap", "docs/*"]
+""",
+        encoding="utf-8",
+    )
+    resolved_repo = profiled.resolve_repo_stage("build", repo)
+    assert resolved_repo.max_changed_files == 7
+    assert resolved_repo.max_diff_lines == 300
+    assert resolved_repo.diff_ignore_patterns == ["docs/*", "*.log", "*.snap"]
