@@ -38,7 +38,41 @@ A single stage can run for many minutes (agent turns with retries). If the sched
 
 ## Recipe 1 — cron + flock
 
-One line, works on any Linux/macOS with `flock` (Linux) or `shlock` (BSD/macOS). Add to `crontab -e`:
+### Recommended: Wrapper Script (`scripts/run-factory.sh`)
+
+Because `cron` runs with a minimal `PATH` (typically `/usr/bin:/bin`), user-installed binaries (`~/.local/bin/acp-factory`, `~/.local/bin/uv`, `~/.local/bin/agy`, `~/.opencode/bin/opencode`) are not found unless `PATH` is configured explicitly.
+
+Copy [`scripts/run-factory.sh`](../scripts/run-factory.sh) to `~/.acp-factory/run-factory.sh` and make it executable:
+
+```bash
+mkdir -p ~/.acp-factory
+cp scripts/run-factory.sh ~/.acp-factory/run-factory.sh
+chmod +x ~/.acp-factory/run-factory.sh
+```
+
+Then add a `crontab -e` entry (replace `<your-user>` — cron does not always expand `~` in commands):
+
+```cron
+# Run a fleet pass every 15 minutes; skip if the previous run is still active.
+*/15 * * * * /home/<your-user>/.acp-factory/run-factory.sh >> /home/<your-user>/.acp-factory/cron.log 2>&1
+```
+
+Single-repo variant:
+
+```cron
+*/15 * * * * ACP_FACTORY_WORKSPACE=/home/<your-user>/DEV/core-lib /home/<your-user>/.acp-factory/run-factory.sh >> /home/<your-user>/.acp-factory/cron.log 2>&1
+```
+
+What the wrapper handles automatically:
+
+- **Overlap protection**: acquires a non-blocking `flock -n` lock on `/tmp/acp-factory-<uid>.lock` (override with `ACP_FACTORY_LOCK_FILE`).
+- **`HOME` and `PATH`**: prepends `~/.local/bin`, `~/.opencode/bin`, and `/usr/local/bin` (plus any colon-separated paths in `ACP_FACTORY_EXTRA_PATH`).
+- **Optional secrets file**: if `~/.config/acp-factory/scheduler.env` exists (mode `600`, override with `ACP_FACTORY_ENV_FILE`), exports its variables before running.
+- **Mode & pass-through flags**: defaults to `acp-factory next --fleet` (or `--no-fleet --workspace "$ACP_FACTORY_WORKSPACE"` when `ACP_FACTORY_WORKSPACE` is set) and forwards extra arguments (e.g. `~/.acp-factory/run-factory.sh --dry-run`).
+
+### Minimal One-Liner (when `PATH` is already set in crontab)
+
+Works on any Linux/macOS with `flock` (Linux) or `shlock` (BSD/macOS). Add to `crontab -e`:
 
 ```cron
 # Run a fleet pass every 15 minutes; skip if the previous run is still active.
@@ -55,8 +89,8 @@ Notes:
 
 - `/tmp/acp-factory.lock` is an empty marker file; no data is stored in it.
 - `flock -n` exits immediately (non-blocking) if the lock is held, so the next cron fire waits for the following interval instead of queueing.
-- Redirect output to a log file, since cron mails stdout/stderr by default. Once your setup is verified, you can discard output with `>/dev/null 2>&1` (or `>/dev/null` to keep only stderr) — per-run artifacts (`run.json`, transcripts, check logs) are still saved under `.factory/runs/<run-id>/`.
-- cron does not reload `~/.bashrc`/`~/.zshrc`. Put any non-default `PATH` or token exports directly in the crontab line or in a wrapper script.
+- Redirect output to a log file, since cron mails stdout/stderr by default. Once your setup is verified, you can discard output with `>/dev/null 2>&1` (or `>/dev/null` to keep only stderr) — per-run artifacts (`run.json`, transcripts, check logs) are still saved under the resolved runs directory.
+- cron does not reload `~/.bashrc`/`~/.zshrc`. Put any non-default `PATH` or token exports directly in the crontab line or use the wrapper script above.
 
 ## Recipe 2 — systemd service + timer
 
@@ -116,6 +150,46 @@ Notes:
 - Single-repo variant: set `WorkingDirectory=/home/<your-user>/DEV/<repo>` and `ExecStart=/home/<your-user>/.local/bin/acp-factory next`.
 - Replace `<your-user>` and the absolute `ExecStart` path with your own before enabling (systemd does not expand `~`).
 - Inspect logs with `journalctl -u acp-factory.service` and `systemctl list-timers acp-factory.timer`.
+
+## Recipe 3 — WSL (Windows Task Scheduler + `run-factory.sh`)
+
+On WSL without `systemd`, copy [`scripts/run-factory.sh`](../scripts/run-factory.sh) to `~/.acp-factory/run-factory.sh` (`chmod +x`) inside WSL, then schedule it from Windows so no Linux background daemon is required.
+
+### Option A — Windows Task Scheduler (`wsl.exe`, no admin required)
+
+Runs under your own Windows user account ("Run only when user is logged on"), wakes WSL automatically even when no terminal is open, and uses `flock` inside `run-factory.sh` plus Task Scheduler's `IgnoreNew` setting to prevent overlap.
+
+From PowerShell (omit `-d <DistroName>` to target your default distro; check distro names with `wsl -l -q`):
+
+```powershell
+$action   = New-ScheduledTaskAction -Execute "wsl.exe" -Argument '-- bash -c "/home/<your-user>/.acp-factory/run-factory.sh >> /home/<your-user>/.acp-factory/cron.log 2>&1"'
+$trigger  = New-ScheduledTaskTrigger -Once -At (Get-Date) -RepetitionInterval (New-TimeSpan -Minutes 15)
+$settings = New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -StartWhenAvailable
+Register-ScheduledTask -TaskName "acp-factory" -Action $action -Trigger $trigger -Settings $settings
+```
+
+If PowerShell script execution is restricted, use `schtasks` from `cmd.exe`:
+
+```cmd
+schtasks /create /sc minute /mo 15 /tn "acp-factory" /tr "wsl.exe -- bash -c \"/home/<your-user>/.acp-factory/run-factory.sh >> /home/<your-user>/.acp-factory/cron.log 2>&1\""
+```
+
+### Option B — `cron` inside WSL (without `systemd`)
+
+Add the crontab line from Recipe 1, and start `cron` on WSL boot in `/etc/wsl.conf` (requires WSL `sudo`, not Windows admin):
+
+```ini
+[boot]
+command = service cron start
+```
+
+Note: WSL shuts down when idle with no open shells, so WSL-side `cron` only fires while the WSL instance is running.
+
+### Option C — `tmux` loop (zero privileges, active sessions only)
+
+```bash
+while true; do ~/.acp-factory/run-factory.sh; sleep 900; done
+```
 
 ## Verifying Before Going Live
 
