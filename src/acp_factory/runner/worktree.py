@@ -86,9 +86,18 @@ async def get_head_sha(cwd: Path) -> str:
     return sha
 
 
-async def is_worktree_clean(cwd: Path) -> bool:
-    """Return True when `git status --porcelain` is empty in `cwd`."""
-    rc, out, _err = await _run_git(cwd, "status", "--porcelain")
+async def is_worktree_clean(cwd: Path, *, include_untracked: bool = True) -> bool:
+    """Return True when `git status --porcelain` is empty in `cwd`.
+
+    When `include_untracked` is False, untracked files are ignored while tracked
+    staged/unstaged changes and unmerged paths still make the tree dirty.
+    """
+    if include_untracked:
+        rc, out, _err = await _run_git(cwd, "status", "--porcelain")
+    else:
+        rc, out, _err = await _run_git(
+            cwd, "status", "--porcelain", "--untracked-files=no"
+        )
     return rc == 0 and out == ""
 
 
@@ -193,6 +202,34 @@ async def resolve_base_ref(cwd: Path, base_branch: str) -> str:
     return validated
 
 
+async def fetch_workspace_origin(repo_root: Path, *, offline: bool = False) -> bool:
+    """Fetch `origin` with prune in the repository's main checkout.
+
+    Returns False when offline, when `repo_root` is not a git repository, or
+    when no `origin` remote is configured. Raises `GitSyncError` if the fetch
+    itself fails; otherwise returns True.
+    """
+    if offline:
+        return False
+
+    main_root = resolve_main_repo_root(repo_root)
+
+    rc, top_level, _ = await _run_git(main_root, "rev-parse", "--show-toplevel")
+    if rc != 0 or not top_level:
+        return False
+
+    rc, remotes, _ = await _run_git(main_root, "remote")
+    if rc != 0 or "origin" not in remotes.split():
+        return False
+
+    rc_fetch, _, fetch_err = await _run_git(main_root, "fetch", "--prune", "origin")
+    if rc_fetch != 0:
+        raise GitSyncError(
+            f"Pre-flight sync failed: unable to fetch from 'origin' in {main_root}: {fetch_err}"
+        )
+    return True
+
+
 async def ensure_workspace_git_sync(
     repo_root: Path,
     *,
@@ -208,29 +245,11 @@ async def ensure_workspace_git_sync(
 
     Returns the number of commits fast-forwarded (0 if already up to date).
     """
-    if offline:
-        return 0
-
     main_root = resolve_main_repo_root(repo_root)
-
-    # 1. Verify this is a git repository
-    rc, top_level, _ = await _run_git(main_root, "rev-parse", "--show-toplevel")
-    if rc != 0 or not top_level:
+    if not await fetch_workspace_origin(main_root, offline=offline):
         return 0
 
-    # 2. Check if remote 'origin' exists
-    rc, remotes, _ = await _run_git(main_root, "remote")
-    if rc != 0 or "origin" not in remotes.split():
-        return 0
-
-    # 3. Fetch origin with prune
-    rc_fetch, _, fetch_err = await _run_git(main_root, "fetch", "--prune", "origin")
-    if rc_fetch != 0:
-        raise GitSyncError(
-            f"Pre-flight sync failed: unable to fetch from 'origin' in {main_root}: {fetch_err}"
-        )
-
-    # 4. Check current branch in main_root
+    # 1. Check current branch in main_root
     rc_branch, current_branch, _ = await _run_git(
         main_root, "rev-parse", "--abbrev-ref", "HEAD"
     )
@@ -238,13 +257,13 @@ async def ensure_workspace_git_sync(
         # Detached HEAD - skip branch syncing, but fetch already happened
         return 0
 
-    # 5. Check upstream tracking branch
+    # 2. Check upstream tracking branch
     rc_up, upstream, _ = await _run_git(main_root, "rev-parse", "--abbrev-ref", "@{u}")
     if rc_up != 0 or not upstream:
         # Branch has no upstream tracking branch
         return 0
 
-    # 6. Check commit delta between local HEAD and upstream
+    # 3. Check commit delta between local HEAD and upstream
     rc_behind, behind_str, _ = await _run_git(
         main_root, "rev-list", "--count", f"HEAD..{upstream}"
     )
@@ -258,8 +277,9 @@ async def ensure_workspace_git_sync(
     if behind == 0:
         return 0
 
-    # Local is behind upstream
-    clean = await is_worktree_clean(main_root)
+    # Local is behind upstream; untracked scratch files are safe unless they
+    # collide with incoming tracked files, which `git merge --ff-only` rejects.
+    clean = await is_worktree_clean(main_root, include_untracked=False)
     if not clean:
         raise GitSyncError(
             f"Pre-flight sync aborted: local branch '{current_branch}' is {behind} commit(s) "

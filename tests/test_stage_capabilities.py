@@ -266,6 +266,82 @@ async def test_run_issue_stage_dispatches_custom_refactor_flow_and_records_flow_
     assert mock_transition.await_args.args[1] == "factory:plan-ready"
 
 
+@pytest.mark.parametrize(
+    ("stage", "label", "expect_sync", "expect_fetch", "response"),
+    [
+        ("done", "factory:done", False, False, "STATUS: DONE"),
+        ("build", "factory:build", False, True, "Implementation complete."),
+        ("review", "factory:review", False, True, "STATUS: REVISE"),
+        ("spec", "factory:spec", True, False, "STATUS: READY"),
+    ],
+)
+async def test_run_issue_stage_git_sync_is_stage_aware(
+    tmp_path: Path,
+    stage: str,
+    label: str,
+    expect_sync: bool,
+    expect_fetch: bool,
+    response: str,
+) -> None:
+    """Only non-worktree, non-orchestrator stages sync the main checkout."""
+    cfg = FactoryConfig()
+    task = TaskContext(issue_number=60, title="Sync gating", labels=[label])
+    fake_outcome = FactoryRunOutcome(
+        succeeded=True,
+        exit_code=0,
+        attempts_used=1,
+        total_duration_seconds=0.1,
+        last_response_text=response,
+    )
+
+    with (
+        patch(
+            "acp_factory.runner.loop.ensure_workspace_git_sync",
+            new_callable=AsyncMock,
+        ) as mock_sync,
+        patch(
+            "acp_factory.runner.loop.fetch_workspace_origin",
+            new_callable=AsyncMock,
+            return_value=False,
+        ) as mock_fetch,
+        patch(
+            "acp_factory.runner.loop.fetch_issue",
+            new_callable=AsyncMock,
+            return_value=task,
+        ),
+        patch(
+            "acp_factory.runner.loop.run_factory",
+            new_callable=AsyncMock,
+            return_value=fake_outcome,
+        ),
+        patch(
+            "acp_factory.runner.loop.WorktreeManager.remove_issue_worktree",
+            new_callable=AsyncMock,
+            return_value=True,
+        ),
+        patch(
+            "acp_factory.runner.loop.update_issue_factory_block",
+            new_callable=AsyncMock,
+        ),
+        patch(
+            "acp_factory.runner.loop.transition_issue_label",
+            new_callable=AsyncMock,
+        ),
+    ):
+        outcome = await run_issue_stage(
+            tmp_path,
+            60,
+            base_config=cfg,
+            offline=True,
+        )
+
+    assert outcome.stage_verdict is not None
+    assert (mock_sync.await_count == 1) is expect_sync
+    assert (mock_fetch.await_count == 1) is expect_fetch
+    if expect_fetch:
+        mock_fetch.assert_awaited_once_with(tmp_path.resolve(), offline=True)
+
+
 async def test_dirty_worktree_on_custom_review_stage_bounces_to_flow_apply_label(
     tmp_path: Path,
 ) -> None:

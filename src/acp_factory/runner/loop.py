@@ -60,6 +60,7 @@ from .worktree import (
     WorktreeManager,
     ensure_fleet_repo_checkout,
     ensure_workspace_git_sync,
+    fetch_workspace_origin,
     resolve_base_branch,
     resolve_base_ref,
     resolve_fleet_repo_path,
@@ -187,7 +188,6 @@ async def run_issue_stage(
     """
     ui = display or FactoryDisplay()
     resolved_workspace = workspace.resolve()
-    await ensure_workspace_git_sync(resolved_workspace, offline=offline, display=ui)
     base_cfg = base_config or FactoryConfig.discover(
         resolved_workspace, config_file, profile=profile
     )
@@ -280,6 +280,11 @@ async def run_issue_stage(
             display=ui,
             github=gh,
         )
+
+    if caps.worktree:
+        await fetch_workspace_origin(resolved_workspace, offline=offline)
+    else:
+        await ensure_workspace_git_sync(resolved_workspace, offline=offline, display=ui)
 
     configured_base_branch = base_cfg.base_branch
     if base_config is not None:
