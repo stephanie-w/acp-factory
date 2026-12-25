@@ -4,16 +4,20 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import fnmatch
 import logging
 import re
 import shutil
 import tempfile
 import uuid
+from collections.abc import Sequence
+from dataclasses import dataclass
 from pathlib import Path
 
 from ..repo import resolve_main_repo_root as resolve_main_repo_root
 from ..task import FACTORY_BOT_EMAIL, FACTORY_BOT_NAME
 from ..ui.display import FactoryDisplay
+from .guardrails import GENERATED_LOCKFILE_MANIFESTS
 
 logger = logging.getLogger(__name__)
 
@@ -45,6 +49,166 @@ async def _run_git(cwd: Path, *args: str) -> tuple[int, str, str]:
         stdout.decode("utf-8", errors="replace").strip(),
         stderr.decode("utf-8", errors="replace").strip(),
     )
+
+
+@dataclass(frozen=True)
+class DiffFileStat:
+    """Per-file added/deleted line counts from a diff."""
+
+    path: str
+    added: int
+    deleted: int
+    binary: bool = False
+
+
+@dataclass(frozen=True)
+class DiffStats:
+    """Aggregate diff blast-radius statistics for a branch range."""
+
+    files: tuple[DiffFileStat, ...]
+    ignored_count: int = 0
+
+    @property
+    def changed_files(self) -> int:
+        """Return the number of non-ignored changed files."""
+        return len(self.files)
+
+    @property
+    def total_lines(self) -> int:
+        """Return total added plus deleted lines across non-ignored files."""
+        return sum(entry.added + entry.deleted for entry in self.files)
+
+
+def _is_diff_ignored(path: str, ignore_patterns: Sequence[str]) -> bool:
+    """Return True when a path matches a default lockfile or ignore glob."""
+    basename = path.rsplit("/", 1)[-1]
+    if basename in GENERATED_LOCKFILE_MANIFESTS:
+        return True
+    for pattern in ignore_patterns:
+        if fnmatch.fnmatch(path, pattern):
+            return True
+        if "/" not in pattern and fnmatch.fnmatch(basename, pattern):
+            return True
+    return False
+
+
+async def collect_diff_stats(
+    cwd: Path,
+    base_ref: str,
+    *,
+    ignore_patterns: Sequence[str] = (),
+) -> DiffStats | None:
+    """Collect `git diff --numstat <base_ref>...HEAD` stats, ignoring lockfiles/globs.
+
+    Returns ``None`` when git fails or is unavailable so callers can skip the
+    guardrail rather than trapping the builder in an unfixable retry loop.
+    """
+    try:
+        rc, out, err = await _run_git(cwd, "diff", "--numstat", f"{base_ref}...HEAD")
+    except OSError as exc:
+        logger.warning(
+            "Could not collect diff stats in %s against %s: %s", cwd, base_ref, exc
+        )
+        return None
+    if rc != 0:
+        logger.warning(
+            "git diff --numstat %s...HEAD failed in %s: %s",
+            base_ref,
+            cwd,
+            err or f"exit {rc}",
+        )
+        return None
+
+    files: list[DiffFileStat] = []
+    ignored_count = 0
+    for line in out.splitlines():
+        if not line.strip():
+            continue
+        parts = line.split("\t", 2)
+        if len(parts) != 3:
+            logger.warning("Ignoring malformed git numstat line: %r", line)
+            continue
+        added_raw, deleted_raw, path = parts
+        if added_raw == "-" and deleted_raw == "-":
+            added = 0
+            deleted = 0
+            binary = True
+        else:
+            try:
+                added = int(added_raw)
+                deleted = int(deleted_raw)
+            except ValueError:
+                logger.warning("Ignoring malformed git numstat line: %r", line)
+                continue
+            binary = False
+        if _is_diff_ignored(path, ignore_patterns):
+            ignored_count += 1
+            continue
+        files.append(
+            DiffFileStat(
+                path=path,
+                added=added,
+                deleted=deleted,
+                binary=binary,
+            )
+        )
+    return DiffStats(files=tuple(files), ignored_count=ignored_count)
+
+
+def format_diff_blast_radius_failure(
+    stats: DiffStats,
+    *,
+    base_ref: str,
+    max_changed_files: int | None,
+    max_diff_lines: int | None,
+    max_listed_files: int = 50,
+) -> str:
+    """Render actionable retry feedback for a breached diff blast-radius guardrail."""
+    if max_listed_files < 0:
+        raise ValueError("max_listed_files must be non-negative")
+    lines: list[str] = [
+        f"Diff blast-radius threshold exceeded against {base_ref}...HEAD:"
+    ]
+    if max_changed_files is not None and stats.changed_files > max_changed_files:
+        lines.append(
+            f"- Changed files: {stats.changed_files} (max {max_changed_files})"
+        )
+    if max_diff_lines is not None and stats.total_lines > max_diff_lines:
+        lines.append(f"- Diff lines: {stats.total_lines} (max {max_diff_lines})")
+    lines.append("")
+    lines.append("Changed files (largest first):")
+
+    ordered = sorted(
+        stats.files,
+        key=lambda entry: (-(entry.added + entry.deleted), entry.path),
+    )
+    listed = ordered[:max_listed_files]
+    for entry in listed:
+        if entry.binary:
+            lines.append(f"(binary)  {entry.path}")
+        else:
+            total = entry.added + entry.deleted
+            lines.append(
+                f"+{entry.added}/-{entry.deleted} ({total} lines)  {entry.path}"
+            )
+    remaining = len(ordered) - len(listed)
+    if remaining > 0:
+        lines.append(f"... and {remaining} more file(s)")
+
+    if stats.ignored_count > 0:
+        lines.append("")
+        lines.append(
+            f"Ignored {stats.ignored_count} path(s) matching generated lockfiles "
+            "or diff_ignore_patterns."
+        )
+
+    lines.append("")
+    lines.append(
+        "Revert unrelated changes before finishing (for example "
+        f"`git checkout {base_ref} -- <file>` or `git rm <file>`), then "
+        "commit or amend your changes."
+    )
+    return "\n".join(lines)
 
 
 async def _configure_worktree_git_identity(

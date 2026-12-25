@@ -52,6 +52,9 @@ persona = "agents/implementer.agent.md"
 skills = ["tdd-builder"]
 prompt = "prompts/build.md"
 checks = ["lint", "test"]
+# max_changed_files = 25  # Optional post-build diff blast-radius guardrail
+# max_diff_lines = 1000
+# diff_ignore_patterns = ["*.snap", "docs/generated/*"]
 
 [stages.review]
 agent = "opencode"
@@ -106,6 +109,9 @@ persona = "agents/implementer.agent.md"
 skills = ["refactor-builder"]
 prompt = "prompts/refactor-apply.md"
 checks = ["lint", "test"]
+# max_changed_files = 25  # Optional post-build diff blast-radius guardrail
+# max_diff_lines = 1000
+# diff_ignore_patterns = ["*.snap", "docs/generated/*"]
 
 [stages.refactor-review]
 agent = "opencode"

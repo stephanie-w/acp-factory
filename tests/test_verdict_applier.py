@@ -13,6 +13,7 @@ from rich.console import Console
 
 from acp_factory.acp.events import UsageTotals
 from acp_factory.config import FactoryConfig, FlowConfig, TransitionConfig
+from acp_factory.runner.checks import CheckResult
 from acp_factory.runner.integrity import ReviewSnapshot
 from acp_factory.runner.loop import run_issue_stage
 from acp_factory.runner.orchestrator import FactoryRunOutcome
@@ -30,6 +31,7 @@ from acp_factory.task import (
     LABEL_SPEC_READY,
     TaskContext,
     parse_factory_meta,
+    render_diff_blast_radius_escalation,
     set_factory_meta,
 )
 from acp_factory.ui.display import FactoryDisplay
@@ -1121,3 +1123,148 @@ async def test_apply_stage_outcome_non_deferred_still_escalates(
     )
 
     assert fake.transitions == [LABEL_NEEDS_HUMAN]
+
+
+def _diff_blast_radius_check(detail: str) -> CheckResult:
+    return CheckResult(
+        name="diff-blast-radius",
+        check_type="cmd",
+        command_or_prompt="git diff --numstat main...HEAD",
+        passed=False,
+        exit_code=1,
+        raw_output=detail,
+        truncated_output=detail,
+        duration_seconds=0.1,
+        status="retry",
+    )
+
+
+_DIFF_BLAST_DETAIL = (
+    "Diff blast-radius threshold exceeded against main...HEAD:\n"
+    "- Changed files: 4 (max 2)\n"
+    "- Diff lines: 80 (max 50)\n\n"
+    "+60/-20 (80 lines)  src/generated.py"
+)
+
+
+async def test_apply_stage_outcome_diff_blast_radius_escalates(
+    tmp_path: Path,
+) -> None:
+    """AC-7: diff-blast-radius exhaustion writes an escalation banner and label."""
+    task = TaskContext(
+        issue_number=61,
+        title="Blast radius",
+        labels=[LABEL_BUILD],
+        factory_block="## Problem\nOut-of-scope edits.",
+    )
+    fake = _FakeGitHubAdapter(task)
+    outcome = FactoryRunOutcome(
+        succeeded=False,
+        exit_code=1,
+        attempts_used=2,
+        total_duration_seconds=1.0,
+        failure_reason="Check 'diff-blast-radius' failed on attempt 2",
+        check_history=[[_diff_blast_radius_check(_DIFF_BLAST_DETAIL)]],
+        usage=UsageTotals(tokens=120, cost_usd=0.25, turns=2),
+    )
+
+    result = await apply_stage_outcome(
+        task=task,
+        stage="build",
+        flow_name="pr",
+        flow=FactoryConfig().get_flow("pr"),
+        outcome=outcome,
+        caps=FactoryConfig().stage_capabilities("build"),
+        cfg=FactoryConfig(),
+        base_cfg=FactoryConfig(),
+        workspace=tmp_path,
+        issue_number=61,
+        repo_slug=None,
+        dry_run=False,
+        display=FactoryDisplay(quiet=True),
+        github=fake,
+        pre_review_sha=None,
+        review_snapshot=None,
+        review_wt_path=None,
+    )
+
+    assert result is outcome
+    assert fake.transitions == [LABEL_NEEDS_HUMAN]
+    assert len(fake.updated_blocks) == 1
+    updated = fake.updated_blocks[0]
+    assert "## Diff Blast-Radius Escalation" in updated
+    assert "Check 'diff-blast-radius' failed on attempt 2" in updated
+    assert "Changed files: 4 (max 2)" in updated
+    assert "src/generated.py" in updated
+    meta = parse_factory_meta(updated)
+    assert meta["stage"] == "needs-human"
+    assert meta["tokens"] == "120"
+
+
+async def test_apply_stage_outcome_diff_blast_radius_dry_run_plan(
+    tmp_path: Path,
+) -> None:
+    """AC-7: dry-run populates the plan with the escalation without mutating GitHub."""
+    task = TaskContext(
+        issue_number=62,
+        title="Blast radius",
+        labels=[LABEL_BUILD],
+        factory_block="## Problem\nOut-of-scope edits.",
+    )
+    fake = _FakeGitHubAdapter(task)
+    outcome = FactoryRunOutcome(
+        succeeded=False,
+        exit_code=1,
+        attempts_used=2,
+        total_duration_seconds=1.0,
+        failure_reason="Check 'diff-blast-radius' failed on attempt 2",
+        check_history=[[_diff_blast_radius_check(_DIFF_BLAST_DETAIL)]],
+        usage=UsageTotals(tokens=120, cost_usd=0.25, turns=2),
+    )
+
+    result = await apply_stage_outcome(
+        task=task,
+        stage="build",
+        flow_name="pr",
+        flow=FactoryConfig().get_flow("pr"),
+        outcome=outcome,
+        caps=FactoryConfig().stage_capabilities("build"),
+        cfg=FactoryConfig(),
+        base_cfg=FactoryConfig(),
+        workspace=tmp_path,
+        issue_number=62,
+        repo_slug=None,
+        dry_run=True,
+        display=FactoryDisplay(quiet=True),
+        github=fake,
+        pre_review_sha=None,
+        review_snapshot=None,
+        review_wt_path=None,
+    )
+
+    assert fake.updated_blocks == []
+    assert fake.transitions == []
+    assert result.dry_run_plan is not None
+    assert result.dry_run_plan.target_label == LABEL_NEEDS_HUMAN
+    assert result.dry_run_plan.verdict_status == "diff_blast_radius"
+    assert "## Diff Blast-Radius Escalation" in (
+        result.dry_run_plan.updated_factory_block
+    )
+    assert "src/generated.py" in result.dry_run_plan.updated_factory_block
+
+
+def test_render_diff_blast_radius_escalation_truncates_cleanly() -> None:
+    """AC-7: long escalation details are bounded to max_chars."""
+    rendered = render_diff_blast_radius_escalation(
+        reason="Too many changed files",
+        details="x" * 500,
+        max_chars=180,
+    )
+
+    assert len(rendered) <= 180
+    assert rendered.startswith("## Diff Blast-Radius Escalation")
+    assert "Too many changed files" in rendered
+    assert "... (truncated)" in rendered
+
+    with pytest.raises(ValueError):
+        render_diff_blast_radius_escalation(reason="x", details="y", max_chars=0)

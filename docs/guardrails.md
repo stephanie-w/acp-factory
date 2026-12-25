@@ -100,6 +100,14 @@ Because a fleet target repository's own `.factory/config.toml` can add `keep_env
 - **Isolated issue worktrees:** `build` and `review` execute in `.worktrees/issue-<id>` on branch `factory/issue-<id>` rather than mutating the main checkout.
 - **Pre-publish integrity check:** Before `review` publishes or pushes a PR, `run_issue_stage()` verifies that `HEAD` SHA is unchanged (`post_review_sha == pre_review_sha`) and the worktree is clean (`is_worktree_clean`). Any unexpected modification aborts publication and escalates the issue to `factory:needs-human`.
 - **Baseline pre-checks (`[stages.build] pre`):** Running `uv run --frozen ruff check` and `uv run --frozen ty check` in `pre` aborts a `build` run with zero agent turns if the base branch is already broken.
+- **Post-build diff blast-radius guardrail (`max_changed_files`, `max_diff_lines`, `diff_ignore_patterns`):** After configured `[checks.*]` and the `clean-worktree` gate pass, worktree build stages (`build`, `refactor-apply`) can enforce optional thresholds on `git diff --numstat <base_ref>...HEAD`. A breach emits a retrying `diff-blast-radius` check listing breached limits and offending files/line counts so the builder reverts unrelated edits in-session before `review` spends tokens. Generated lockfiles (`GENERATED_LOCKFILE_MANIFESTS`: `uv.lock`, `poetry.lock`, `package-lock.json`, `pnpm-lock.yaml`, `yarn.lock`, `Cargo.lock`) are excluded by default, and `diff_ignore_patterns` excludes additional globs (matched against the full path or basename). Thresholds default to unset (`None`) so unconfigured stages incur zero subprocess overhead; read-only/clean-worktree review stages skip the check. Retry exhaustion transitions the issue to `factory:needs-human` with a `## Diff Blast-Radius Escalation` banner in the issue's factory block.
+
+```toml
+[stages.build]
+max_changed_files = 25
+max_diff_lines = 1000
+diff_ignore_patterns = ["*.snap", "docs/generated/*"]
+```
 
 ### Strict ACP Agents in Read-Only Stages (e.g. GitHub Copilot)
 
@@ -144,6 +152,11 @@ denied_commands = []
 max_tokens_per_run = 100000
 max_cost_usd = 2.00
 max_turns = 3
+
+[stages.build]
+max_changed_files = 25
+max_diff_lines = 1000
+diff_ignore_patterns = ["*.snap", "docs/generated/*"]
 ```
 
 `nudges` defaults to `true` and can be overridden per named profile under `[guardrails]` in `.factory/profiles/<name>.toml`; omitting it in a profile preserves the base value. Set `nudges = false` for abort-on-reject agents (such as GitHub Copilot CLI) that terminate the whole turn on `reject_once`; security and containment guardrails stay active.
