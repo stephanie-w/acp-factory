@@ -16,7 +16,13 @@ from acp_factory.runner.orchestrator import (
     FactoryRunOutcome,
     run_factory,
 )
-from acp_factory.task import LABEL_BUILD, LABEL_REVIEW, TaskContext
+from acp_factory.task import (
+    LABEL_BUILD,
+    LABEL_NEEDS_HUMAN,
+    LABEL_REVIEW,
+    TaskContext,
+    parse_factory_meta,
+)
 from acp_factory.verdict import (
     BranchReport,
     aggregate_branch_responses,
@@ -680,3 +686,61 @@ async def test_standalone_branch_review_end_to_end(
     assert "## Code Review" in pr_body
     assert "## Security Audit" in pr_body
     mock_pr.assert_not_awaited()
+
+
+def _security_branch(line: int = 10) -> BranchReport:
+    return _branch(
+        "security-auditor",
+        f"## Findings\n- [blocking] `src/shared.py:{line}` secret leak\n\nSTATUS: REVISION_NEEDED",
+    )
+
+
+def _code_branch(path: str = "src/shared.py", line: int = 1) -> BranchReport:
+    return _branch(
+        "code-reviewer",
+        f"## Findings\n- [blocking] `{path}:{line}` missing check\n\nSTATUS: REVISION_NEEDED",
+    )
+
+
+def test_branch_verdict_stagnation_scopes_fingerprints_by_branch() -> None:
+    merged = aggregate_branch_responses([_code_branch(), _security_branch()])
+
+    v1 = parse_stage_verdict(
+        "review",
+        merged.combined_response,
+        current_factory_block="## Specification\n- X",
+        reviewed_sha="sha-1",
+        max_review_rounds=4,
+    )
+    meta = parse_factory_meta(v1.updated_factory_block)
+    assert meta["review_round"] == "1"
+    assert "code-review:src/shared.py" in meta["blocking_findings"]
+    assert "security-audit:src/shared.py" in meta["blocking_findings"]
+    assert meta["blocking_findings"].startswith("2:")
+
+
+def test_branch_verdict_stagnation_escalates_repeated_findings() -> None:
+    merged1 = aggregate_branch_responses([_code_branch(), _security_branch(10)])
+    v1 = parse_stage_verdict(
+        "review",
+        merged1.combined_response,
+        current_factory_block="## Specification\n- X",
+        reviewed_sha="sha-1",
+        max_review_rounds=4,
+    )
+    assert v1.target_label == LABEL_BUILD
+
+    merged2 = aggregate_branch_responses([_code_branch(line=8), _security_branch(42)])
+    v2 = parse_stage_verdict(
+        "review",
+        merged2.combined_response,
+        current_factory_block=v1.updated_factory_block,
+        reviewed_sha="sha-2",
+        max_review_rounds=4,
+    )
+    assert v2.target_label == LABEL_NEEDS_HUMAN
+    assert v2.status == "needs_human"
+    assert v2.publish_pr is False
+    assert "- `code-review:src/shared.py`" in v2.updated_factory_block
+    assert "- `security-audit:src/shared.py`" in v2.updated_factory_block
+    assert "2 -> 2" in v2.updated_factory_block

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import re
 from collections.abc import Sequence
 
@@ -11,8 +12,11 @@ from .config import DEFAULT_PR_FLOW, FlowConfig, TransitionAction
 from .task import (
     LABEL_COMPLETED,
     MAX_REVIEW_ROUNDS,
+    BlockingFindingsSummary,
     _mask_code_blocks,
+    format_blocking_findings_meta,
     format_seen_trees,
+    parse_blocking_findings_meta,
     parse_factory_meta,
     parse_review_round,
     parse_seen_trees,
@@ -277,6 +281,83 @@ def aggregate_branch_responses(
     )
 
 
+_L2_BRANCH_HEADING_RE = re.compile(r"^##(?!#)[ \t]+(?P<title>.+?)[ \t]*#*[ \t]*$")
+_SECURITY_SUBHEADING_RE = re.compile(
+    r"^#{3,}[ \t]+(?:Security Audit Summary|Security Findings)\b",
+    re.IGNORECASE,
+)
+_BLOCKING_ITEM_RE = re.compile(
+    r"^[ \t]*(?:[-*]|\d+[.)])[ \t]+"
+    r"(?:`\[blocking\]`|\[blocking\])[ \t]*(?P<rest>.*)$",
+    re.IGNORECASE,
+)
+_LINE_SUFFIX_RE = re.compile(r":\d+(?:-\d+)?(?::\d+)?$")
+_FILE_EXT_RE = re.compile(r"\.[A-Za-z0-9]{1,8}$")
+_OPTIONAL_TAG_RE = re.compile(r"^\s*`?\[[^\]]+\]`?\s*")
+_SURROUNDING_PUNCTUATION = "`'\"()[]{}<>,;:!?*"
+
+
+def _branch_slug(title: str) -> str:
+    """Convert a heading title into a lowercase kebab-case branch slug."""
+    slug = re.sub(r"[^a-z0-9]+", "-", title.strip().lower()).strip("-")
+    return slug or "review"
+
+
+def _normalize_path_token(token: str) -> str | None:
+    """Return a normalized path from a finding token, or None if it is not a path."""
+    cleaned = token.strip(_SURROUNDING_PUNCTUATION)
+    if not cleaned:
+        return None
+    cleaned = cleaned.replace("\\", "/")
+    while cleaned.startswith("./"):
+        cleaned = cleaned[2:]
+    cleaned = cleaned.rstrip(".,;:!?")
+    if not cleaned:
+        return None
+    has_line_suffix = bool(_LINE_SUFFIX_RE.search(cleaned))
+    path = _LINE_SUFFIX_RE.sub("", cleaned)
+    if not path:
+        return None
+    if "/" not in path and not has_line_suffix and not _FILE_EXT_RE.search(path):
+        return None
+    return path
+
+
+def extract_blocking_findings(text: str) -> BlockingFindingsSummary:
+    """Extract normalized blocking-finding fingerprints from a review report."""
+    branch = "review"
+    count = 0
+    fingerprints: set[str] = set()
+    for line in _mask_code_blocks(text).splitlines():
+        heading_match = _L2_BRANCH_HEADING_RE.match(line)
+        if heading_match:
+            branch = _branch_slug(heading_match.group("title"))
+            continue
+        if branch == "review" and _SECURITY_SUBHEADING_RE.match(line):
+            branch = "security-audit"
+            continue
+        item_match = _BLOCKING_ITEM_RE.match(line)
+        if not item_match:
+            continue
+        count += 1
+        rest = item_match.group("rest")
+        path = None
+        for token in rest.split():
+            path = _normalize_path_token(token)
+            if path is not None:
+                break
+        if path is not None:
+            fingerprints.add(f"{branch}:{path}")
+            continue
+        remaining = _OPTIONAL_TAG_RE.sub("", rest, count=1)
+        normalized = " ".join(remaining.split()).lower()
+        digest = hashlib.sha256(normalized.encode("utf-8")).hexdigest()[:8]
+        fingerprints.add(f"{branch}:#{digest}")
+    return BlockingFindingsSummary(
+        count=count, fingerprints=tuple(sorted(fingerprints))
+    )
+
+
 def parse_stage_verdict(
     stage: str,
     response_text: str,
@@ -409,9 +490,16 @@ def parse_stage_verdict(
                 review_round=str(review_round),
                 last_reviewed_sha=reviewed_sha,
                 seen_trees="",
+                blocking_findings="",
             )
-        elif "seen_trees" in meta:
-            clean_block = set_factory_meta(clean_block, seen_trees="")
+        else:
+            clear_updates: dict[str, str] = {}
+            if "seen_trees" in meta:
+                clear_updates["seen_trees"] = ""
+            if "blocking_findings" in meta:
+                clear_updates["blocking_findings"] = ""
+            if clear_updates:
+                clean_block = set_factory_meta(clean_block, **clear_updates)
         return StageVerdict(
             stage=stage,
             status=status,
@@ -432,6 +520,9 @@ def parse_stage_verdict(
         else (transition.max_rounds or MAX_REVIEW_ROUNDS)
     )
     new_round = review_round + 1
+    prev_blocking = parse_blocking_findings_meta(meta)
+    curr_blocking = extract_blocking_findings(cleaned_body)
+    blocking_meta = format_blocking_findings_meta(curr_blocking)
     updated_seen_trees = list(parse_seen_trees(meta))
     if reviewed_tree and reviewed_tree not in updated_seen_trees:
         updated_seen_trees.append(reviewed_tree)
@@ -454,6 +545,7 @@ def parse_stage_verdict(
             review_round=str(new_round),
             last_reviewed_sha=reviewed_sha or "",
             seen_trees=seen_trees_value,
+            blocking_findings=blocking_meta,
         )
         return StageVerdict(
             stage=stage,
@@ -469,12 +561,50 @@ def parse_stage_verdict(
             review_report=review_report,
         )
 
+    repeated = sorted(set(prev_blocking.fingerprints) & set(curr_blocking.fingerprints))
+    if (
+        new_round >= 2
+        and prev_blocking.count > 0
+        and curr_blocking.count >= prev_blocking.count
+        and repeated
+    ):
+        repeated_lines = "\n".join(f"- `{fingerprint}`" for fingerprint in repeated)
+        stagnation = (
+            "\n\n## Review Stagnation Escalation\n"
+            f"Blocking findings failed to converge on round {new_round} "
+            f"({prev_blocking.count} -> {curr_blocking.count}). "
+            f"Repeated blocking findings ({len(repeated)}):\n"
+            f"{repeated_lines}"
+        )
+        block = set_factory_meta(
+            findings_block + stagnation,
+            stage=_stage_slug_from_label(transition.on_max_rounds_label),
+            review_round=str(new_round),
+            last_reviewed_sha=reviewed_sha or "",
+            seen_trees=seen_trees_value,
+            blocking_findings=blocking_meta,
+        )
+        return StageVerdict(
+            stage=stage,
+            status="needs_human",
+            target_label=transition.on_max_rounds_label,
+            updated_factory_block=block,
+            summary=(
+                f"Review stagnation on round {new_round}: {len(repeated)} repeated "
+                "blocking finding(s) failed to converge -> waiting for human decision"
+            ),
+            action=transition.action,
+            publish_pr=False,
+            review_report=review_report,
+        )
+
     block = set_factory_meta(
         findings_block,
         stage=_stage_slug_from_label(transition.label),
         review_round=str(new_round),
         last_reviewed_sha=reviewed_sha or "",
         seen_trees=seen_trees_value,
+        blocking_findings=blocking_meta,
     )
     return StageVerdict(
         stage=stage,
