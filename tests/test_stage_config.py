@@ -5,6 +5,8 @@ from __future__ import annotations
 import ast
 from pathlib import Path
 
+import pytest
+
 from acp_factory.config import FactoryConfig, StageConfig
 from acp_factory.runner.stage_config import resolve_stage_config
 
@@ -39,38 +41,43 @@ def test_resolve_stage_config_uses_configured_stage(tmp_path: Path) -> None:
     assert cfg.dry_run is True
 
 
-def test_resolve_stage_config_unconfigured_fallback_is_read_only_for_spec(
-    tmp_path: Path,
+@pytest.mark.parametrize(
+    "stage",
+    ["triage", "spec", "review", "retro", "refactor-plan", "refactor-review"],
+)
+def test_resolve_stage_config_unconfigured_fallback_is_read_only(
+    tmp_path: Path, stage: str
 ) -> None:
-    """The unconfigured fallback marks triage/spec/review read-only and sets active stage."""
+    """The unconfigured fallback marks read-only stages read-only and sets active stage."""
     cfg = resolve_stage_config(
         FactoryConfig(),
-        "spec",
+        stage,
         tmp_path,
         task_context_md="context",
         worktree=False,
         dry_run=False,
     )
 
-    assert cfg.active_stage == "spec"
+    assert cfg.active_stage == stage
     assert cfg.agent.read_only is True
     assert cfg.task == "context"
 
 
-def test_resolve_stage_config_unconfigured_fallback_is_writable_for_build(
-    tmp_path: Path,
+@pytest.mark.parametrize("stage", ["build", "refactor-apply"])
+def test_resolve_stage_config_unconfigured_fallback_is_writable(
+    tmp_path: Path, stage: str
 ) -> None:
-    """The fallback only forces read-only for triage/spec/review."""
+    """The fallback keeps mutating stages writable."""
     cfg = resolve_stage_config(
         FactoryConfig(),
-        "build",
+        stage,
         tmp_path,
         task_context_md="context",
         worktree=True,
         dry_run=False,
     )
 
-    assert cfg.active_stage == "build"
+    assert cfg.active_stage == stage
     assert cfg.agent.read_only is False
     assert cfg.worktree is True
 
@@ -98,13 +105,19 @@ def test_resolve_stage_config_fleet_uses_central_stage(tmp_path: Path) -> None:
     assert cfg.dry_run is True
 
 
-def test_resolve_stage_config_fleet_fallback_sets_active_stage(tmp_path: Path) -> None:
-    """Fleet fallback for an unconfigured stage still records that stage as active."""
+@pytest.mark.parametrize(
+    "stage",
+    ["triage", "spec", "review", "retro", "refactor-plan", "refactor-review"],
+)
+def test_resolve_stage_config_fleet_fallback_sets_active_stage(
+    tmp_path: Path, stage: str
+) -> None:
+    """Fleet fallback for an unconfigured read-only stage marks it read-only and active."""
     fleet_cfg = FactoryConfig()
 
     cfg = resolve_stage_config(
         fleet_cfg,
-        "review",
+        stage,
         tmp_path,
         task_context_md="context",
         worktree=True,
@@ -112,7 +125,7 @@ def test_resolve_stage_config_fleet_fallback_sets_active_stage(tmp_path: Path) -
         fleet_config=fleet_cfg,
     )
 
-    assert cfg.active_stage == "review"
+    assert cfg.active_stage == stage
     assert cfg.agent.read_only is True
 
 

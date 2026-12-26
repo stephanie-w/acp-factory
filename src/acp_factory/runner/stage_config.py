@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from ..config import FactoryConfig
+from ..config import DEFAULT_READ_ONLY_STAGES, FactoryConfig
 
 
 def resolve_stage_config(
@@ -67,7 +67,7 @@ def resolve_stage_config(
         cfg = base_cfg.with_overrides(
             workspace=workspace,
             task=task_context_md,
-            read_only=(stage in ("triage", "spec", "review")),
+            read_only=(stage in DEFAULT_READ_ONLY_STAGES),
             worktree=worktree,
             dry_run=dry_run,
         )

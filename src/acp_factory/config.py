@@ -825,6 +825,10 @@ class StageCapabilities:
     orchestrator_only: bool = False
 
 
+DEFAULT_READ_ONLY_STAGES: frozenset[str] = frozenset(
+    {"triage", "spec", "review", "retro", "refactor-plan", "refactor-review"}
+)
+
 _BUILTIN_STAGE_CAPABILITIES: dict[str, StageCapabilities] = {
     "spec": StageCapabilities(revision_brief=True),
     "build": StageCapabilities(worktree=True),
@@ -2455,11 +2459,11 @@ class FactoryConfig(BaseModel):
             resolved = base.resolve_stage(stage_name, workspace=workspace)
         else:
             # No central stage definition: fall back to built-in defaults (read-only for
-            # triage/spec/review), mirroring run_issue_stage's non-fleet fallback.
+            # non-mutating stages), mirroring run_issue_stage's non-fleet fallback.
             resolved = base
             resolved.agent = _merge_agent_config(
                 resolved.agent,
-                read_only=stage_name in ("triage", "spec", "review"),
+                read_only=stage_name in DEFAULT_READ_ONLY_STAGES,
             )
             resolved.active_stage = stage_name
 
