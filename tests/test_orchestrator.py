@@ -1361,7 +1361,8 @@ async def test_client_aexit_skips_hanging_close_session_on_cancel(
             events.append("close_session")
             await asyncio.Event().wait()
 
-        async def delete_session(self) -> None:
+        async def delete_session(self, session_id: str | None = None) -> None:
+            _ = session_id
             events.append("delete_session")
             await asyncio.Event().wait()
 

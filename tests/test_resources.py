@@ -1307,7 +1307,28 @@ async def test_client_stop_handles_unsupported_delete(tmp_path: Path) -> None:
 
     await client.stop()
 
-    agent.delete_session.assert_awaited_once()
+    agent.delete_session.assert_awaited_once_with("sess-child")
+    agent.stop.assert_awaited_once()
+    assert client._agent is None
+
+
+async def test_client_stop_passes_session_id_after_close_clears_it(
+    tmp_path: Path,
+) -> None:
+    """delete_session receives the original session_id even when close_session clears it."""
+    client, agent, _ = _fork_test_client(tmp_path)
+    await client.start()
+
+    async def _close_and_clear() -> bool:
+        agent.session_id = None
+        return True
+
+    agent.close_session = AsyncMock(side_effect=_close_and_clear)
+
+    await client.stop()
+
+    agent.close_session.assert_awaited_once()
+    agent.delete_session.assert_awaited_once_with("sess-child")
     agent.stop.assert_awaited_once()
     assert client._agent is None
 

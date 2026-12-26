@@ -972,6 +972,9 @@ class FactoryACPClient:
         """
         if self._agent is not None:
             if not fast:
+                # Capture the session id before close_session(), which clears
+                # acpterm's active session_id on agents that support session/close.
+                session_id = getattr(self._agent, "session_id", None)
                 with contextlib.suppress(Exception, asyncio.CancelledError):
                     await asyncio.wait_for(
                         self._agent.close_session(),
@@ -981,7 +984,7 @@ class FactoryACPClient:
                 # so unsupported backends keep tearing down cleanly.
                 with contextlib.suppress(Exception, asyncio.CancelledError):
                     await asyncio.wait_for(
-                        self._agent.delete_session(),
+                        self._agent.delete_session(session_id),
                         timeout=STOP_RPC_TIMEOUT_SECONDS,
                     )
             with contextlib.suppress(Exception, asyncio.CancelledError):

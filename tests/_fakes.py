@@ -65,8 +65,9 @@ class FakeACPAgent:
     async def close_session(self) -> None:
         self._events.append(f"close:{self.session_id}")
 
-    async def delete_session(self) -> bool:
-        self._events.append(f"delete:{self.session_id}")
+    async def delete_session(self, session_id: str | None = None) -> bool:
+        target = session_id if session_id is not None else self.session_id
+        self._events.append(f"delete:{target}")
         return True
 
     async def stop(self) -> None:

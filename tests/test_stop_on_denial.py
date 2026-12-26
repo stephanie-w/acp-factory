@@ -356,7 +356,8 @@ class _BlockingAgent:
     async def close_session(self) -> None:
         return None
 
-    async def delete_session(self) -> bool:
+    async def delete_session(self, session_id: str | None = None) -> bool:
+        _ = session_id
         return True
 
     async def stop(self) -> None:
