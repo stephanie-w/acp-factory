@@ -353,3 +353,103 @@ def test_build_retry_prompt_preserves_denial_section_and_check_details(
         in prompt
     )
     assert f"Active workspace: `{tmp_path.resolve()}`" in prompt
+
+
+async def test_collect_context_commands_per_command_max_chars_prevents_starvation(
+    tmp_path: Path,
+) -> None:
+    """AC-2: per-command max_chars caps a verbose command and preserves budget for later ones."""
+    from acp_factory.config import ContextCommandConfig
+    from acp_factory.runner.orchestrator import _collect_context_commands
+
+    verbose = ContextCommandConfig(
+        name="Verbose outline",
+        cmd="printf '%0.sA' {1..500}",
+        max_chars=60,
+    )
+    secondary = ContextCommandConfig(
+        name="Secondary signal",
+        cmd="printf 'coverage: 100%%\\n'",
+    )
+    result = await _collect_context_commands(
+        [verbose, secondary], tmp_path, max_total_chars=400
+    )
+    assert result is not None
+    assert "coverage: 100%" in result
+    assert "... [truncated]" in result
+    assert "A" * 61 not in result
+    assert len(result) <= 400
+
+
+async def test_collect_context_commands_forwards_per_command_timeout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """AC-3: entry.timeout is forwarded; unset and plain string entries use the default."""
+    from acp_factory.config import ContextCommandConfig
+    from acp_factory.runner import orchestrator
+
+    seen_timeouts: list[int] = []
+
+    async def fake_run_shell_command(
+        cmd: str,
+        cwd: Path,
+        *,
+        timeout: int = 300,
+        extra_env: dict[str, str] | None = None,
+        strip_env: list[str] | set[str] | tuple[str, ...] | None = None,
+        keep_env: list[str] | set[str] | tuple[str, ...] | None = None,
+    ) -> tuple[int, str, float]:
+        seen_timeouts.append(timeout)
+        return 0, f"out-{cmd}", 0.01
+
+    monkeypatch.setattr(orchestrator, "run_shell_command", fake_run_shell_command)
+
+    result = await orchestrator._collect_context_commands(
+        [
+            ContextCommandConfig(cmd="echo overridden", timeout=5),
+            ContextCommandConfig(cmd="echo unset"),
+            "echo plain",
+        ],
+        tmp_path,
+    )
+    assert result is not None
+    assert seen_timeouts == [5, 30, 30]
+
+
+async def test_collect_context_commands_warns_on_budget_exhaustion(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """AC-4: budget exhaustion warns with skipped labels; non-starved runs do not."""
+    import logging
+
+    from acp_factory.config import ContextCommandConfig
+    from acp_factory.runner.orchestrator import _collect_context_commands
+
+    caplog.set_level(logging.WARNING)
+    result = await _collect_context_commands(
+        [
+            "printf 'x%.0s' {1..200}",
+            ContextCommandConfig(name="Second signal", cmd="echo second"),
+            "echo third",
+        ],
+        tmp_path,
+        max_total_chars=80,
+    )
+    assert result is not None
+    assert len(result) <= 80
+    warnings = [
+        rec.getMessage()
+        for rec in caplog.records
+        if rec.levelno == logging.WARNING and "budget exhausted" in rec.getMessage()
+    ]
+    assert len(warnings) == 1
+    assert "Second signal" in warnings[0]
+    assert "echo third" in warnings[0]
+
+    caplog.clear()
+    result_unstarved = await _collect_context_commands(
+        ["printf 'ok\\n'"], tmp_path, max_total_chars=500
+    )
+    assert result_unstarved is not None
+    assert "ok" in result_unstarved
+    assert not any("budget exhausted" in rec.getMessage() for rec in caplog.records)

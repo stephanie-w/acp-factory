@@ -1541,9 +1541,13 @@ async def _collect_context_commands(
     sections: list[str] = []
     remaining = max_total_chars
     trunc_marker = "\n... [truncated]"
-    for entry in commands:
+    for idx, entry in enumerate(commands):
+        entry_max_chars: int | None = None
+        entry_timeout: int | None = None
         if isinstance(entry, ContextCommandConfig):
             cmd = entry.cmd
+            entry_max_chars = entry.max_chars
+            entry_timeout = entry.timeout
             heading = (
                 f"## {entry.name.strip()}"
                 if entry.name and entry.name.strip()
@@ -1563,11 +1567,23 @@ async def _collect_context_commands(
         suffix = "\n```"
         overhead = sep_len + len(prefix) + len(suffix)
         if remaining <= overhead:
+            skipped = [
+                (
+                    e.name.strip()
+                    if isinstance(e, ContextCommandConfig) and e.name and e.name.strip()
+                    else (e.cmd if isinstance(e, ContextCommandConfig) else e)
+                )
+                for e in commands[idx:]
+            ]
+            logger.warning(
+                "Context command budget exhausted (skipping): %s",
+                ", ".join(skipped),
+            )
             break
         rc, output, _duration = await run_shell_command(
             cmd,
             cwd,
-            timeout=timeout,
+            timeout=entry_timeout if entry_timeout is not None else timeout,
             extra_env=extra_env,
             strip_env=strip_env,
             keep_env=keep_env,
@@ -1581,6 +1597,8 @@ async def _collect_context_commands(
         if not cleaned:
             continue
         body_budget = remaining - overhead
+        if entry_max_chars is not None:
+            body_budget = min(body_budget, entry_max_chars)
         if len(cleaned) > body_budget:
             if body_budget <= len(trunc_marker):
                 cleaned = cleaned[:body_budget]

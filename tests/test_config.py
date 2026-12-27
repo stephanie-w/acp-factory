@@ -3466,3 +3466,66 @@ diff_ignore_patterns = ["*.snap", "docs/*"]
     assert resolved_repo.max_changed_files == 7
     assert resolved_repo.max_diff_lines == 300
     assert resolved_repo.diff_ignore_patterns == ["docs/*", "*.log", "*.snap"]
+
+
+def test_context_command_config_defaults_and_valid_bounds() -> None:
+    """ContextCommandConfig defaults max_chars/timeout to None and accepts positive ints."""
+    from acp_factory.config import ContextCommandConfig
+
+    minimal = ContextCommandConfig(cmd="echo hi")
+    assert minimal.max_chars is None
+    assert minimal.timeout is None
+
+    configured = ContextCommandConfig(cmd="echo hi", max_chars=120, timeout=15)
+    assert configured.max_chars == 120
+    assert configured.timeout == 15
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("max_chars", 0),
+        ("max_chars", -1),
+        ("timeout", 0),
+        ("timeout", -5),
+    ],
+)
+def test_context_command_config_rejects_non_positive_fields(
+    field: str, value: int
+) -> None:
+    """ContextCommandConfig rejects max_chars/timeout <= 0."""
+    from acp_factory.config import ContextCommandConfig
+
+    with pytest.raises(ValidationError):
+        ContextCommandConfig.model_validate({"cmd": "echo hi", field: value})
+
+
+def test_context_command_config_parses_from_toml_stage() -> None:
+    """TOML stage parsing keeps string entries and parses structured max_chars/timeout."""
+    from acp_factory.config import ContextCommandConfig
+
+    raw = tomllib.loads(
+        """\
+version = "1"
+task = "Inspect"
+
+[[stages.review.context_commands]]
+name = "Outlines"
+cmd = "printf 'A'"
+max_chars = 120
+timeout = 15
+
+[[stages.review.context_commands]]
+cmd = "echo plain"
+"""
+    )
+    cfg = FactoryConfig.model_validate(raw)
+    commands = cfg.stages["review"].context_commands
+    assert len(commands) == 2
+    first, second = commands
+    assert isinstance(first, ContextCommandConfig)
+    assert first.max_chars == 120
+    assert first.timeout == 15
+    assert isinstance(second, ContextCommandConfig)
+    assert second.max_chars is None
+    assert second.timeout is None
