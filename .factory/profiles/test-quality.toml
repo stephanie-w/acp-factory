@@ -14,13 +14,16 @@ instructions = [".factory/instructions/python-testing.md"]
 name = "Diff line and branch coverage"
 description = "Targeted coverage report intersected with changed lines in src/. Use uncovered lines and branches as concrete evidence for Axis 1 (Test Effectiveness)."
 cmd = "uv run --frozen python .factory/scripts/diff_coverage.py"
+max_chars = 4000
 
 [[stages.review.context_commands]]
 name = "Diff-scoped surviving mutants"
 description = "Zero-write AST mutation check on changed lines in src/. Surviving mutants indicate branches or assertions not killed by targeted tests; dismiss equivalent/logging mutants and flag real test gaps as [major]."
 cmd = "uv run --frozen python .factory/scripts/diff_mutate.py"
+max_chars = 4000
 
 [[stages.review.context_commands]]
 name = "Changed Python file outlines"
 description = "Compact AST signatures and exact line ranges for every Python file modified in this branch. Use these line ranges for targeted reads instead of scanning whole files."
 cmd = "command -v code-indexer >/dev/null 2>&1 && code-indexer outline --diff \"${FACTORY_BASE_REF:-main}\" --max-sig-chars 120 || true"
+max_chars = 8000
