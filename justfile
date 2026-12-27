@@ -4,7 +4,7 @@
 
 set shell := ["bash", "-uc"]
 
-uv_run := "uv run --frozen"
+export UV_FROZEN := "1"
 
 # ========== DEFAULT ==========
 
@@ -38,46 +38,46 @@ check: format-check lint typecheck
 
 # [Fix] Automatically fix formatting and linting issues
 fix:
-    {{ uv_run }} ruff format
-    {{ uv_run }} ruff check --fix --unsafe-fixes
+    uv run ruff format
+    uv run ruff check --fix --unsafe-fixes
 
 # Format code with ruff
 format:
-    {{ uv_run }} ruff format
+    uv run ruff format
 
 # Check formatting without making changes
 format-check:
-    {{ uv_run }} ruff format --check
+    uv run ruff format --check
 
 # Run linting with ruff
 lint:
-    {{ uv_run }} ruff check
+    uv run ruff check
 
 # Run type checking with ty
 typecheck:
-    {{ uv_run }} ty check
+    uv run ty check
 
 # Run pre-commit on all files
 pre-commit:
-    {{ uv_run }} pre-commit run --all-files
+    uv run pre-commit run --all-files
 
 # Install pre-commit hooks
 pre-commit-install:
-    {{ uv_run }} pre-commit install --install-hooks
+    uv run pre-commit install --install-hooks
 
 # Update pre-commit hooks to latest versions
 pre-commit-update:
-    {{ uv_run }} pre-commit autoupdate
+    uv run pre-commit autoupdate
 
 # Run pre-commit on all files (including uncommitted)
 pre-commit-run-all:
-    {{ uv_run }} pre-commit run --all-files --show-diff-on-failure
+    uv run pre-commit run --all-files --show-diff-on-failure
 
 # ========== TESTING ==========
 
 # [Test] Run tests with pytest
 test:
-    {{ uv_run }} pytest -n auto -v
+    uv run pytest -n auto -v
 
 # Run all tests (including coverage)
 test-all: test-cov
@@ -85,17 +85,17 @@ test-all: test-cov
 
 # Run tests with coverage report
 test-cov:
-    {{ uv_run }} pytest -v --cov=src --cov-report=term-missing --cov-report=html
+    uv run pytest -v --cov=src --cov-report=term-missing --cov-report=html
 
 # Run fast tests only (skips slow markers)
 test-fast:
-    {{ uv_run }} pytest -n auto -v -m "not slow"
+    uv run pytest -n auto -v -m "not slow"
 
 # ========== SECURITY ==========
 
 # Run security checks with bandit
 security-check:
-    {{ uv_run }} bandit -r src -x tests
+    uv run bandit -r src -x tests
 
 # Audit dependencies for known vulnerabilities
 audit:
@@ -115,15 +115,15 @@ update-all:
 
 # Build documentation
 docs:
-    {{ uv_run }} mkdocs build
+    uv run mkdocs build
 
 # Serve documentation locally
 docs-serve:
-    {{ uv_run }} mkdocs serve
+    uv run mkdocs serve
 
 # Regenerate docs/acp-schema.json from the installed agent-client-protocol SDK
 acp-schema:
-    {{ uv_run }} python -c 'import importlib.metadata, inspect, json, pathlib, pydantic, acp.schema as s; from pydantic.json_schema import models_json_schema; models = [(o, "validation") for _, o in inspect.getmembers(s, inspect.isclass) if issubclass(o, pydantic.BaseModel) and o.__module__ == "acp.schema"]; _, top = models_json_schema(models, title="Agent Client Protocol (acp.schema)"); top["x-agent-client-protocol-version"] = importlib.metadata.version("agent-client-protocol"); pathlib.Path("docs/acp-schema.json").write_text(json.dumps(top, indent=2) + "\n", encoding="utf-8")'
+    uv run python -c 'import importlib.metadata, inspect, json, pathlib, pydantic, acp.schema as s; from pydantic.json_schema import models_json_schema; models = [(o, "validation") for _, o in inspect.getmembers(s, inspect.isclass) if issubclass(o, pydantic.BaseModel) and o.__module__ == "acp.schema"]; _, top = models_json_schema(models, title="Agent Client Protocol (acp.schema)"); top["x-agent-client-protocol-version"] = importlib.metadata.version("agent-client-protocol"); pathlib.Path("docs/acp-schema.json").write_text(json.dumps(top, indent=2) + "\n", encoding="utf-8")'
 
 # Launch up to `limit` admitted factory issues in parallel Herdr tabs (run inside Herdr)
 # Respects native `blockedBy` dependencies, oldest-first order, and at most 1 branch-contending (`build`/`review`) tab.
@@ -141,7 +141,7 @@ factory-herdr limit="3" stage="" *issues:
             targets+=("${issue} ")
         done
     else
-        mapfile -t targets < <({{ uv_run }} python -c '
+        mapfile -t targets < <(uv run python -c '
     import asyncio, sys
     from pathlib import Path
     from acp_factory.config import FactoryConfig
@@ -198,7 +198,7 @@ clean:
 clean-runs days="7" dry_run="false":
     #!/usr/bin/env bash
     set -euo pipefail
-    {{ uv_run }} python - "{{ days }}" "{{ dry_run }}" <<'PY'
+    uv run python - "{{ days }}" "{{ dry_run }}" <<'PY'
     import json, shutil, sys
     from datetime import UTC, datetime, timedelta
     from pathlib import Path
@@ -288,7 +288,7 @@ release-dry: ci build
 
 # Bump version and tag (patch, minor, or major)
 version-bump level="patch":
-    {{ uv_run }} bumpver update --{{ level }} --commit --tag
+    uv run bumpver update --{{ level }} --commit --tag
 
 # Publish to the private artifactory
 publish:
