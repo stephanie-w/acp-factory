@@ -509,7 +509,7 @@ async def test_create_agent_stream_observer_delivers_without_private_state_mutat
     monkeypatch.setattr(
         acpterm_agent_mod,
         "ClientSideConnection",
-        lambda _client, _writer, _reader: fake_conn,
+        lambda _client, _writer, _reader, **_kw: fake_conn,
     )
     monkeypatch.setattr(acpterm_agent_cache, "store", lambda *_a, **_kw: None)
     monkeypatch.setattr(acpterm_session_store, "remove", lambda *_a, **_kw: None)
@@ -723,7 +723,7 @@ async def test_additional_directories_handshake_handles_supported_and_unsupporte
     monkeypatch.setattr(
         acpterm_agent_mod,
         "ClientSideConnection",
-        lambda _client, _writer, _reader: fake_conn,
+        lambda _client, _writer, _reader, **_kw: fake_conn,
     )
     monkeypatch.setattr(acpterm_agent_cache, "store", lambda *_a, **_kw: None)
     monkeypatch.setattr(acpterm_session_store, "remove", lambda *_a, **_kw: None)
@@ -815,7 +815,7 @@ async def test_fork_handshake_forks_or_reports_unsupported(
     monkeypatch.setattr(
         acpterm_agent_mod,
         "ClientSideConnection",
-        lambda _client, _writer, _reader: fake_conn,
+        lambda _client, _writer, _reader, **_kw: fake_conn,
     )
     monkeypatch.setattr(acpterm_agent_cache, "store", lambda *_a, **_kw: None)
     monkeypatch.setattr(acpterm_session_store, "remove", lambda *_a, **_kw: None)

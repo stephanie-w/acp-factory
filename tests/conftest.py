@@ -10,6 +10,21 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
+from hypothesis import HealthCheck, settings
+
+# The autouse `_isolate_run_environment` fixture below is function-scoped, so
+# suppress Hypothesis's function_scoped_fixture health check globally.
+settings.register_profile(
+    "default",
+    max_examples=50,
+    suppress_health_check=[HealthCheck.function_scoped_fixture],
+)
+settings.register_profile(
+    "ci",
+    max_examples=500,
+    suppress_health_check=[HealthCheck.function_scoped_fixture],
+)
+settings.load_profile("default")
 
 
 @pytest.fixture(autouse=True)

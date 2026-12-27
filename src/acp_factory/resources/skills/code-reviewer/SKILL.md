@@ -22,6 +22,7 @@ Evaluate the diff along two separate axes so code style doesn't mask broken requ
 2. **Verify Every `AC-n` & Test Effectiveness**:
    - Confirm every `AC-n` row in `## Acceptance Criteria` is satisfied by the code and verified by an executable test or deterministic check.
    - Inspect new tests critically: would each test actually fail if the production change were reverted? Flag tautological tests or mock-only tests as at least `[major]`.
+   - When pre-injected context includes diff-coverage or surviving-mutant reports, treat them as deterministic evidence for test effectiveness: dismiss obvious equivalent or logging-only mutants, and flag genuine unverified branches, boundary conditions, or weak mocks as `[major]`.
    - If user-facing CLI/config changed, verify documentation and `## How to Test` instructions are present and working; otherwise flag `[major]`.
 3. **Check Scope & Bad-Input Probing**:
    - Detect unrequested behavior or scope creep (flag as `[major]`).
