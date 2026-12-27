@@ -1,6 +1,6 @@
-# ADR 0003: Property-Based Testing & Zero-Write Review Quality Signals (A/B Experiment)
+# ADR 0003: Property-Based Testing & Zero-Write Review Quality Signals
 
-- **Status:** Proposed (A/B Experiment via `--profile test-quality`)
+- **Status:** Accepted
 - **Date:** 2026-12-27
 
 ## Context
@@ -94,8 +94,8 @@ Run in isolated `FACTORY_RUNS_DIR=/tmp/factory-exp-test-quality-160` (`--dry-run
 
 ### Takeaways Across `#160` + `#159`
 - **Adopt (`diff_coverage.py` + `code-indexer outline --diff` + `python-testing.md`):** Consistently faster reviews (-8.6s on `#160`, -41.0s / -28% tokens on `#159`), surfaced real uncovered branches/dead `OSError` code, and `build` applied Hypothesis selectively on pure parsers (`#160`) while skipping filesystem I/O (`#159`).
-- **Pivot / Optimize (`diff_mutate.py`):** Timed out (`0/3 killed, 3 timed out` in 20s) on `#159` because `find_target_tests` matched monolithic `test_cli.py` + `test_acp_agent.py` (>8s per mutant). Needs smallest-file-first ordering and/or `-k <changed_symbol>` scoping before promotion.
-- **Orchestrator follow-up:** Add per-command `max_chars` / budget-exhaustion warning in `_collect_context_commands` (`src/acp_factory/runner/orchestrator.py`).
+- **Optimized & Adopted (`diff_mutate.py`):** Initially timed out (`0/3 killed, 3 timed out` in 20s) on `#159` because `find_target_tests` matched monolithic `test_cli.py` + `test_acp_agent.py` (>8s per mutant). Scoping `diff_mutate.py` to exact changed pytest node IDs (`:(glob)tests/**/*.py`) + small stem-matched test files (`<= 100 KB`) and round-robin mutant selection improved `#159` to `5/11 killed, 6 survived, 0 timed out (18.7s)`, qualifying it for promotion into default `stages.review.context_commands`.
+- **Orchestrator follow-up:** Tracked in [#273](https://github.com/stephanie-w/acp-factory/issues/273) — add per-command `max_chars`, `timeout`, and budget-exhaustion warning in `_collect_context_commands` (`src/acp_factory/runner/orchestrator.py`).
 
 ## Related
 
