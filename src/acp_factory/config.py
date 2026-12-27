@@ -400,6 +400,16 @@ class ContextCommandConfig(BaseModel):
         default=None,
         description="Optional guidance displayed above the command output explaining how to use it.",
     )
+    max_chars: int | None = Field(
+        default=None,
+        ge=1,
+        description="Optional cap on this command's injected output body in characters.",
+    )
+    timeout: int | None = Field(
+        default=None,
+        ge=1,
+        description="Optional per-command execution timeout override in seconds.",
+    )
 
 
 class CheckConfig(BaseModel):

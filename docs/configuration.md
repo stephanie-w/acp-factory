@@ -153,7 +153,7 @@ Key stage fields:
 
 ### Pre-Injected Repository Context (`context_commands`)
 
-Any stage can declare `context_commands` — plain command strings or structured `[[stages.<name>.context_commands]]` tables (`cmd`/`command`, optional `name` and `description`) executed once before Turn 1 whose stdout (strictly bounded to 16,000 chars total, 30s timeout per command, best-effort on non-zero exit) is injected into the initial prompt as `# Pre-Injected Repository Context`:
+Any stage can declare `context_commands` — plain command strings or structured `[[stages.<name>.context_commands]]` tables (`cmd`/`command`, optional `name` and `description`, optional `max_chars` ≥ 1 to cap that command's injected output body so it cannot starve later commands, and optional `timeout` ≥ 1 in seconds to override the 30s per-command default) executed once before Turn 1 whose stdout (strictly bounded to 16,000 chars total, 30s timeout per command by default, best-effort on non-zero exit) is injected into the initial prompt as `# Pre-Injected Repository Context`. If the shared 16,000-character budget runs out before all commands are evaluated, a `WARNING` is logged naming every skipped command (using its `name` when set, otherwise its `cmd`):
 
 ```toml
 [[stages.review.context_commands]]
