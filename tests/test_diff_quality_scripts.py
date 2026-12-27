@@ -129,3 +129,54 @@ def test_run_mutant_kills_and_leaves_workspace_untouched(tmp_path: Path) -> None
     )
     assert status == "killed"
     assert mod_file.read_text(encoding="utf-8") == orig_source
+
+
+def test_extract_changed_test_nodeids_handles_functions_and_classes(
+    tmp_path: Path,
+) -> None:
+    diff_mut = _load_script("diff_mutate")
+    tests_dir = tmp_path / "tests"
+    tests_dir.mkdir()
+    test_file = tests_dir / "test_sample.py"
+    test_file.write_text(
+        "def helper():\n"
+        "    return 1\n\n"
+        "def test_alpha():\n"
+        "    assert True\n\n"
+        "def test_beta():\n"
+        "    assert True\n\n"
+        "class TestGroup:\n"
+        "    def test_method(self):\n"
+        "        assert True\n",
+        encoding="utf-8",
+    )
+    nodeids = diff_mut.extract_changed_test_nodeids(
+        tmp_path, {"tests/test_sample.py": {5, 12}}
+    )
+    assert nodeids == [
+        "tests/test_sample.py::test_alpha",
+        "tests/test_sample.py::TestGroup::test_method",
+    ]
+
+
+def test_find_target_tests_prioritizes_diff_nodeids_over_monolithic_files(
+    tmp_path: Path,
+) -> None:
+    diff_mut = _load_script("diff_mutate")
+    tests_dir = tmp_path / "tests"
+    tests_dir.mkdir()
+    small_direct = tests_dir / "test_store.py"
+    small_direct.write_text("import store\ndef test_ok(): pass\n", encoding="utf-8")
+    giant_cli = tests_dir / "test_cli.py"
+    giant_cli.write_text("import store\n" + ("# padding\n" * 15_000), encoding="utf-8")
+
+    targets = diff_mut.find_target_tests(
+        tmp_path,
+        "src/pkg/store.py",
+        changed_test_nodeids=["tests/test_cli.py::test_new_feature"],
+    )
+    assert targets == [
+        "tests/test_cli.py::test_new_feature",
+        "tests/test_store.py",
+    ]
+    assert "tests/test_cli.py" not in targets

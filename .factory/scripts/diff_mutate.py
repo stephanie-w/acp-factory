@@ -3,8 +3,8 @@
 
 Mutates only changed `src/**/*.py` lines relative to `$FACTORY_BASE_REF` (or `main`),
 injects each mutant into a temp directory via `sitecustomize.py` + `MetaPathFinder`
-(never touching the live worktree), runs targeted pytest files under a strict time
-budget, and prints surviving mutants for the reviewer.
+(never touching the live worktree), runs fast diff-scoped + direct pytest targets
+under a strict time budget, and prints surviving mutants for the reviewer.
 """
 
 from __future__ import annotations
@@ -22,6 +22,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 _HUNK_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
+_SMALL_TEST_FILE_BYTES = 100_000
 
 _CMP_MUTATIONS: dict[type[ast.cmpop], tuple[str, str]] = {
     ast.Eq: ("==", "!="),
@@ -82,6 +83,39 @@ def src_path_to_module(rel_path: str) -> str | None:
     return ".".join(mod_parts) if mod_parts else None
 
 
+def extract_changed_test_nodeids(
+    repo_root: Path, changed_test_files: dict[str, set[int]]
+) -> list[str]:
+    """Return exact pytest node IDs (`path::test_fn` or `path::Cls::test_fn`) overlapping changed lines."""
+    nodeids: list[str] = []
+    for rel_path, changed_lines in sorted(changed_test_files.items()):
+        file_path = repo_root / rel_path
+        if not file_path.is_file():
+            continue
+        try:
+            tree = ast.parse(file_path.read_text(encoding="utf-8"))
+        except (OSError, SyntaxError):
+            continue
+        for node in tree.body:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                if not node.name.startswith("test_"):
+                    continue
+                start = node.lineno
+                end = node.end_lineno or start
+                if any(start <= ln <= end for ln in changed_lines):
+                    nodeids.append(f"{rel_path}::{node.name}")
+            elif isinstance(node, ast.ClassDef) and node.name.startswith("Test"):
+                for item in node.body:
+                    if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                        if not item.name.startswith("test_"):
+                            continue
+                        start = item.lineno
+                        end = item.end_lineno or start
+                        if any(start <= ln <= end for ln in changed_lines):
+                            nodeids.append(f"{rel_path}::{node.name}::{item.name}")
+    return nodeids
+
+
 def _replace_span(
     lines: list[str],
     lineno: int,
@@ -89,7 +123,7 @@ def _replace_span(
     col_end: int,
     replacement: str,
 ) -> tuple[str, str, str] | None:
-    """Replace a single-line byte/char slice and return `(orig_line, new_line, full_src)`."""
+    """Replace a single-line slice and return `(orig_line, new_line, full_src)`."""
     idx = lineno - 1
     if idx < 0 or idx >= len(lines):
         return None
@@ -189,27 +223,68 @@ def generate_mutants(
     return mutants
 
 
-def find_target_tests(repo_root: Path, rel_path: str) -> list[str]:
-    """Select test files likely covering `rel_path`."""
+def find_target_tests(
+    repo_root: Path,
+    rel_path: str,
+    *,
+    changed_test_nodeids: list[str] | None = None,
+) -> list[str]:
+    """Select fast, high-signal pytest targets for `rel_path`.
+
+    Prioritizes:
+    1. Exact test node IDs added/modified in the current PR diff (avoids running
+       thousands of unrelated tests in monolithic test files).
+    2. Small direct stem-matched test files (e.g. `tests/test_<stem>.py` < 100 KB).
+    3. Fallback: smallest referencing test files if neither (1) nor (2) exists.
+    """
+    targets: list[str] = []
+    covered_files: set[str] = set()
+
+    if changed_test_nodeids:
+        for nid in changed_test_nodeids:
+            targets.append(nid)
+            covered_files.add(nid.split("::", 1)[0])
+
     tests_dir = repo_root / "tests"
     if not tests_dir.is_dir():
-        return []
+        return targets
+
     stem = Path(rel_path).stem
     if stem in {"__init__", "__main__"}:
-        return []
-    selected: list[str] = []
+        return targets
+
+    direct_small: list[tuple[int, str]] = []
+    ref_files: list[tuple[int, str]] = []
+
     for test_file in sorted(tests_dir.rglob("test_*.py")):
         rel_test = str(test_file.relative_to(repo_root))
+        if rel_test in covered_files:
+            continue
+        try:
+            size = test_file.stat().st_size
+        except OSError:
+            continue
         if stem in test_file.stem:
-            selected.append(rel_test)
+            if size <= _SMALL_TEST_FILE_BYTES:
+                direct_small.append((size, rel_test))
+            else:
+                ref_files.append((size, rel_test))
             continue
         try:
             text = test_file.read_text(encoding="utf-8", errors="ignore")
         except OSError:
             continue
         if f".{stem}" in text or f"import {stem}" in text or f"from {stem}" in text:
-            selected.append(rel_test)
-    return selected
+            ref_files.append((size, rel_test))
+
+    for _, rel_test in sorted(direct_small):
+        targets.append(rel_test)
+
+    if not targets and ref_files:
+        for _, rel_test in sorted(ref_files)[:3]:
+            targets.append(rel_test)
+
+    return targets
 
 
 def run_mutant(
@@ -294,7 +369,7 @@ def main() -> int:
     if git_bin is None:
         return 0
     diff_proc = subprocess.run(  # noqa: S603
-        [git_bin, "diff", "-U0", f"{args.base_ref}...HEAD", "--", "src/**/*.py"],
+        [git_bin, "diff", "-U0", f"{args.base_ref}...HEAD", "--", ":(glob)src/**/*.py"],
         capture_output=True,
         text=True,
         check=False,
@@ -306,23 +381,64 @@ def main() -> int:
     if not changed_files:
         return 0
 
-    candidates: list[tuple[Mutant, list[str]]] = []
+    test_diff_proc = subprocess.run(  # noqa: S603
+        [
+            git_bin,
+            "diff",
+            "-U0",
+            f"{args.base_ref}...HEAD",
+            "--",
+            ":(glob)tests/**/*.py",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    changed_test_nodeids = (
+        extract_changed_test_nodeids(
+            repo_root, parse_diff_added_lines(test_diff_proc.stdout)
+        )
+        if test_diff_proc.returncode == 0
+        else []
+    )
+
+    per_file_buckets: list[list[tuple[Mutant, list[str]]]] = []
     for rel_path, changed_lines in sorted(changed_files.items()):
-        if len(candidates) >= args.max_mutants:
-            break
         module_name = src_path_to_module(rel_path)
         file_path = repo_root / rel_path
         if module_name is None or not file_path.is_file():
             continue
-        target_tests = find_target_tests(repo_root, rel_path)
+        target_tests = find_target_tests(
+            repo_root, rel_path, changed_test_nodeids=changed_test_nodeids
+        )
         if not target_tests:
             continue
         source = file_path.read_text(encoding="utf-8")
-        remaining = args.max_mutants - len(candidates)
-        for mutant in generate_mutants(
-            rel_path, module_name, source, changed_lines, max_mutants=remaining
-        ):
-            candidates.append((mutant, target_tests))
+        file_mutants = [
+            (mutant, target_tests)
+            for mutant in generate_mutants(
+                rel_path,
+                module_name,
+                source,
+                changed_lines,
+                max_mutants=args.max_mutants,
+            )
+        ]
+        if file_mutants:
+            per_file_buckets.append(file_mutants)
+
+    # Interleave mutants round-robin across changed files so one file cannot starve others.
+    candidates: list[tuple[Mutant, list[str]]] = []
+    idx = 0
+    while len(candidates) < args.max_mutants and per_file_buckets:
+        progressed = False
+        for bucket in per_file_buckets:
+            if idx < len(bucket) and len(candidates) < args.max_mutants:
+                candidates.append(bucket[idx])
+                progressed = True
+        if not progressed:
+            break
+        idx += 1
 
     if not candidates:
         return 0

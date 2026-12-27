@@ -67,10 +67,35 @@ Run in isolated `FACTORY_RUNS_DIR=/tmp/factory-exp-test-quality-160` (`--dry-run
 ### Key Findings & Follow-Ups
 1. **Budget starvation bug uncovered & resolved**: Before `code-indexer#5`, full-file `code-indexer outline` on a 6,436-line test file exhausted `_DEFAULT_CONTEXT_MAX_CHARS` (16k) and starved downstream `context_commands`. Reordering `.factory/profiles/test-quality.toml` + using `code-indexer outline --diff "${FACTORY_BASE_REF:-main}" --max-sig-chars 120` dropped outline size from >16k chars to ~2.6k chars with zero truncation.
 2. **Reviewer adoption**: The reviewer directly cited `diff coverage 89/89 (100%)` in AC-6 and completed 8.6s faster overall despite ~30s of pre-Turn-1 coverage/mutation work.
-3. **Next follow-ups before promoting to default**:
-   - Add per-command `max_chars` / fair-share protection and budget-exhaustion warning in `_collect_context_commands` (`src/acp_factory/runner/orchestrator.py`).
-   - Speed up `diff_mutate.py` on monolithic test files (e.g. `pytest -k` filtering or running smaller test files first) so more than 5 mutants evaluate within the 20s budget.
-   - Run 2–3 more issues (including one with an intentional weak test / missing branch) to measure defect-catch lift.
+
+## Second Sample (`stephanie-w/acpterm#159` — git-root directory walk)
+
+### `build` (`opencode` / `deepseek/deepseek-flash`)
+
+| Metric | Baseline (`20261227-182415-9b35bf`) | `--profile test-quality` (`20261227-183740-0cb7e8`) | Delta |
+| :--- | ---: | ---: | ---: |
+| Passed / Attempts | `True` / 1 | `True` / 1 | — |
+| Total Tokens | 110,859 | 65,374 | -41.0% |
+| Cost (USD) | $0.0376 | $0.0232 | -38.3% |
+| Duration (s) | 240.4s | 162.7s | -77.7s |
+| Hypothesis `@given` Tests | 0 | 0 (correctly skipped for filesystem I/O) | — |
+
+### `review` on Same Arm A Commit (`dd976b5`, `opencode` / `deepseek/deepseek-v4-pro`)
+
+| Metric | Baseline (`20261227-182929-fb0461`) | `--profile test-quality` (`20261227-183301-203cba`) | Delta |
+| :--- | ---: | ---: | ---: |
+| Verdict / Attempts | `ACCEPTED` / 1 | `ACCEPTED` / 1 | — |
+| Total Tokens | 65,661 | 47,087 | **-28.3%** |
+| Cost (USD) | $0.0883 | $0.0584 | **-33.9%** |
+| Duration (s) | 182.9s | 141.9s | **-41.0s** |
+| Real Coverage Gaps Found | 0 (1 false-positive on `Path.parents[0]`) | 2 (`L73-74` dead `OSError` + `L162->163` branch) | Clear win |
+
+*(Treatment review on Arm B `175a185`, `20261227-184101-085b62`: 52,854 tokens, $0.0648, 166.0s; `diff_coverage.py` flagged 68/74 covered and caught 2 real minor untested-fallback findings.)*
+
+### Takeaways Across `#160` + `#159`
+- **Adopt (`diff_coverage.py` + `code-indexer outline --diff` + `python-testing.md`):** Consistently faster reviews (-8.6s on `#160`, -41.0s / -28% tokens on `#159`), surfaced real uncovered branches/dead `OSError` code, and `build` applied Hypothesis selectively on pure parsers (`#160`) while skipping filesystem I/O (`#159`).
+- **Pivot / Optimize (`diff_mutate.py`):** Timed out (`0/3 killed, 3 timed out` in 20s) on `#159` because `find_target_tests` matched monolithic `test_cli.py` + `test_acp_agent.py` (>8s per mutant). Needs smallest-file-first ordering and/or `-k <changed_symbol>` scoping before promotion.
+- **Orchestrator follow-up:** Add per-command `max_chars` / budget-exhaustion warning in `_collect_context_commands` (`src/acp_factory/runner/orchestrator.py`).
 
 ## Related
 

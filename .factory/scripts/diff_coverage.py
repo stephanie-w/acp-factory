@@ -157,7 +157,7 @@ def main() -> int:
     if git_bin is None:
         return 0
     diff_proc = subprocess.run(  # noqa: S603
-        [git_bin, "diff", "-U0", f"{args.base_ref}...HEAD", "--", "src/**/*.py"],
+        [git_bin, "diff", "-U0", f"{args.base_ref}...HEAD", "--", ":(glob)src/**/*.py"],
         capture_output=True,
         text=True,
         check=False,
