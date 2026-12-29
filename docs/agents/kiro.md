@@ -53,6 +53,7 @@ Key adaptations verified on **Kiro CLI `3.10.2` (`v3` engine)**:
 2. **Forked `review` is supported (`branch_concurrency = 1`):** Kiro `3.10.2` advertises `session/fork`, so branched `[stages.review]` works without wasting the prime turn. Keep `branch_concurrency = 1` (sequential forked branches) because `branch_concurrency > 1` requires `read_only = true`.
 3. **Omit `opencode`-specific `mode` and `thought_level` fields:** Kiro `v3` advertises `vibe`, `spec`, and `quick-spec` (not `plan`/`build`) and does not expose a `thought_level` config option (`--effort` is `v2`-only).
 4. **Enforce `[budget]` via `max_turns`:** Kiro `3.10.2` reports context breakdowns via proprietary `_meta.kiro.contextUsage` rather than standard ACP `usage_update`, so `max_tokens_per_run` and `max_cost_usd` will not trip.
+5. **Pin an explicit `model` on `[stages.spec]` (avoid `auto`):** When `model` is omitted, Kiro uses its `auto` model router, which can route `spec` to a weaker model (leading to hallucinated module/schema names and noisy exploration that cascade into `build` and `review`). Inspect available model IDs with `acpterm -a kiro models list` and pin a strong reasoning model explicitly on `[stages.spec]` (and `[stages.refactor-plan]` if used).
 
 ```toml
 version = "1"
@@ -78,6 +79,7 @@ checks = ["validate-triage"]
 
 [stages.spec]
 agent = "kiro"
+# model = "<strong-reasoning-model-id>"  # Pin explicitly via `acpterm -a kiro models list`; avoid Kiro's default `auto` router on spec
 read_only = false
 persona = "agents/architect.agent.md"
 skills = ["spec-writer"]
@@ -139,6 +141,7 @@ max_turns = 7
 | **Read-only shell checks** | Prompts `session/request_permission` for every `execute_bash` call (`git diff`, `rg`, `uv`, etc.) | Use `read_only = false` + `[guardrails] enabled = true` on stages that need git/search/test shell commands. |
 | **`mode`** | Uses `vibe`, `spec`, `quick-spec` (not `plan`/`build`) | Omit `mode` unless explicitly targeting a Kiro mode ID. |
 | **`thought_level`** | Not advertised on `v3` (`--effort` is `v2`-only) | Omit `thought_level` on Kiro stages. |
+| **`model` (`auto` default)** | Omitting `model` delegates to Kiro's `auto` router | Pin an explicit strong reasoning model on `[stages.spec]` (check IDs with `acpterm -a kiro models list`); do not run `spec` in `auto` mode. |
 | **`usage_update` / `[budget]`** | Emits `_meta.kiro.contextUsage` instead of standard ACP `usage_update` | Rely on `max_turns` for `[budget]` enforcement. |
 | **`additionalDirectories`** | Unsupported (`acpterm` logs a warning and ignores `--add-dir` paths) | Kiro `v3` auto-discovers `AGENTS.md` and `.agents/skills/*/SKILL.md` inside the workspace. |
 | **Built-in tool filtering & isolation** | No `--excluded-tools` / `--available-tools` CLI flag on `kiro-cli acp` (`--agent` is `v2`-only); `--workspace-trust untrusted` blocks workspace `.kiro/` configs/hooks/MCPs | Use `--workspace-trust untrusted` for workspace isolation; Kiro `v3` honors `acp-factory`'s prompt guardrails against `disclose_context`/`invoke_sub_agent` and recovers cleanly from `factory-guardrails` nudges without aborting the turn. |

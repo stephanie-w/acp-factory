@@ -72,6 +72,7 @@ model = "openai/o3-mini"
 - **Goal**: Read the issue and human comments, produce the living spec in the issue body, and draft a falsifiable `## Acceptance Criteria` table (`AC-1`, `AC-2`, ...).
 - **Ideal Model**: Frontier architectural models with strong instruction-following.
 - **Why**: The spec defines the contract for the builder and reviewer. A disciplined model avoids hallucinations, accurately separates reversible assumptions from blocking open questions, and writes clean acceptance tables.
+- **⚠️ Avoid `auto` model routing**: Always pin an explicit strong reasoning model on `[stages.spec]` (and `[stages.refactor-plan]`). Leaving `model` unset on agents with an `auto` router (e.g. Kiro CLI) can silently route `spec` to a weaker model, causing hallucinated imports/schemas and wasted exploration that cascade into `build` and `review`.
 
 ### 🔨 3. Builder (`factory:build`)
 - **Goal**: Turn `AC-n` rows into executable tests, implement the minimal changes, and run the self-healing retry check loop (`lint`, `test`).

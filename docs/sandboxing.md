@@ -1,0 +1,139 @@
+# OS Sandboxing Guide (`bwrap` & `podman`)
+
+This guide explains how Linux OS sandboxes work for `acp-factory`, why they complement (and eventually replace most of) userspace filesystem guardrails, and how to test `bwrap` or `podman` across Linux workstations and corporate WSL2 / UBI 10 environments.
+
+For the architectural decision and trade-offs, see [ADR-0004](adr/0004-os-sandbox-backends.md).
+
+---
+
+## 1. How a Linux Sandbox Works (`bwrap`)
+
+**Bubblewrap (`bwrap`)** — maintained under [github.com/containers/bubblewrap](https://github.com/containers/bubblewrap) (the same Red Hat / `containers` organization behind Podman) — is a tiny, unprivileged Linux sandboxing binary. It is **not** a VM or container daemon; it creates **Linux kernel namespaces** around a single process tree and exits when that process exits.
+
+Because enforcement happens in the **Linux kernel** on every `open()`, `write()`, `stat()`, and `execve()` syscall, it has near-zero overhead (~5 ms startup) and cannot be bypassed by `find /`, `sed`, `python3 -c "open(...)"`, or compiled binaries.
+
+### The Mount-Namespace Mental Model
+
+`bwrap` starts the agent with an empty `/` filesystem and layers bind mounts in order:
+
+```text
+1. --ro-bind /usr /usr (+ /bin, /lib*, /etc)  → Run host binaries/libs read-only
+2. --tmpfs /tmp                               → Fresh ephemeral scratch space
+3. --tmpfs $HOME                              → Empty RAM disk hiding ~/.ssh, ~/.aws,
+                                                ~/.cache/uv, runs_dir, and sibling repos
+4. --ro-bind $WORKSPACE $WORKSPACE            → triage / spec / review (kernel EROFS on writes)
+   (or --bind $WORKSPACE $WORKSPACE)          → build (writable inside this tree only)
+5. --ro-bind /dev/null $WORKSPACE/.env        → Kernel-blocks reads of .env (PermissionError)
+```
+
+Additional flags:
+- `--unshare-pid`: Gives the agent an isolated PID table (cannot inspect or `kill` host processes).
+- `--die-with-parent`: Immediately terminates the entire sandboxed process tree if the parent exits.
+- **No `--unshare-net`**: Intentionally omitted so the agent keeps access to its LLM API and corporate WSL proxies.
+
+### Why `--unshare-net` + `slirp4netns` Breaks Corporate WSL Proxies
+
+Agent-native `--sandbox` modes that force `--unshare-net` + `slirp4netns` frequently break behind corporate WSL proxies because:
+1. **`127.0.0.1` loopback mismatch**: Inside `--unshare-net`, `127.0.0.1` is the sandbox's own isolated loopback, not the WSL host proxy forwarder (`Connection refused`).
+2. **Double-proxy & allowlist clashes**: Inner domain-filtering proxies often fail to chain to `HTTPS_PROXY`, reject the corporate proxy's own IP, or miss corporate TLS inspection CA bundles.
+3. **Corporate/WSL DNS**: `slirp4netns` replaces WSL's virtual DNS forwarder with `10.0.2.3`, breaking internal hostnames and proxy FQDNs.
+4. **Missing packages/kernel modules**: `slirp4netns` is absent from minimal UBI 10 repos (BaseOS/AppStream), and netfilter/`/dev/net/tun` may be restricted on WSL2.
+
+Omitting `--unshare-net` (or using `podman --network=host`) avoids all four issues while preserving 100% kernel-enforced filesystem and PID isolation.
+
+---
+
+## 2. The 4 Coding-Agent Gotchas
+
+| Gotcha | Why It Happens | Solution |
+| :--- | :--- | :--- |
+| **1. Agent auth & session state** | `--tmpfs $HOME` hides login tokens and session DBs | Bind-mount **only** the active agent's state dir (`--bind`), e.g. `~/.kiro` + `~/.local/share/kiro-cli`, `~/.local/share/opencode`, or a dedicated clean `COPILOT_HOME`. For AWS SSO, mount only `~/.aws/sso/cache` — never `~/.aws/credentials`. |
+| **2. `uv`, `.venv`, and caches** | `.venv/bin/python` symlinks into `~/.local/share/uv/python/`; `uv`/`rg`/`fd` live in `~/.local/bin` | Run `uv sync --frozen` in `pre` (outside sandbox). Mount `--ro-bind ~/.local/bin` and `--ro-bind ~/.local/share/uv`, **leave `~/.cache/uv` unmounted**, and set `UV_OFFLINE=1`, `UV_CACHE_DIR=/tmp/uv-cache`, `PYTEST_ADDOPTS="-o cache_dir=/tmp/pytest-cache"`, and `RUFF_CACHE_DIR=/tmp/ruff-cache`. |
+| **3. Git worktrees** | `.worktrees/issue-<id>/.git` is a file pointing to `<main-repo>/.git/worktrees/issue-<id>` | Mount the worktree (`--ro-bind` for `review`, `--bind` for `build`) **and** mount only `<main-repo>/.git` with the same RO/RW mode — keeping the main working tree invisible. |
+| **4. Corporate proxies, TLS & `gh`** | Custom CA bundles or `gh` auth may live under `$HOME` | `--ro-bind /etc /etc` covers `/etc/pki/tls/certs` and `/etc/ssl/certs`; also `--ro-bind` any custom `SSL_CERT_FILE`/`REQUESTS_CA_BUNDLE`. Keep `gh` wrapped by `acp-factory`'s read-only shim and only mount `gh` auth on stages that need it. |
+
+> [!NOTE]
+> **Dedicated `COPILOT_HOME` and Git Worktrees still apply alongside sandboxing.**
+> - A dedicated `COPILOT_HOME` keeps personal global skills, MCP servers, and interactive history cleanly separated from factory runs.
+> - **Sandboxes** isolate the host filesystem/processes; **git worktrees** isolate git branches and concurrent runs so `build` never disturbs your main checkout.
+
+---
+
+## 3. `bwrap` vs `podman` vs Agent `--sandbox`
+
+Both `bwrap` and `podman` use the exact same Linux kernel namespaces; the difference is where `/` comes from:
+
+| Dimension | `bwrap` | `podman` (`--network=host`) | Agent `--sandbox` |
+| :--- | :--- | :--- | :--- |
+| **Root filesystem** | Host `/usr`, `/bin`, `/etc` (RO) | OCI container image | Host `/usr` + `bwrap` + `slirp4netns` |
+| **Startup** | ~5 ms | ~200–500 ms | ~20 ms per shell call |
+| **Image maintenance** | None | Must maintain dev/agent image | None |
+| **Works for all ACP agents** | Yes (`kiro`, `opencode`, `copilot`, `agy`) | Yes | No (`kiro`/`opencode` lack it) |
+| **Corporate WSL proxy** | Works out of the box | Works (`--network=host`) | Often breaks (`slirp4netns`) |
+
+### Key `podman` Rules for ACP
+
+1. **1:1 path mirroring (`-v "$WS:$WS"`, not `-v "$WS:/workspace"`)**: ACP exchanges absolute paths (`cwd`, `fs/read_text_file`, `$FACTORY_SKILLS_DIR`), so matching host paths avoids any path translation.
+2. **`--userns=keep-id --network=host`**: Preserves host file ownership during `build` and keeps WSL host proxies working.
+3. **`--env-file`**: Pass `build_workspace_env()` via a temporary env file so scrubbed variables (`HTTP_PROXY`, `FACTORY_SKILLS_DIR`, `UV_OFFLINE=1`) enter the container without exposing values in `ps aux`.
+
+---
+
+## 4. How `acp-factory` and `acpterm` Fit Together
+
+`acp-factory` imports `acpterm` as a Python library and resolves the agent command in [src/acp_factory/acp/spawn.py](../src/acp_factory/acp/spawn.py):
+
+```text
+acp-factory  (knows stage: triage / spec / build / review / retro)
+   │  reads plain alias from ~/.acpterm/config.json
+   │  wraps command dynamically per stage via [sandbox] profile
+   ▼
+acpterm spawns one stdio JSON-RPC subprocess:
+   bwrap [stage mounts] -- kiro-cli acp --workspace-trust untrusted
+      └── kiro-cli acp
+            ├── bash / rg      (inherits the same jail)
+            └── pytest/python  (inherits the same jail)
+```
+
+- **Keep `~/.acpterm/config.json` plain**: Do not hardcode `bwrap` or `podman` in static aliases, since aliases do not know the stage (RO vs RW), worktree path, or `$RESOURCES_DIR`.
+- **Use named `acp-factory` profiles for per-machine backends**: Keep `.factory/config.toml` portable while `~/.acp-factory/profiles/<machine>.toml` selects `bwrap` on Linux workstations or `podman` on UBI 10 WSL hosts.
+- **Testing interactive `acpterm` manually**: You can test standalone `acpterm` before `--sandbox` exists by running `bwrap ... -- acpterm ...` — just remember to also mount `~/.acpterm` when `acpterm` itself runs inside the jail.
+
+---
+
+## 5. Testing on Your Host (Linux & UBI 10 / WSL2)
+
+### Step 1: Check if unprivileged user namespaces work
+
+```bash
+unshare --user --mount --map-root-user echo "userns works!"
+```
+
+- If this prints `userns works!`, a user-local `~/.local/bin/bwrap` (no `sudo`, no setuid) will work.
+- If it fails with `Operation not permitted`, use the `podman` backend instead.
+
+### Step 2: Install or build `bwrap`
+
+- **Ubuntu / Debian / WSL2**: `sudo apt install bubblewrap`
+- **Fedora / RHEL (with AppStream/EPEL)**: `sudo dnf install bubblewrap`
+- **UBI 10 (BaseOS + AppStream only, no `meson` RPM)**: `meson` and `ninja` are pure PyPI packages and run via `uvx` (only `gcc` and `libcap-devel` are needed from UBI 10):
+  ```bash
+  git clone --depth 1 https://github.com/containers/bubblewrap.git /tmp/bubblewrap
+  cd /tmp/bubblewrap
+  uvx --from meson --with ninja meson setup build \
+    --prefix="$HOME/.local" --buildtype=release -Dselinux=disabled -Dman=disabled
+  uvx --from meson --with ninja meson compile -C build
+  uvx --from meson --with ninja meson install -C build
+  ```
+- **Smoke test**:
+  ```bash
+  bwrap --ro-bind / / --dev /dev --proc /proc --unshare-pid -- echo "bwrap works!"
+  ```
+
+---
+
+## 6. Relationship with `factory-guardrails`
+
+Once OS sandboxing is verified across all environments:
+- **Prune from `guardrails.py`**: Host path containment (`outside_workspace`, `SENSITIVE_HOST_PATHS`), `.env` read regexes, `runs_dir` path checks, and read-only write blocking (all enforced at the kernel level by the mount table).
+- **Keep in `guardrails.py`**: Lightweight token-economy nudges (`uv.lock`, `node_modules`, broad `find .` / `grep -r .`) and in-workspace destructive-git / remote seatbelts (`git push`, `gh auth`, etc.) during `build`, alongside `env.py` secret scrubbing and the read-only `gh` shim.
