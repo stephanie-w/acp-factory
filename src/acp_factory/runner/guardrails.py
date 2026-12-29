@@ -1279,46 +1279,48 @@ def _evaluate_command_safety(
     fd_available: bool | None = None,
     workspace: str | Path | None = None,
     nudges: bool = True,
+    sandboxed: bool = False,
 ) -> GuardrailDecision:
     """Classify a shell command against dangerous and unauthorized patterns."""
     cmd_str = command.strip()
     if not cmd_str:
         return _allowed()
 
-    if deny_runs and _RUN_ARTIFACTS_CMD_RE.search(cmd_str):
-        return GuardrailDecision(
-            allowed=False,
-            reason=(
-                "Command references '.factory/runs' or run artifacts, which are "
-                f"restricted for this stage: '{cmd_str}'"
-            ),
-            category="runs_dir",
-        )
+    if not sandboxed:
+        if deny_runs and _RUN_ARTIFACTS_CMD_RE.search(cmd_str):
+            return GuardrailDecision(
+                allowed=False,
+                reason=(
+                    "Command references '.factory/runs' or run artifacts, which are "
+                    f"restricted for this stage: '{cmd_str}'"
+                ),
+                category="runs_dir",
+            )
 
-    runs_dir_resolved = _resolve_runs_dir(runs_dir)
-    if (
-        deny_runs
-        and runs_dir_resolved is not None
-        and _command_references_runs_dir(cmd_str, runs_dir_resolved)
-    ):
-        return GuardrailDecision(
-            allowed=False,
-            reason=(
-                f"Command references run artifacts directory '{runs_dir_resolved}', "
-                f"which is restricted for this stage: '{cmd_str}'"
-            ),
-            category="runs_dir",
-        )
+        runs_dir_resolved = _resolve_runs_dir(runs_dir)
+        if (
+            deny_runs
+            and runs_dir_resolved is not None
+            and _command_references_runs_dir(cmd_str, runs_dir_resolved)
+        ):
+            return GuardrailDecision(
+                allowed=False,
+                reason=(
+                    f"Command references run artifacts directory '{runs_dir_resolved}', "
+                    f"which is restricted for this stage: '{cmd_str}'"
+                ),
+                category="runs_dir",
+            )
 
-    if _ENV_FILE_CMD_RE.search(cmd_str):
-        return GuardrailDecision(
-            allowed=False,
-            reason=(
-                f"Command targets a '.env' file, which is blocked by guardrails: "
-                f"'{cmd_str}'"
-            ),
-            category="env_secret",
-        )
+        if _ENV_FILE_CMD_RE.search(cmd_str):
+            return GuardrailDecision(
+                allowed=False,
+                reason=(
+                    f"Command targets a '.env' file, which is blocked by guardrails: "
+                    f"'{cmd_str}'"
+                ),
+                category="env_secret",
+            )
 
     for pattern, reason in DANGEROUS_COMMAND_PATTERNS:
         if pattern.search(cmd_str):
@@ -1328,13 +1330,14 @@ def _evaluate_command_safety(
                 category="dangerous_command",
             )
 
-    for pattern in SENSITIVE_HOST_PATHS:
-        if pattern.search(cmd_str):
-            return GuardrailDecision(
-                allowed=False,
-                reason=f"Command targets sensitive host path: '{cmd_str}'",
-                category="dangerous_command",
-            )
+    if not sandboxed:
+        for pattern in SENSITIVE_HOST_PATHS:
+            if pattern.search(cmd_str):
+                return GuardrailDecision(
+                    allowed=False,
+                    reason=f"Command targets sensitive host path: '{cmd_str}'",
+                    category="dangerous_command",
+                )
 
     env_dump_reason = _check_env_dump_command(cmd_str)
     if env_dump_reason:
@@ -1544,6 +1547,7 @@ def evaluate_permission_request(
     nudges: bool = True,
     rg_available: bool | None = None,
     fd_available: bool | None = None,
+    sandboxed: bool = False,
 ) -> GuardrailDecision:
     """Evaluate one ACP permission request against every guardrail rule.
 
@@ -1576,47 +1580,48 @@ def evaluate_permission_request(
     """
     normalized_kind = kind.strip().lower()
 
-    if deny_writes and normalized_kind in _WRITE_OPERATION_KINDS:
-        return GuardrailDecision(
-            allowed=False,
-            reason=(
-                f"Write operation '{normalized_kind}' is blocked in clean-worktree "
-                "mode (--deny-writes)"
-            ),
-            category="deny_writes",
-        )
+    if not sandboxed:
+        if deny_writes and normalized_kind in _WRITE_OPERATION_KINDS:
+            return GuardrailDecision(
+                allowed=False,
+                reason=(
+                    f"Write operation '{normalized_kind}' is blocked in clean-worktree "
+                    "mode (--deny-writes)"
+                ),
+                category="deny_writes",
+            )
 
-    is_read = normalized_kind in ("read", "view")
+        is_read = normalized_kind in ("read", "view")
 
-    target_paths = _extract_permission_paths(path, raw_input)
-    for location in locations or ():
-        text = _non_empty_text(location)
-        if text is not None and text not in target_paths:
-            target_paths.append(text)
-    if normalized_kind in _FILE_OPERATION_KINDS and not target_paths:
-        return GuardrailDecision(
-            allowed=False,
-            reason=(
-                f"File operation '{normalized_kind}' has no resolvable target path"
-            ),
-            category="missing_path",
-        )
+        target_paths = _extract_permission_paths(path, raw_input)
+        for location in locations or ():
+            text = _non_empty_text(location)
+            if text is not None and text not in target_paths:
+                target_paths.append(text)
+        if normalized_kind in _FILE_OPERATION_KINDS and not target_paths:
+            return GuardrailDecision(
+                allowed=False,
+                reason=(
+                    f"File operation '{normalized_kind}' has no resolvable target path"
+                ),
+                category="missing_path",
+            )
 
-    for candidate_path in target_paths:
-        decision = _evaluate_path_containment(
-            candidate_path,
-            cwd,
-            allowed_paths=list(allowed_paths or ()),
-            blocked_paths=list(blocked_paths or ()),
-            is_read=is_read,
-            resource_dirs=resource_dirs,
-            deny_runs=deny_runs,
-            allow_runs=allow_runs,
-            runs_dir=runs_dir,
-            nudges=nudges,
-        )
-        if not decision.allowed:
-            return decision
+        for candidate_path in target_paths:
+            decision = _evaluate_path_containment(
+                candidate_path,
+                cwd,
+                allowed_paths=list(allowed_paths or ()),
+                blocked_paths=list(blocked_paths or ()),
+                is_read=is_read,
+                resource_dirs=resource_dirs,
+                deny_runs=deny_runs,
+                allow_runs=allow_runs,
+                runs_dir=runs_dir,
+                nudges=nudges,
+            )
+            if not decision.allowed:
+                return decision
 
     commands = _extract_permission_commands(
         command, raw_input, path, title, kind=normalized_kind
@@ -1632,6 +1637,7 @@ def evaluate_permission_request(
             fd_available=fd_available,
             workspace=cwd,
             nudges=nudges,
+            sandboxed=sandboxed,
         )
         if not decision.allowed:
             return decision
@@ -1698,6 +1704,15 @@ def main(argv: list[str] | None = None) -> None:
             "while keeping security and containment guardrails enforced"
         ),
     )
+    parser.add_argument(
+        "--sandboxed",
+        action="store_true",
+        default=False,
+        help=(
+            "Agent is running inside an OS sandbox (bwrap/podman); skip redundant "
+            "userspace filesystem/path containment and keep destructive-command seatbelts"
+        ),
+    )
     args = parser.parse_args(argv)
 
     env_nudges = os.environ.get("FACTORY_GUARDRAILS_NUDGES", "")
@@ -1747,6 +1762,7 @@ def main(argv: list[str] | None = None) -> None:
         runs_dir=args.runs_dir,
         deny_writes=args.deny_writes,
         nudges=nudges,
+        sandboxed=args.sandboxed,
     )
     if not decision.allowed:
         print(f"[guardrails] DENIED: {decision.reason}", file=sys.stderr)

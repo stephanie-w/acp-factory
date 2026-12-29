@@ -32,8 +32,10 @@ from acpterm.config import Config as AcptermConfig
 from acpterm.hooks import HookDefinition
 from acpterm.transcript import TranscriptRecorder
 
-from ..config import AgentConfig
+from ..config import AgentConfig, SandboxConfig
 from ..env import build_workspace_env
+from ..resources.resolver import get_bundled_resources_dir
+from .sandbox import SandboxContext, resolve_git_common_dir, wrap_command
 
 type ConfigOption = SessionConfigOptionSelect | SessionConfigOptionBoolean
 
@@ -65,6 +67,12 @@ class SpawnSpec:
     model_override: str | None = None
     mode_override: str | None = None
     timeout: int = 600
+    sandbox: SandboxConfig | None = None
+    sandbox_read_only: bool = False
+    agent_name: str = ""
+    resource_dirs: tuple[Path, ...] = ()
+    runs_dir: Path | None = None
+    allow_runs: bool = False
 
 
 @dataclass(frozen=True)
@@ -229,6 +237,36 @@ class AcptermProcessSpawner:
         original_spawn = acpterm_agent_mod.spawn_stdio_transport
         original_store = acpterm_agent_cache.store
 
+        spawn_env = self.build_env(spec)
+        spawn_command = list(spec.command)
+        cleanup_paths: tuple[Path, ...] = ()
+
+        if spec.sandbox is not None and spec.sandbox.backend != "none":
+            configured_resource_dirs = (
+                spec.resource_dirs
+                if spec.resource_dirs
+                else ((spec.resources_dir,) if spec.resources_dir is not None else ())
+            )
+            bundled_dir = get_bundled_resources_dir()
+            resource_dirs = tuple(
+                dict.fromkeys([*configured_resource_dirs, bundled_dir])
+            )
+            sandbox_ctx = SandboxContext(
+                workspace=spec.workspace,
+                read_only_workspace=spec.sandbox_read_only,
+                git_common_dir=resolve_git_common_dir(spec.workspace),
+                resource_dirs=resource_dirs,
+                runs_dir=spec.runs_dir,
+                allow_runs=spec.allow_runs,
+                agent_name=spec.agent_name,
+                env=spawn_env,
+            )
+            wrapped = wrap_command(spawn_command, spec.sandbox, sandbox_ctx)
+            spawn_command = wrapped.command
+            if wrapped.extra_env:
+                spawn_env = {**spawn_env, **wrapped.extra_env}
+            cleanup_paths = wrapped.cleanup_paths
+
         def _spawn_in_workspace(
             command: str,
             *args: str,
@@ -247,7 +285,7 @@ class AcptermProcessSpawner:
             return original_spawn(
                 command,
                 *args,
-                env=self.build_env(spec),
+                env=spawn_env,
                 cwd=str(spec.workspace),
                 stderr=stderr,
                 limit=limit,
@@ -274,7 +312,7 @@ class AcptermProcessSpawner:
         try:
             with _installed_spawn_globals(
                 resolve_spawn=lambda _name, _base_env=None: (
-                    list(spec.command),
+                    list(spawn_command),
                     {},
                 ),
                 spawn=_spawn_in_workspace,
@@ -298,6 +336,9 @@ class AcptermProcessSpawner:
             if spec.fork_from is not None and _is_fork_unsupported_error(exc):
                 raise ForkUnsupportedError(str(exc)) from exc
             raise
+        finally:
+            for path in cleanup_paths:
+                path.unlink(missing_ok=True)
 
         return SpawnHandshake(
             observed=observed,

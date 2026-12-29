@@ -1315,6 +1315,67 @@ class GuardrailsConfig(BaseModel):
     )
 
 
+SandboxBackend = Literal["none", "bwrap", "podman"]
+SandboxNetwork = Literal["host", "none"]
+
+
+class SandboxConfig(BaseModel):
+    """OS-level process sandbox configuration (ADR-0004)."""
+
+    backend: SandboxBackend = Field(
+        default="none",
+        description="OS sandbox backend: 'none' (disabled), 'bwrap', or 'podman'.",
+    )
+    image: str | None = Field(
+        default=None,
+        description="Container image required when backend = 'podman'.",
+    )
+    network: SandboxNetwork = Field(
+        default="host",
+        description="Network mode: 'host' (default, LLM API & corporate proxy friendly) or 'none'.",
+    )
+    use_default_agent_paths: bool = Field(
+        default=True,
+        description="Auto-mount known auth/state dirs for the active agent when present on host.",
+    )
+    agent_rw_paths: list[str] = Field(
+        default_factory=list,
+        description="Additional host paths (supports ~ and $ENV_VAR) mounted read-write for agent auth/state.",
+    )
+    extra_ro_paths: list[str] = Field(
+        default_factory=list,
+        description="Additional host paths mounted read-only inside the sandbox.",
+    )
+    extra_rw_paths: list[str] = Field(
+        default_factory=list,
+        description="Additional host paths mounted read-write inside the sandbox.",
+    )
+    mask_env_file: bool = Field(
+        default=True,
+        description="Overlay workspace .env with /dev/null inside the sandbox.",
+    )
+    offline_uv: bool = Field(
+        default=True,
+        description="Set UV_OFFLINE=1 and ephemeral /tmp cache dirs inside the sandbox.",
+    )
+    bwrap_binary: str = Field(
+        default="bwrap",
+        description="Bubblewrap executable name or path when backend = 'bwrap'.",
+    )
+    podman_binary: str = Field(
+        default="podman",
+        description="Podman executable name or path when backend = 'podman'.",
+    )
+
+    @model_validator(mode="after")
+    def _validate_backend_requirements(self) -> SandboxConfig:
+        if self.backend == "podman" and not (self.image and self.image.strip()):
+            raise ValueError(
+                "sandbox.image is required when sandbox.backend = 'podman'"
+            )
+        return self
+
+
 class AgentProfileConfig(BaseModel):
     """Partial ``[agent]`` overlay declared in a named profile TOML file."""
 
@@ -1411,6 +1472,24 @@ class GuardrailsProfileConfig(BaseModel):
     blocked_paths: list[str] | None = None
 
 
+class SandboxProfileConfig(BaseModel):
+    """Partial ``[sandbox]`` overlay declared in a named profile TOML file."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    backend: SandboxBackend | None = None
+    image: str | None = None
+    network: SandboxNetwork | None = None
+    use_default_agent_paths: bool | None = None
+    agent_rw_paths: list[str] | None = None
+    extra_ro_paths: list[str] | None = None
+    extra_rw_paths: list[str] | None = None
+    mask_env_file: bool | None = None
+    offline_uv: bool | None = None
+    bwrap_binary: str | None = None
+    podman_binary: str | None = None
+
+
 class ProfileConfig(BaseModel):
     """Named config profile loaded from ``.factory/profiles/<name>.toml``."""
 
@@ -1422,6 +1501,7 @@ class ProfileConfig(BaseModel):
     budget: BudgetProfileConfig | None = None
     retry: RetryProfileConfig | None = None
     guardrails: GuardrailsProfileConfig | None = None
+    sandbox: SandboxProfileConfig | None = None
 
     _source_path: Path | None = PrivateAttr(default=None)
 
@@ -1631,6 +1711,19 @@ def _apply_guardrails_profile(
     for field_name in overlay.model_fields_set:
         data[field_name] = getattr(overlay, field_name)
     return GuardrailsConfig.model_validate(data)
+
+
+def _apply_sandbox_profile(
+    base: SandboxConfig, overlay: SandboxProfileConfig
+) -> SandboxConfig:
+    data = base.model_dump()
+    for field_name in overlay.model_fields_set:
+        value = getattr(overlay, field_name)
+        if field_name == "image" and value in (None, ""):
+            data[field_name] = None
+        elif value is not None:
+            data[field_name] = value
+    return SandboxConfig.model_validate(data)
 
 
 BlockedByMode = Literal["auto", "required", "off"]
@@ -1910,6 +2003,7 @@ class FactoryConfig(BaseModel):
     retry: RetryConfig = Field(default_factory=RetryConfig)
     budget: BudgetConfig = Field(default_factory=BudgetConfig)
     guardrails: GuardrailsConfig = Field(default_factory=GuardrailsConfig)
+    sandbox: SandboxConfig = Field(default_factory=SandboxConfig)
     github: GitHubConfig = Field(default_factory=GitHubConfig)
     fleet: FleetConfig | None = Field(
         default=None,
@@ -2201,6 +2295,8 @@ class FactoryConfig(BaseModel):
             updated.guardrails = _apply_guardrails_profile(
                 updated.guardrails, profile.guardrails
             )
+        if profile.sandbox is not None:
+            updated.sandbox = _apply_sandbox_profile(updated.sandbox, profile.sandbox)
 
         updated.active_profile = active_name
         _validate_branch_concurrency(updated)

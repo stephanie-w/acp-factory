@@ -28,7 +28,7 @@ from acpterm.hooks import HookDefinition
 from rich.console import Console
 from rich.markup import escape as escape_markup
 
-from ..config import AgentConfig, GuardrailsConfig
+from ..config import AgentConfig, GuardrailsConfig, SandboxConfig
 from ..resources import (
     get_bundled_resources_dir,
     parse_frontmatter_summary,
@@ -107,6 +107,8 @@ class FactoryACPClient:
         strip_env: list[str] | set[str] | tuple[str, ...] | None = None,
         keep_env: list[str] | set[str] | tuple[str, ...] | None = None,
         guardrails: GuardrailsConfig | None = None,
+        sandbox: SandboxConfig | None = None,
+        sandbox_read_only: bool | None = None,
         deny_runs: bool = False,
         runs_dir: Path | None = None,
         allow_runs: bool = False,
@@ -151,10 +153,16 @@ class FactoryACPClient:
         self.strip_env = strip_env
         self.keep_env = keep_env
         self.guardrails = guardrails or GuardrailsConfig()
+        self.sandbox = sandbox
         self.deny_runs = deny_runs
         self.runs_dir = runs_dir.resolve() if runs_dir is not None else None
         self.allow_runs = allow_runs
         self.deny_writes = deny_writes
+        self.sandbox_read_only = (
+            (self.read_only or self.deny_writes)
+            if sandbox_read_only is None
+            else sandbox_read_only
+        )
         self.thought_max_chars = thought_max_chars
         self.fork_from: str | None = fork_from
         self.forked: bool = False
@@ -308,6 +316,8 @@ class FactoryACPClient:
                 hook_cmd += f' --allow-runs --runs-dir "{self.runs_dir}"'
             if self.deny_writes:
                 hook_cmd += " --deny-writes"
+            if self.sandbox is not None and self.sandbox.backend != "none":
+                hook_cmd += " --sandboxed"
 
             hooks.append(
                 HookDefinition(
@@ -346,6 +356,12 @@ class FactoryACPClient:
             model_override=self.agent_config.model,
             mode_override=self.agent_config.mode,
             timeout=self.agent_config.timeout,
+            sandbox=self.sandbox,
+            sandbox_read_only=self.sandbox_read_only,
+            agent_name=self.agent_config.name,
+            resource_dirs=tuple(self.resource_dirs),
+            runs_dir=self.runs_dir,
+            allow_runs=self.allow_runs,
         )
 
         try:
@@ -426,6 +442,7 @@ class FactoryACPClient:
             runs_dir=self.runs_dir,
             deny_writes=self.deny_writes,
             nudges=self.guardrails.nudges,
+            sandboxed=bool(self.sandbox is not None and self.sandbox.backend != "none"),
         )
 
     @staticmethod

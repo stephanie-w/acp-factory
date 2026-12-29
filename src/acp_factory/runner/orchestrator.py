@@ -786,6 +786,10 @@ async def _run_session_loop(
                 else None
             )
             deny_writes = bool(stage_caps and stage_caps.require_clean_worktree)
+            sandbox_read_only = effective_read_only or (
+                stage_caps is not None
+                and (stage_caps.require_clean_worktree or not stage_caps.worktree)
+            )
             has_diff_guardrail = (not deny_writes) and (
                 config.max_changed_files is not None
                 or config.max_diff_lines is not None
@@ -801,6 +805,8 @@ async def _run_session_loop(
                         instructions=merged_instructions,
                         discover_apm_resources=effective_discover,
                         guardrails=config.guardrails,
+                        sandbox=config.sandbox,
+                        sandbox_read_only=sandbox_read_only,
                         session_title=session_title,
                         runs_dir=config.resolve_runs_dir(active_cwd),
                         deny_runs=bool(config.active_stage and not is_retro),

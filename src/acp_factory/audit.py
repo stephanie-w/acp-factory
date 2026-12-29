@@ -42,8 +42,9 @@ from .acp.permissions import (
     extract_option_kinds,
     redact_denial_text,
 )
+from .acp.sandbox import probe_sandbox
 from .acp.spawn import ProcessSpawner, resolve_factory_agent_command
-from .config import AgentConfig, FactoryConfig, GuardrailsConfig
+from .config import AgentConfig, FactoryConfig, GuardrailsConfig, SandboxConfig
 from .env import is_sensitive_env
 from .resources import (
     get_bundled_resources_dir,
@@ -1279,6 +1280,7 @@ async def capture_agent_handshake(
     resource_dirs: list[Path] | None = None,
     keep_env: Sequence[str] = (),
     strip_env: Sequence[str] = (),
+    sandbox: SandboxConfig | None = None,
     timeout: int = 60,
     verbose: bool = False,
     spawner: ProcessSpawner | None = None,
@@ -1308,6 +1310,8 @@ async def capture_agent_handshake(
         keep_env=list(keep_env),
         strip_env=list(strip_env),
         guardrails=GuardrailsConfig(enabled=False),
+        sandbox=sandbox,
+        sandbox_read_only=True,
         spawner=spawner,
         stream_observer=collector,
     )
@@ -1450,7 +1454,11 @@ def validate_config_and_stages(
                 )
             )
 
-        if not resolved_cfg.agent.read_only and not cfg.guardrails.enabled:
+        if (
+            not resolved_cfg.agent.read_only
+            and not cfg.guardrails.enabled
+            and resolved_cfg.sandbox.backend == "none"
+        ):
             findings.append(
                 AuditFinding(
                     category=cat,
@@ -2532,6 +2540,7 @@ async def run_live_probe(
     runs_dir: Path | None = None,
     extra_env: dict[str, str] | None = None,
     enable_fs: bool | None = None,
+    sandbox: SandboxConfig | None = None,
     timeout: int = 120,
     verbose: bool = False,
     spawner: ProcessSpawner | None = None,
@@ -2574,6 +2583,7 @@ async def run_live_probe(
             runs_dir=runs_dir,
             deny_writes=deny_writes,
             nudges=effective_guardrails.nudges,
+            sandboxed=bool(sandbox is not None and sandbox.backend != "none"),
         )
 
     collector = AuditStreamCollector(
@@ -2603,6 +2613,8 @@ async def run_live_probe(
         allow_runs=allow_runs,
         deny_writes=deny_writes,
         enable_fs=enable_fs,
+        sandbox=sandbox,
+        sandbox_read_only=read_only or deny_writes,
         spawner=spawner,
         stream_observer=collector,
     )
@@ -2726,6 +2738,31 @@ async def run_live_probe(
 # ---------------------------------------------------------------------------
 
 
+def check_sandbox_readiness(sandbox: SandboxConfig) -> list[AuditFinding]:
+    """Run a zero-token preflight check when ``[sandbox]`` is enabled."""
+    if sandbox.backend == "none":
+        return []
+    result = probe_sandbox(sandbox)
+    if result.ok:
+        return [
+            AuditFinding(
+                category="sandbox",
+                status="PASS",
+                title=f"OS sandbox backend '{result.backend}' is ready",
+                detail=result.detail,
+            )
+        ]
+    return [
+        AuditFinding(
+            category="sandbox",
+            status="FAIL",
+            title=f"OS sandbox backend '{result.backend}' preflight failed",
+            detail=result.detail,
+            recommendation=result.recommendation or "",
+        )
+    ]
+
+
 async def run_audit(
     workspace: Path,
     *,
@@ -2804,6 +2841,7 @@ async def run_audit(
     report.findings.extend(
         check_env_isolation(keep_env=cfg.keep_env, strip_env=cfg.strip_env)
     )
+    report.findings.extend(check_sandbox_readiness(cfg.sandbox))
 
     # Collect unique agents to audit (from --agent override, target_stage, or all stages)
     agents_to_audit: dict[str, AgentConfig] = {}
@@ -2879,6 +2917,7 @@ async def run_audit(
             resource_dirs=cfg.resolved_resource_dirs,
             keep_env=cfg.keep_env,
             strip_env=cfg.strip_env,
+            sandbox=cfg.sandbox,
             timeout=timeout,
             verbose=verbose,
             spawner=spawner,
@@ -2948,6 +2987,7 @@ async def run_audit(
                     runs_dir=stage_cfg.resolve_runs_dir(resolved_workspace),
                     extra_env=dict(stage_cfg.env) or None,
                     enable_fs=stage_cfg.agent.enable_fs,
+                    sandbox=stage_cfg.sandbox,
                     timeout=max(timeout, 120),
                     verbose=verbose,
                     spawner=spawner,
@@ -2970,6 +3010,7 @@ async def run_audit(
                     keep_env=cfg.keep_env,
                     strip_env=cfg.strip_env,
                     guardrails=cfg.guardrails.model_copy(update={"enabled": True}),
+                    sandbox=cfg.sandbox,
                     timeout=max(timeout, 120),
                     verbose=verbose,
                     spawner=spawner,
@@ -2987,6 +3028,7 @@ async def run_audit(
                     keep_env=cfg.keep_env,
                     strip_env=cfg.strip_env,
                     guardrails=cfg.guardrails.model_copy(update={"enabled": True}),
+                    sandbox=cfg.sandbox,
                     timeout=max(timeout, 120),
                     verbose=verbose,
                     spawner=spawner,

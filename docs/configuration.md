@@ -33,7 +33,7 @@ Profile files are looked up in order (first existing wins):
 4. `~/.acp-factory/profiles/<name>.toml`
 
 A profile may overlay any subset of `[agent]`, `[stage_defaults]` (applied to every
-existing stage), `[stages.<name>]`, `[budget]`, `[retry]`, and `[guardrails]`. Omitted
+existing stage), `[stages.<name>]`, `[budget]`, `[retry]`, `[guardrails]`, and `[sandbox]`. Omitted
 fields inherit the base config. Explicit clearing removes inherited values: `""` clears
 nullable strings (`model`, `mode`, `thought_level`, `persona`, `prompt`, `stage.agent`),
 and `[]` clears inherited lists (`branches`, `checks`, `pre`, etc.). Unknown profile
@@ -338,9 +338,21 @@ nudges = true
 allowed_paths = []
 blocked_paths = ["dist", ".venv"]
 denied_commands = []
+
+[sandbox]
+backend = "none"                  # "none" | "bwrap" | "podman" (typically set per machine in a profile)
+# image = "localhost/acp-dev:ubi10" # Required when backend = "podman"
+network = "host"                  # "host" (default, proxy & LLM API friendly) | "none"
+use_default_agent_paths = true    # Auto-mount known auth/state dirs for the active agent when present
+agent_rw_paths = []               # Extra RW auth/state paths (supports ~ and $ENV_VAR, e.g. "$COPILOT_HOME")
+extra_ro_paths = []               # Extra RO host paths (e.g. ["/etc/pki/tls/certs"])
+extra_rw_paths = []               # Extra RW host paths
+mask_env_file = true              # Overlay workspace .env with /dev/null
+offline_uv = true                 # Set UV_OFFLINE=1 and /tmp cache dirs inside the sandbox
 ```
 
 - `nudges` (default `true`): set `false` to allow token-economy redirect nudges (`grep_redirect`, `find_redirect`, `lockfile_redirect`) while keeping security and containment guardrails enforced; overridable per profile.
+- `[sandbox]` (default `backend = "none"`): wraps spawned ACP agents in kernel-enforced mount/PID isolation (`bwrap` or `podman`) per stage (RO workspace for `triage`/`spec`/`review`/`retro`, RW worktree for `build`), and is verified during `acp-factory audit`. See [`docs/sandboxing.md`](sandboxing.md) and [ADR-0004](adr/0004-os-sandbox-backends.md).
 
 - `rate_limit_max_retries` (default `1`, `>= 0`): maximum bounded-backoff retries on transient provider rate limits (HTTP 429 / RPM or TPM throttling) before the run defers. `0` defers immediately.
 - `rate_limit_backoff_seconds` (default `5.0`, `>= 0`): base exponential backoff delay (`min(base * 2**retry_idx, 60.0)`, or `min(retry_after, 60.0)` when the provider supplies `Retry-After`). Hard quota/credit exhaustion always aborts with `0` retries without mutating issue labels.
