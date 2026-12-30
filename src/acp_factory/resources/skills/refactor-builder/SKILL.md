@@ -23,7 +23,7 @@ Use this skill during the `refactor-apply` stage to execute an approved Refactor
    - Execute the move strictly within `## Files to Touch`. Do NOT slip in bug fixes, feature tweaks, or opportunistic formatting/rewrites outside the contract.
    - Enforce `## Compatibility & Re-export Policy` verbatim: preserve declared public re-exports and migrate declared internal callers cleanly.
    - Keep dependency direction strictly acyclic (no circular imports or runtime-only import hacks unless explicitly justified by the contract).
-   - **Feedback Cadence**: Use a tight inner loop (focused seam tests from the repository's test runner) during the move. Before self-review and commit, satisfy the repository's configured checks (`## Verification Checks`, `AGENTS.md`, and repo instructions) without redundantly re-running a full project test suite that the orchestrator already runs under `## Verification Checks`.
+   - **Feedback Cadence**: Run focused seam tests during the move; do not re-run full project suites already listed under `## Verification Checks`.
 4. **Never Weaken Existing Tests**:
    - Do not delete, skip, loosen, or mock away existing behavior assertions to make the refactor pass.
    - Only update import paths or internal patch targets when explicitly moving a symbol, and add direct unit tests for the newly extracted seam.

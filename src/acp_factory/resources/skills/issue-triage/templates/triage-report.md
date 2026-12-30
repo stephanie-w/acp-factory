@@ -7,7 +7,7 @@
 
 ### Acceptance Criteria (Only when TRIVIAL)
 - **AC-1**: <concrete, testable requirement>
-- **Verification**: `<exact repo verification command (lint, typecheck, test)>`
+- **Verification**: `<exact repo verification command>`
 
 ### Suggested Split (Only when TOO_BIG)
 1. **<Ticket Title 1>**: <one line of concrete scope>
