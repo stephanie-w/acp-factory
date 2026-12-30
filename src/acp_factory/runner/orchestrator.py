@@ -811,6 +811,7 @@ async def _run_session_loop(
                         runs_dir=config.resolve_runs_dir(active_cwd),
                         deny_runs=bool(config.active_stage and not is_retro),
                         allow_runs=is_retro,
+                        spill_dir=spill_dir,
                         deny_writes=deny_writes,
                         verbose=verbose,
                         silent=ui.quiet,

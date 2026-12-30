@@ -113,6 +113,7 @@ class FactoryACPClient:
         deny_runs: bool = False,
         runs_dir: Path | None = None,
         allow_runs: bool = False,
+        spill_dir: Path | None = None,
         deny_writes: bool = False,
         thought_max_chars: int | None = None,
         fork_from: str | None = None,
@@ -158,6 +159,7 @@ class FactoryACPClient:
         self.deny_runs = deny_runs
         self.runs_dir = runs_dir.resolve() if runs_dir is not None else None
         self.allow_runs = allow_runs
+        self.spill_dir = spill_dir.resolve() if spill_dir is not None else None
         self.deny_writes = deny_writes
         self.sandbox_read_only = (
             (self.read_only or self.deny_writes)
@@ -366,6 +368,7 @@ class FactoryACPClient:
             resource_dirs=tuple(self.resource_dirs),
             runs_dir=self.runs_dir,
             allow_runs=self.allow_runs,
+            spill_dir=self.spill_dir,
         )
 
         try:

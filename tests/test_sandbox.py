@@ -584,3 +584,627 @@ def test_audit_skips_guardrails_disabled_warning_when_sandbox_active(
         f.status == "WARN" and "with [guardrails] disabled" in f.title
         for f in findings_sandboxed
     )
+
+
+# ---------------------------------------------------------------------------
+# Check spill dir, custom uv Python toolchains, and inline COPILOT_HOME
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("backend", ["bwrap", "podman"])
+def test_wrap_mounts_spill_dir_read_only_when_present(
+    tmp_path: Path, backend: str
+) -> None:
+    ws = tmp_path / "repo"
+    fake_home = tmp_path / "home"
+    spill_dir = tmp_path / "acp-factory-spill-abc" / "check"
+    for d in (ws, fake_home, spill_dir):
+        d.mkdir(parents=True, exist_ok=True)
+    (spill_dir / "check-output-1.log").write_text("full output\n", encoding="utf-8")
+
+    cfg = (
+        SandboxConfig(backend="podman", image="localhost/test:latest")
+        if backend == "podman"
+        else SandboxConfig(backend="bwrap")
+    )
+    ctx = SandboxContext(
+        workspace=ws,
+        read_only_workspace=False,
+        spill_dir=spill_dir,
+        home_dir=fake_home,
+        env={},
+    )
+    wrapped = wrap_command(["copilot", "--acp"], cfg, ctx)
+    try:
+        cmd = wrapped.command
+        resolved = str(spill_dir.resolve())
+        if backend == "bwrap":
+            idx = cmd.index(resolved)
+            assert cmd[idx - 1] == "--ro-bind"
+        else:
+            assert f"{resolved}:{resolved}:ro" in cmd
+    finally:
+        for path in wrapped.cleanup_paths:
+            path.unlink(missing_ok=True)
+
+
+def test_wrap_ignores_missing_spill_dir(tmp_path: Path) -> None:
+    ws = tmp_path / "repo"
+    fake_home = tmp_path / "home"
+    for d in (ws, fake_home):
+        d.mkdir(parents=True, exist_ok=True)
+    missing_spill = tmp_path / "does-not-exist"
+
+    ctx = SandboxContext(
+        workspace=ws,
+        read_only_workspace=False,
+        spill_dir=missing_spill,
+        home_dir=fake_home,
+        env={},
+    )
+    wrapped = wrap_command(["copilot", "--acp"], SandboxConfig(backend="bwrap"), ctx)
+    assert str(missing_spill.resolve()) not in wrapped.command
+
+
+def test_wrap_auto_mounts_custom_uv_python_dirs_read_only(
+    tmp_path: Path,
+) -> None:
+    ws = tmp_path / "repo"
+    fake_home = tmp_path / "home"
+    uv_install_dir = tmp_path / "custom-uv-python"
+    python_bin = tmp_path / "standalone-python" / "cpython-3.13" / "bin"
+    for d in (ws, fake_home, uv_install_dir, python_bin, ws / ".venv" / "bin"):
+        d.mkdir(parents=True, exist_ok=True)
+    target = python_bin / "python"
+    target.write_text("#!/bin/sh\n", encoding="utf-8")
+    target.chmod(0o755)
+    (ws / ".venv" / "bin" / "python").symlink_to(target)
+
+    ctx = SandboxContext(
+        workspace=ws,
+        read_only_workspace=False,
+        home_dir=fake_home,
+        env={"UV_PYTHON_INSTALL_DIR": str(uv_install_dir)},
+    )
+    wrapped = wrap_command(["copilot", "--acp"], SandboxConfig(backend="bwrap"), ctx)
+    cmd = wrapped.command
+
+    uv_idx = cmd.index(str(uv_install_dir.resolve()))
+    assert cmd[uv_idx - 1] == "--ro-bind"
+    py_root = str(target.resolve().parent.parent)
+    py_idx = cmd.index(py_root)
+    assert cmd[py_idx - 1] == "--ro-bind"
+
+
+def test_wrap_skips_custom_uv_dir_inside_workspace_or_missing(
+    tmp_path: Path,
+) -> None:
+    ws = tmp_path / "repo"
+    fake_home = tmp_path / "home"
+    inside_ws = ws / "python-install"
+    missing = tmp_path / "missing-uv"
+    for d in (ws, fake_home, inside_ws, ws / ".venv" / "bin"):
+        d.mkdir(parents=True, exist_ok=True)
+    target = inside_ws / "bin" / "python"
+    target.parent.mkdir(parents=True)
+    target.write_text("#!/bin/sh\n", encoding="utf-8")
+    (ws / ".venv" / "bin" / "python").symlink_to(target)
+
+    ctx = SandboxContext(
+        workspace=ws,
+        read_only_workspace=False,
+        home_dir=fake_home,
+        env={"UV_PYTHON_INSTALL_DIR": str(missing)},
+    )
+    wrapped = wrap_command(["copilot", "--acp"], SandboxConfig(backend="bwrap"), ctx)
+    cmd = wrapped.command
+    assert str(missing.resolve()) not in cmd
+    assert f"--ro-bind {inside_ws.resolve()}" not in " ".join(cmd)
+
+
+@pytest.mark.parametrize(
+    ("command", "expected_attr"),
+    [
+        (["env", "COPILOT_HOME={dir}", "copilot", "--acp"], "inline"),
+        (["copilot", "--acp", "--config-dir", "{dir}"], "config"),
+        (["copilot", "--acp", "--config-dir={dir}"], "equals"),
+    ],
+)
+def test_wrap_copilot_home_precedence_and_no_fallback_to_default(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    command: list[str],
+    expected_attr: str,
+) -> None:
+    monkeypatch.delenv("COPILOT_HOME", raising=False)
+    ws = tmp_path / "repo"
+    fake_home = tmp_path / "home"
+    default_dir = fake_home / ".copilot"
+    inline_dir = tmp_path / "inline-copilot"
+    config_dir = tmp_path / "config-copilot"
+    env_dir = tmp_path / "env-copilot"
+    for d in (ws, fake_home, default_dir, inline_dir, config_dir, env_dir):
+        d.mkdir(parents=True, exist_ok=True)
+    expected = {"inline": inline_dir, "config": config_dir, "equals": config_dir}[
+        expected_attr
+    ]
+    rendered = [part.replace("{dir}", str(expected)) for part in command]
+
+    ctx = SandboxContext(
+        workspace=ws,
+        read_only_workspace=False,
+        agent_name="copilot",
+        home_dir=fake_home,
+        env={"COPILOT_HOME": str(env_dir)},
+    )
+    cmd = wrap_command(rendered, SandboxConfig(backend="bwrap"), ctx).command
+
+    expected_resolved = str(expected.resolve())
+    idx = cmd.index(expected_resolved)
+    assert cmd[idx - 1] == "--bind"
+    assert str(default_dir.resolve()) not in cmd
+    if expected_attr == "inline":
+        assert str(env_dir.resolve()) not in cmd
+    else:
+        assert str(env_dir.resolve()) not in cmd
+
+
+@pytest.mark.parametrize(
+    "prefix",
+    [
+        ["env", "-i"],
+        ["env", "-u", "COPILOT_HOME"],
+        ["env", "--unset", "COPILOT_HOME"],
+        ["env", "--unset=COPILOT_HOME"],
+    ],
+)
+def test_wrap_copilot_unset_env_falls_back_to_default_dir(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    prefix: list[str],
+) -> None:
+    monkeypatch.delenv("COPILOT_HOME", raising=False)
+    ws = tmp_path / "repo"
+    fake_home = tmp_path / "home"
+    default_dir = fake_home / ".copilot"
+    env_dir = tmp_path / "env-copilot"
+    for d in (ws, fake_home, default_dir, env_dir):
+        d.mkdir(parents=True, exist_ok=True)
+
+    ctx = SandboxContext(
+        workspace=ws,
+        read_only_workspace=False,
+        agent_name="copilot",
+        home_dir=fake_home,
+        env={"COPILOT_HOME": str(env_dir)},
+    )
+    cmd = wrap_command(
+        ["env", *prefix[1:], "copilot", "--acp"],
+        SandboxConfig(backend="bwrap"),
+        ctx,
+    ).command
+
+    default_resolved = str(default_dir.resolve())
+    idx = cmd.index(default_resolved)
+    assert cmd[idx - 1] == "--bind"
+    assert str(env_dir.resolve()) not in cmd
+
+
+def test_wrap_copilot_reads_os_environ_when_env_mapping_omits_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ws = tmp_path / "repo"
+    fake_home = tmp_path / "home"
+    os_dir = tmp_path / "os-copilot"
+    for d in (ws, fake_home, os_dir):
+        d.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("COPILOT_HOME", str(os_dir))
+
+    ctx = SandboxContext(
+        workspace=ws,
+        read_only_workspace=False,
+        agent_name="copilot",
+        home_dir=fake_home,
+        env={},
+    )
+    cmd = wrap_command(
+        ["copilot", "--acp"], SandboxConfig(backend="bwrap"), ctx
+    ).command
+    idx = cmd.index(str(os_dir.resolve()))
+    assert cmd[idx - 1] == "--bind"
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        ["env", "copilot", "--acp"],
+        ["env", "FOO=bar", "copilot", "--acp"],
+        ["env", "--", "copilot", "--acp"],
+    ],
+)
+def test_wrap_copilot_non_unsetting_env_prefix_inherits_env_mapping(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    command: list[str],
+) -> None:
+    monkeypatch.delenv("COPILOT_HOME", raising=False)
+    ws = tmp_path / "repo"
+    fake_home = tmp_path / "home"
+    default_dir = fake_home / ".copilot"
+    env_dir = tmp_path / "env-copilot"
+    for d in (ws, fake_home, default_dir, env_dir):
+        d.mkdir(parents=True, exist_ok=True)
+
+    ctx = SandboxContext(
+        workspace=ws,
+        read_only_workspace=False,
+        agent_name="copilot",
+        home_dir=fake_home,
+        env={"COPILOT_HOME": str(env_dir)},
+    )
+    cmd = wrap_command(command, SandboxConfig(backend="bwrap"), ctx).command
+
+    env_resolved = str(env_dir.resolve())
+    idx = cmd.index(env_resolved)
+    assert cmd[idx - 1] == "--bind"
+    assert str(default_dir.resolve()) not in cmd
+
+
+def test_wrap_skips_venv_python_symlink_to_non_python_target(
+    tmp_path: Path,
+) -> None:
+    ws = tmp_path / "repo"
+    fake_home = tmp_path / "home"
+    ssh_dir = fake_home / ".ssh"
+    for d in (ws, fake_home, ssh_dir, ws / ".venv" / "bin"):
+        d.mkdir(parents=True, exist_ok=True)
+    secret = ssh_dir / "id_rsa"
+    secret.write_text("secret\n", encoding="utf-8")
+    secret.chmod(0o755)
+    (ws / ".venv" / "bin" / "python").symlink_to(secret)
+
+    ctx = SandboxContext(
+        workspace=ws,
+        read_only_workspace=False,
+        home_dir=fake_home,
+        env={},
+    )
+    cmd = wrap_command(
+        ["copilot", "--acp"], SandboxConfig(backend="bwrap"), ctx
+    ).command
+    assert str(ssh_dir.resolve()) not in cmd
+    assert str(secret.resolve()) not in cmd
+
+
+def test_wrap_skips_venv_python_symlink_outside_toolchain_layout(
+    tmp_path: Path,
+) -> None:
+    ws = tmp_path / "repo"
+    fake_home = tmp_path / "home"
+    binary_dir = fake_home / ".ssh" / "bin"
+    for d in (ws, fake_home, binary_dir, ws / ".venv" / "bin"):
+        d.mkdir(parents=True, exist_ok=True)
+    target = binary_dir / "python"
+    target.write_text("#!/bin/sh\n", encoding="utf-8")
+    target.chmod(0o755)
+    (ws / ".venv" / "bin" / "python").symlink_to(target)
+
+    ctx = SandboxContext(
+        workspace=ws,
+        read_only_workspace=False,
+        home_dir=fake_home,
+        env={},
+    )
+    cmd = wrap_command(
+        ["copilot", "--acp"], SandboxConfig(backend="bwrap"), ctx
+    ).command
+    assert str((fake_home / ".ssh").resolve()) not in cmd
+
+
+@pytest.mark.parametrize("target_kind", ["directory", "non_executable_file"])
+def test_wrap_skips_venv_python_symlink_to_non_executable_target(
+    tmp_path: Path,
+    target_kind: str,
+) -> None:
+    ws = tmp_path / "repo"
+    fake_home = tmp_path / "home"
+    toolchain_root = tmp_path / "uv"
+    target = toolchain_root / "bin" / "python"
+    for d in (ws, fake_home, ws / ".venv" / "bin"):
+        d.mkdir(parents=True, exist_ok=True)
+    target.parent.mkdir(parents=True)
+    if target_kind == "directory":
+        target.mkdir()
+    else:
+        target.write_text("#!/bin/sh\n", encoding="utf-8")
+        target.chmod(0o644)
+    (ws / ".venv" / "bin" / "python").symlink_to(target)
+
+    ctx = SandboxContext(
+        workspace=ws,
+        read_only_workspace=False,
+        home_dir=fake_home,
+        env={},
+    )
+    cmd = wrap_command(
+        ["copilot", "--acp"], SandboxConfig(backend="bwrap"), ctx
+    ).command
+    assert str(toolchain_root.resolve()) not in cmd
+
+
+def test_wrap_skips_venv_python_symlink_under_system_ro_dir(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ws = tmp_path / "repo"
+    fake_home = tmp_path / "home"
+    fake_system = tmp_path / "uv"
+    target = fake_system / "bin" / "python"
+    for d in (ws, fake_home, ws / ".venv" / "bin"):
+        d.mkdir(parents=True, exist_ok=True)
+    target.parent.mkdir(parents=True)
+    target.write_text("#!/bin/sh\n", encoding="utf-8")
+    target.chmod(0o755)
+    (ws / ".venv" / "bin" / "python").symlink_to(target)
+    resolved_system = str(fake_system.resolve())
+    monkeypatch.setattr(
+        "acp_factory.acp.sandbox._BWRAP_SYSTEM_RO_DIRS", (resolved_system,)
+    )
+
+    ctx = SandboxContext(
+        workspace=ws,
+        read_only_workspace=False,
+        home_dir=fake_home,
+        env={},
+    )
+    cmd = wrap_command(
+        ["copilot", "--acp"], SandboxConfig(backend="bwrap"), ctx
+    ).command
+    # Only the standard system RO bind pair is present; no duplicate auto-mount.
+    assert cmd.count(resolved_system) == 2
+
+
+@pytest.mark.parametrize(
+    ("command", "unsafe_path_attr"),
+    [
+        (["copilot", "--acp", "--config-dir", "/"], "root"),
+        (
+            ["copilot", "--acp", "--config-dir", "{home}"],
+            "home",
+        ),
+        (
+            ["copilot", "--acp", "--config-dir", "{home_parent}"],
+            "home_parent",
+        ),
+        (["env", "COPILOT_HOME=/", "copilot", "--acp"], "root"),
+        (
+            ["env", "COPILOT_HOME={home}", "copilot", "--acp"],
+            "home",
+        ),
+    ],
+)
+def test_wrap_copilot_rejects_unsafe_builtin_rw_mount(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    command: list[str],
+    unsafe_path_attr: str,
+) -> None:
+    monkeypatch.delenv("COPILOT_HOME", raising=False)
+    ws = tmp_path / "repo"
+    fake_home = tmp_path / "home"
+    default_dir = fake_home / ".copilot"
+    for d in (ws, fake_home, default_dir):
+        d.mkdir(parents=True, exist_ok=True)
+    unsafe = {
+        "root": Path("/"),
+        "home": fake_home,
+        "home_parent": fake_home.parent,
+    }[unsafe_path_attr]
+    rendered = [
+        part.replace("{home_parent}", str(fake_home.parent)).replace(
+            "{home}", str(fake_home)
+        )
+        for part in command
+    ]
+
+    ctx = SandboxContext(
+        workspace=ws,
+        read_only_workspace=False,
+        agent_name="copilot",
+        home_dir=fake_home,
+        env={},
+    )
+    cmd = wrap_command(rendered, SandboxConfig(backend="bwrap"), ctx).command
+
+    bind_targets = [
+        cmd[idx + 1] for idx, token in enumerate(cmd[:-1]) if token == "--bind"
+    ]
+    assert str(unsafe.resolve()) not in bind_targets
+    assert str(default_dir.resolve()) not in bind_targets
+
+
+def test_orchestrator_forwards_spill_dir_to_factory_client(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from acp_factory.acp.events import UsageTotals
+    from acp_factory.config import AgentConfig, FactoryConfig
+    from acp_factory.runner.orchestrator import _run_session_loop
+    from acp_factory.ui.display import FactoryDisplay
+
+    captured: dict[str, Any] = {}
+
+    class _FakeClient:
+        def __init__(self, **kwargs: Any) -> None:
+            captured.update(kwargs)
+            self.session_id = None
+            self.forked = False
+
+        async def __aenter__(self) -> _FakeClient:
+            raise RuntimeError("stop-after-capture")
+
+        async def __aexit__(self, *_args: Any) -> None:
+            pass
+
+    monkeypatch.setattr("acp_factory.runner.orchestrator.FactoryACPClient", _FakeClient)
+    spill_dir = tmp_path / "spill"
+    spill_dir.mkdir()
+    config = FactoryConfig(task="review")
+
+    outcome = asyncio.run(
+        _run_session_loop(
+            config=config,
+            agent_config=AgentConfig(name="opencode"),
+            task="review",
+            checks=[],
+            active_cwd=tmp_path,
+            ui=FactoryDisplay(quiet=True),
+            run_id="run-282",
+            run_usage=UsageTotals(),
+            cumulative_usage=UsageTotals(),
+            turns_used=0,
+            context_tag="review",
+            spill_dir=spill_dir,
+        )
+    )
+
+    assert outcome.succeeded is False
+    assert captured["spill_dir"] == spill_dir
+
+
+def test_client_threads_spill_dir_through_spawn_spec_to_sandbox_context(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from acp_factory.acp.client import FactoryACPClient
+    from acp_factory.config import AgentConfig
+
+    ws = tmp_path / "repo"
+    ws.mkdir()
+    spill_dir = tmp_path / "spill"
+    spill_dir.mkdir()
+    captured_ctx: list[SandboxContext] = []
+
+    class _CapturingSpawner(AcptermProcessSpawner):
+        def create_agent(self, **_kwargs: Any) -> Any:
+            return MagicMock()
+
+        def resolve_command(self, agent_cfg: Any) -> list[str]:
+            return ["copilot", "--acp"]
+
+    def _fake_wrap(
+        command: list[str], config: SandboxConfig, ctx: SandboxContext
+    ) -> Any:
+        captured_ctx.append(ctx)
+        raise RuntimeError("stop-after-capture")
+
+    monkeypatch.setattr("acp_factory.acp.spawn.wrap_command", _fake_wrap)
+    client = FactoryACPClient(
+        ws,
+        AgentConfig(name="copilot"),
+        sandbox=SandboxConfig(backend="bwrap"),
+        spill_dir=spill_dir,
+        spawner=_CapturingSpawner(),
+        silent=True,
+    )
+    with pytest.raises(RuntimeError, match="stop-after-capture"):
+        asyncio.run(client.start())
+
+    assert len(captured_ctx) == 1
+    assert captured_ctx[0].spill_dir == spill_dir.resolve()
+
+
+@pytest.mark.skipif(not _BWRAP_AVAILABLE, reason="bwrap / userns unavailable on host")
+def test_live_bwrap_mounts_spill_uv_python_and_inline_copilot_home(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("COPILOT_HOME", raising=False)
+    fake_home = tmp_path / "home"
+    ws = tmp_path / "ws"
+    spill_dir = tmp_path / "acp-factory-spill-live"
+    custom_uv = tmp_path / "custom-uv"
+    custom_python_bin = tmp_path / "custom-python" / "cpython-3.13" / "bin"
+    inline_copilot = tmp_path / "inline-copilot"
+    default_copilot = fake_home / ".copilot"
+    for d in (
+        fake_home,
+        ws,
+        spill_dir,
+        custom_uv,
+        custom_python_bin,
+        inline_copilot,
+        default_copilot,
+        ws / ".venv" / "bin",
+    ):
+        d.mkdir(parents=True, exist_ok=True)
+    spill_file = spill_dir / "check-output-1.log"
+    spill_file.write_text("full check output\n", encoding="utf-8")
+    (custom_uv / "marker.txt").write_text("uv-python\n", encoding="utf-8")
+    python_target = custom_python_bin / "python"
+    python_target.write_text("#!/bin/sh\necho custom-python-ok\n", encoding="utf-8")
+    python_target.chmod(0o755)
+    (ws / ".venv" / "bin" / "python").symlink_to(python_target)
+    (default_copilot / "marker").write_text("default\n", encoding="utf-8")
+
+    cfg = SandboxConfig(backend="bwrap", use_default_agent_paths=True)
+
+    # 1. Spill file readable RO despite --tmpfs /tmp
+    spill_ctx = SandboxContext(
+        workspace=ws,
+        read_only_workspace=True,
+        spill_dir=spill_dir,
+        home_dir=fake_home,
+        env={"UV_PYTHON_INSTALL_DIR": str(custom_uv)},
+        agent_name="copilot",
+    )
+    w_spill = wrap_command(
+        ["env", f"COPILOT_HOME={inline_copilot}", "sh", "-c", f"cat {spill_file}"],
+        cfg,
+        spill_ctx,
+    )
+    r_spill = subprocess.run(w_spill.command, capture_output=True, text=True)
+    assert r_spill.returncode == 0
+    assert "full check output" in r_spill.stdout
+
+    # 2. UV_PYTHON_INSTALL_DIR and .venv/bin/python target are mounted RO
+    w_python = wrap_command(
+        [
+            "sh",
+            "-c",
+            f"cat {custom_uv / 'marker.txt'} && {ws / '.venv' / 'bin' / 'python'}",
+        ],
+        cfg,
+        SandboxContext(
+            workspace=ws,
+            read_only_workspace=True,
+            home_dir=fake_home,
+            env={"UV_PYTHON_INSTALL_DIR": str(custom_uv)},
+        ),
+    )
+    r_python = subprocess.run(w_python.command, capture_output=True, text=True)
+    assert r_python.returncode == 0
+    assert "uv-python" in r_python.stdout
+    assert "custom-python-ok" in r_python.stdout
+
+    # 3. Inline env COPILOT_HOME is mounted RW; default ~/.copilot stays hidden
+    w_copilot = wrap_command(
+        [
+            "env",
+            f"COPILOT_HOME={inline_copilot}",
+            "sh",
+            "-c",
+            (
+                f"printf ok > {inline_copilot}/probe && "
+                f"test ! -e {default_copilot}/marker"
+            ),
+        ],
+        cfg,
+        SandboxContext(
+            workspace=ws,
+            read_only_workspace=True,
+            home_dir=fake_home,
+            env={},
+            agent_name="copilot",
+        ),
+    )
+    r_copilot = subprocess.run(w_copilot.command, capture_output=True, text=True)
+    assert r_copilot.returncode == 0
+    assert (inline_copilot / "probe").read_text(encoding="utf-8") == "ok"

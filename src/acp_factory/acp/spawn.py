@@ -73,6 +73,7 @@ class SpawnSpec:
     resource_dirs: tuple[Path, ...] = ()
     runs_dir: Path | None = None
     allow_runs: bool = False
+    spill_dir: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -258,6 +259,7 @@ class AcptermProcessSpawner:
                 resource_dirs=resource_dirs,
                 runs_dir=spec.runs_dir,
                 allow_runs=spec.allow_runs,
+                spill_dir=spec.spill_dir,
                 agent_name=spec.agent_name,
                 env=spawn_env,
             )
