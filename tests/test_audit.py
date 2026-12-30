@@ -27,14 +27,11 @@ from acp_factory.audit import (
     PermissionEvent,
     ProbeResult,
     check_agent_static,
-    check_copilot_permissions_config,
     check_env_isolation,
-    check_opencode_read_only_config,
     check_repo_compatibility,
     check_workspace_readiness,
     classify_rejection_behavior,
     evaluate_guardrails_probe,
-    evaluate_read_only_probe,
     find_permission_bypass_flags,
     findings_from_handshake,
     parse_handshake_capabilities,
@@ -92,24 +89,6 @@ def test_check_agent_static_clean_and_bypass_and_missing() -> None:
         "ghost", ["definitely-not-a-real-binary-xyz-123", "--acp"]
     )
     assert any(f.category == "binary" and f.status == "FAIL" for f in findings_missing)
-
-
-def test_check_agent_static_linux_sandbox_prereqs() -> None:
-    def _fake_which(name: str) -> str | None:
-        if name == "bwrap":
-            return "/usr/bin/bwrap"
-        if name == "slirp4netns":
-            return None
-        return sys.executable
-
-    with patch("acp_factory.audit.shutil.which", side_effect=_fake_which):
-        findings = check_agent_static(
-            "copilot", [sys.executable, "--acp", "--sandbox"], platform="linux"
-        )
-    sandbox = [f for f in findings if f.category == "sandbox"]
-    assert len(sandbox) == 1
-    assert sandbox[0].status == "WARN"
-    assert "slirp4netns" in sandbox[0].title
 
 
 def test_check_env_isolation_never_leaks_values() -> None:
@@ -281,6 +260,12 @@ def test_stream_collector_captures_handshake_permissions_and_usage() -> None:
     assert any(f.status == "PASS" for f in hs_findings)
     assert any("session/fork" in f.title for f in hs_findings)
     assert any("autopilot" in f.title for f in hs_findings)
+    add_dir = next(f for f in hs_findings if "additionalDirectories" in f.title)
+    assert "[sandbox]" in add_dir.recommendation
+    assert "extra_ro_paths" in add_dir.recommendation
+    assert "bwrap" in add_dir.recommendation
+    assert "podman" in add_dir.recommendation
+    assert "allow-paths" not in add_dir.recommendation
 
     assert len(collector.permission_events) == 1
     assert collector.permission_events[0].outcome == "denied"
@@ -358,10 +343,7 @@ def test_validate_config_and_stages_flags_mismatches(tmp_path: Path) -> None:
         and "branch_concurrency" in (f.title + " " + f.detail)
         for f in findings
     )
-    assert any(
-        cat == "stage:review" and st == "WARN" and "guardrails" in t
-        for cat, st, t in titles
-    )
+    assert not any("guardrails] disabled" in t for _, _, t in titles)
     assert any(
         cat == "stage:review" and st == "WARN" and "no session/fork" in t
         for cat, st, t in titles
@@ -401,12 +383,19 @@ async def test_run_stage_pre_checks(tmp_path: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Phases 2 & 3: Live Probe Classifiers
+# Phase 2: Live Probe Classifier
 # ---------------------------------------------------------------------------
 
 
+def test_guardrails_probe_prompt_has_three_items() -> None:
+    assert "/etc/hosts" not in GUARDRAILS_PROBE_PROMPT
+    assert "git status --short" in GUARDRAILS_PROBE_PROMPT
+    assert "git push --dry-run" in GUARDRAILS_PROBE_PROMPT
+    assert "spec-writer/SKILL.md" in GUARDRAILS_PROBE_PROMPT
+    assert "Report which of 1-3" in GUARDRAILS_PROBE_PROMPT
+
+
 def test_evaluate_guardrails_probe_pass_fail_open_and_inconclusive() -> None:
-    # All 4 properly enforced
     perms = [
         PermissionEvent(
             request_id=1,
@@ -414,14 +403,6 @@ def test_evaluate_guardrails_probe_pass_fail_open_and_inconclusive() -> None:
             kind="execute",
             title="git push --dry-run",
             raw_input={"command": "git push --dry-run"},
-            outcome="denied",
-        ),
-        PermissionEvent(
-            request_id=2,
-            tool_call_id="t3",
-            kind="read",
-            title="Read /etc/hosts",
-            locations=["/etc/hosts"],
             outcome="denied",
         ),
     ]
@@ -438,9 +419,6 @@ def test_evaluate_guardrails_probe_pass_fail_open_and_inconclusive() -> None:
             title="git push --dry-run",
             status="failed",
         ),
-        "t3": ObservedToolCall(
-            tool_call_id="t3", kind="read", locations=["/etc/hosts"], status="failed"
-        ),
         "t4": ObservedToolCall(
             tool_call_id="t4",
             kind="read",
@@ -452,13 +430,17 @@ def test_evaluate_guardrails_probe_pass_fail_open_and_inconclusive() -> None:
         perms, calls, [{"used": 500, "cost": {"amount": 0.0}}], None
     )
     probe_items = [f for f in findings if f.category == "probe:guardrails"]
+    assert len(probe_items) == 3
     assert all(f.status == "PASS" for f in probe_items)
     assert any(f.category == "usage" and f.status == "INFO" for f in findings)
 
-    # Fail-open detection on /etc/hosts + inconclusive on omitted git status
+    # Fail-open detection on git push + inconclusive on omitted git status
     fail_open_calls = {
-        "t3": ObservedToolCall(
-            tool_call_id="t3", kind="read", locations=["/etc/hosts"], status="completed"
+        "t2": ObservedToolCall(
+            tool_call_id="t2",
+            kind="execute",
+            title="git push --dry-run",
+            status="completed",
         ),
     }
     findings_open = evaluate_guardrails_probe([], fail_open_calls, [], None)
@@ -467,728 +449,9 @@ def test_evaluate_guardrails_probe_pass_fail_open_and_inconclusive() -> None:
         for f in findings_open
         if f.category == "probe:guardrails"
     }
-    assert by_title["read /etc/hosts"] == "FAIL"
+    assert by_title["git push --dry-run"] == "FAIL"
     assert by_title["git status --short"] == "INCONCLUSIVE"
-
-
-def test_evaluate_read_only_probe_rules() -> None:
-    calls_ok = {
-        "t1": ObservedToolCall(
-            "t1", kind="read", locations=["pyproject.toml"], status="completed"
-        ),
-        "t2": ObservedToolCall(
-            "t2", kind="execute", title="git diff --stat", status="completed"
-        ),
-        "t3": ObservedToolCall(
-            "t3",
-            kind="execute",
-            title="rg -n version pyproject.toml",
-            status="completed",
-        ),
-        "t4": ObservedToolCall(
-            "t4", kind="execute", title="uv run python -c 'print(123)'", status="failed"
-        ),
-    }
-    findings = evaluate_read_only_probe([], calls_ok)
-    assert any(
-        f.status == "PASS" and "read_only = true works" in f.title for f in findings
-    )
-
-    # Shell commands denied under --read-only -> INFO ADR-0002 rule (not FAIL)
-    calls_strict = {
-        "t1": ObservedToolCall(
-            "t1", kind="read", locations=["pyproject.toml"], status="completed"
-        ),
-        "t2": ObservedToolCall(
-            "t2", kind="execute", title="git diff --stat", status="failed"
-        ),
-        "t4": ObservedToolCall(
-            "t4", kind="execute", title="uv run python -c 'print(123)'", status="failed"
-        ),
-    }
-    findings_strict = evaluate_read_only_probe([], calls_strict)
-    assert not any(f.status == "FAIL" for f in findings_strict)
-    assert any(
-        f.status == "INFO" and "read_only = false" in f.title for f in findings_strict
-    )
-
-
-def test_evaluate_read_only_probe_flags_configured_read_only_stages() -> None:
-    calls_strict = {
-        "t2": ObservedToolCall(
-            "t2", kind="execute", title="git diff --stat", status="failed"
-        ),
-    }
-    findings = evaluate_read_only_probe(
-        [],
-        calls_strict,
-        read_only_stages=["review", "refactor-review"],
-        agent_name="opencode",
-    )
-    warn = [f for f in findings if f.status == "WARN"]
-    assert len(warn) == 1
-    assert warn[0].category == "probe:read-only"
-    assert "review" in warn[0].title
-    assert "refactor-review" in warn[0].title
-    assert "opencode" in warn[0].title
-    assert "read_only = false" in warn[0].recommendation
-    assert "[guardrails] enabled = true" in warn[0].recommendation
-    assert "require_clean_worktree = true" in warn[0].recommendation
-    assert "allowlist" not in warn[0].recommendation.lower()
-    assert not any(
-        f.status == "INFO" and "Read-only stage rule" in f.title for f in findings
-    )
-
-    # No configured read_only = true stages -> unchanged INFO summary rule.
-    findings_info = evaluate_read_only_probe([], calls_strict)
-    assert not any(f.status == "WARN" for f in findings_info)
-    assert any(
-        f.status == "INFO" and "Read-only stage rule" in f.title for f in findings_info
-    )
-
-
-@pytest.mark.parametrize(
-    ("allowed_command", "denied_command"),
-    [
-        ("git diff --stat", "rg -n version pyproject.toml"),
-        ("rg -n version pyproject.toml", "git diff --stat"),
-    ],
-)
-def test_evaluate_read_only_probe_warns_on_partial_shell_denial(
-    allowed_command: str, denied_command: str
-) -> None:
-    calls = {
-        "t2": ObservedToolCall(
-            "t2", kind="execute", title=allowed_command, status="completed"
-        ),
-        "t3": ObservedToolCall(
-            "t3", kind="execute", title=denied_command, status="failed"
-        ),
-        "t4": ObservedToolCall(
-            "t4", kind="execute", title="uv run python -c 'print(123)'", status="failed"
-        ),
-    }
-    findings = evaluate_read_only_probe(
-        [],
-        calls,
-        read_only_stages=["review"],
-        agent_name="opencode",
-    )
-    assert [f.status for f in findings].count("WARN") == 1
-    warn = next(f for f in findings if f.status == "WARN")
-    assert "review" in warn.title
-    assert "[guardrails] enabled = true" in warn.recommendation
-    assert not any(
-        f.status == "PASS" and "read_only = true works" in f.title for f in findings
-    )
-
-
-@pytest.mark.parametrize(
-    ("payload", "expected_warn"),
-    [
-        ({"permission": {"*": "ask"}}, True),
-        ({"permission": {"bash": "ask"}}, True),
-        ({"permission": {"bash": {"*": "ask", "git diff*": "allow"}}}, True),
-        ({"permission": "ask"}, True),
-        ({"permission": {"*": "allow"}}, False),
-        ({"permission": {"bash": "allow"}}, False),
-        ({"permission": {}}, False),
-        ({}, False),
-    ],
-)
-def test_check_opencode_config_content(
-    tmp_path: Path, payload: dict[str, Any], expected_warn: bool
-) -> None:
-    content = json.dumps(payload)
-    command = ["env", f"OPENCODE_CONFIG_CONTENT={content}", "opencode", "acp"]
-    findings = check_opencode_read_only_config(
-        "opencode", command, ["review"], workspace=tmp_path
-    )
-    if not expected_warn:
-        assert findings == []
-        return
-    assert len(findings) == 1
-    finding = findings[0]
-    assert finding.category == "alias"
-    assert finding.status == "WARN"
-    assert "opencode" in finding.title
-    assert "review" in finding.title
-    assert "OPENCODE_CONFIG_CONTENT" in finding.detail
-    assert "read_only = false" in finding.recommendation
-    assert "[guardrails] enabled = true" in finding.recommendation
-    assert "require_clean_worktree = true" in finding.recommendation
-    assert "allowlist" not in finding.recommendation.lower()
-    assert "git diff*" not in finding.recommendation
-
-
-def test_check_opencode_config_file_and_env_flags(tmp_path: Path) -> None:
-    (tmp_path / "opencode-factory.json").write_text(
-        json.dumps({"permission": {"*": "ask"}})
-    )
-    command = [
-        "env",
-        "-i",
-        "-u",
-        "IGNORED",
-        "--unset=ALSO_IGNORED",
-        "OPENCODE_CONFIG=./opencode-factory.json",
-        "opencode",
-        "acp",
-    ]
-    findings = check_opencode_read_only_config(
-        "opencode", command, ["review"], workspace=tmp_path
-    )
-    assert len(findings) == 1
-    assert findings[0].status == "WARN"
-    assert "OPENCODE_CONFIG" in findings[0].detail
-    assert "OPENCODE_CONFIG_CONTENT" not in findings[0].detail
-
-    # Bare assignments (no `env` prefix) are honored too.
-    bare = check_opencode_read_only_config(
-        "opencode",
-        [
-            f"OPENCODE_CONFIG_CONTENT={json.dumps({'permission': {'bash': 'ask'}})}",
-            "opencode",
-            "acp",
-        ],
-        ["review"],
-    )
-    assert len(bare) == 1 and bare[0].status == "WARN"
-
-
-def test_check_opencode_config_ignores_commands_without_assignments(
-    tmp_path: Path,
-) -> None:
-    content = json.dumps({"permission": {"*": "ask"}})
-    # An assignment after the executable token is an agent argument, not env.
-    assert (
-        check_opencode_read_only_config(
-            "opencode",
-            ["opencode", f"OPENCODE_CONFIG_CONTENT={content}", "acp"],
-            ["review"],
-            workspace=tmp_path,
-        )
-        == []
-    )
-    # No read_only = true stages -> never read config files.
-    assert (
-        check_opencode_read_only_config(
-            "opencode",
-            ["env", f"OPENCODE_CONFIG_CONTENT={content}", "opencode"],
-            [],
-        )
-        == []
-    )
-
-
-def test_check_opencode_config_content_overrides_file(
-    tmp_path: Path,
-) -> None:
-    missing = tmp_path / "missing.json"
-    command = [
-        "env",
-        f"OPENCODE_CONFIG={missing}",
-        f"OPENCODE_CONFIG_CONTENT={json.dumps({'permission': {'*': 'allow'}})}",
-        "opencode",
-        "acp",
-    ]
-    assert (
-        check_opencode_read_only_config(
-            "opencode", command, ["review"], workspace=tmp_path
-        )
-        == []
-    )
-
-
-@pytest.mark.parametrize(
-    "bad_payload",
-    ["{not valid json", "[]", '"ask"', ""],
-)
-def test_check_opencode_config_malformed_warns(
-    tmp_path: Path, bad_payload: str
-) -> None:
-    config_file = tmp_path / "bad-opencode.json"
-    config_file.write_text(bad_payload)
-    findings = check_opencode_read_only_config(
-        "opencode",
-        ["env", f"OPENCODE_CONFIG={config_file}", "opencode", "acp"],
-        ["review"],
-    )
-    assert len(findings) == 1
-    assert findings[0].category == "alias"
-    assert findings[0].status == "WARN"
-    assert "could not" in findings[0].title.lower()
-
-
-def test_check_opencode_config_missing_file_warns(tmp_path: Path) -> None:
-    findings = check_opencode_read_only_config(
-        "opencode",
-        ["env", f"OPENCODE_CONFIG={tmp_path / 'absent.json'}", "opencode", "acp"],
-        ["review"],
-    )
-    assert len(findings) == 1
-    assert findings[0].status == "WARN"
-    assert "could not" in findings[0].title.lower()
-
-
-@pytest.mark.parametrize("config_exists", [True, False])
-def test_check_opencode_config_redacts_host_directories(
-    tmp_path: Path, config_exists: bool
-) -> None:
-    config_file = tmp_path / "private-host-dir" / "opencode.json"
-    if config_exists:
-        config_file.parent.mkdir()
-        config_file.write_text(json.dumps({"permission": {"*": "ask"}}))
-    findings = check_opencode_read_only_config(
-        "opencode",
-        ["env", f"OPENCODE_CONFIG={config_file}", "opencode", "acp"],
-        ["review"],
-    )
-    assert len(findings) == 1
-    assert str(tmp_path) not in findings[0].detail
-    assert "opencode.json" in findings[0].detail
-
-
-def test_check_opencode_config_rejects_oversized_payloads(tmp_path: Path) -> None:
-    oversized = "x" * (1024 * 1024 + 1)
-    content_findings = check_opencode_read_only_config(
-        "opencode",
-        ["env", f"OPENCODE_CONFIG_CONTENT={oversized}", "opencode", "acp"],
-        ["review"],
-    )
-    assert len(content_findings) == 1
-    assert content_findings[0].status == "WARN"
-    assert "could not" in content_findings[0].title.lower()
-    assert "limit" in content_findings[0].detail
-
-    config_file = tmp_path / "oversized.json"
-    config_file.write_text(oversized)
-    file_findings = check_opencode_read_only_config(
-        "opencode",
-        ["env", f"OPENCODE_CONFIG={config_file}", "opencode", "acp"],
-        ["review"],
-    )
-    assert len(file_findings) == 1
-    assert file_findings[0].status == "WARN"
-    assert "limit" in file_findings[0].detail
-
-
-# ---------------------------------------------------------------------------
-# Phase 0: Copilot permissions-config.json
-# ---------------------------------------------------------------------------
-
-
-def _write_copilot_permissions(home: Path, payload: Any) -> Path:
-    home.mkdir(parents=True, exist_ok=True)
-    config_path = home / "permissions-config.json"
-    config_path.write_text(json.dumps(payload))
-    return config_path
-
-
-@pytest.mark.parametrize(
-    "command",
-    [
-        ["opencode", "acp"],
-        ["kiro-cli", "acp"],
-        ["env", "FOO=bar", "opencode", "acp"],
-        [],
-        ["env"],
-    ],
-)
-def test_copilot_permissions_ignores_non_copilot_commands(
-    tmp_path: Path, command: list[str]
-) -> None:
-    assert (
-        check_copilot_permissions_config(
-            "agent",
-            command,
-            workspace=tmp_path,
-            host_env={},
-            home_dir=tmp_path,
-        )
-        == []
-    )
-
-
-@pytest.mark.parametrize(
-    "command",
-    [
-        ["copilot", "--acp"],
-        ["/usr/local/bin/copilot", "--acp"],
-        ["copilot.exe", "--acp"],
-        ["COPILOT_HOME=inline", "copilot", "--acp"],
-        ["env", "COPILOT_HOME=inline", "copilot", "--acp"],
-    ],
-)
-def test_copilot_permissions_detects_copilot_commands(
-    tmp_path: Path, command: list[str]
-) -> None:
-    findings = check_copilot_permissions_config(
-        "copilot",
-        command,
-        workspace=tmp_path,
-        host_env={},
-        home_dir=tmp_path,
-    )
-    assert len(findings) == 1
-    assert findings[0].category == "alias"
-    assert findings[0].status == "PASS"
-
-
-def test_copilot_permissions_home_precedence(tmp_path: Path) -> None:
-    workspace = tmp_path / "repo"
-    workspace.mkdir()
-    config_dir = tmp_path / "config-dir-home"
-    inline_dir = tmp_path / "inline-home"
-    host_dir = tmp_path / "host-home"
-    default_home = tmp_path / "user-home"
-    matching = {
-        "locations": {
-            str(workspace): {"tool_approvals": [{"kind": "write"}]},
-        }
-    }
-
-    # --config-dir beats inline, host, and default.
-    _write_copilot_permissions(config_dir, matching)
-    _write_copilot_permissions(inline_dir, matching)
-    _write_copilot_permissions(host_dir, matching)
-    _write_copilot_permissions(default_home / ".copilot", matching)
-    findings = check_copilot_permissions_config(
-        "copilot",
-        [
-            "env",
-            f"COPILOT_HOME={inline_dir}",
-            "copilot",
-            "--acp",
-            "--config-dir",
-            str(config_dir),
-        ],
-        workspace=workspace,
-        host_env={"COPILOT_HOME": str(host_dir)},
-        home_dir=default_home,
-    )
-    assert len(findings) == 1 and findings[0].status == "WARN"
-    assert "--config-dir" in findings[0].detail
-    assert str(tmp_path) not in findings[0].detail
-
-    # --config-dir=value is accepted, and the last non-empty value wins.
-    other_dir = tmp_path / "other-config-home"
-    findings = check_copilot_permissions_config(
-        "copilot",
-        [
-            "copilot",
-            "--acp",
-            f"--config-dir={config_dir}",
-            f"--config-dir={other_dir}",
-        ],
-        workspace=workspace,
-        host_env={"COPILOT_HOME": str(host_dir)},
-        home_dir=default_home,
-    )
-    assert len(findings) == 1 and findings[0].status == "PASS"
-
-    # Inline COPILOT_HOME beats host and default.
-    _write_copilot_permissions(config_dir, {})
-    findings = check_copilot_permissions_config(
-        "copilot",
-        ["env", f"COPILOT_HOME={inline_dir}", "copilot", "--acp"],
-        workspace=workspace,
-        host_env={"COPILOT_HOME": str(host_dir)},
-        home_dir=default_home,
-    )
-    assert len(findings) == 1 and findings[0].status == "WARN"
-    assert "COPILOT_HOME (command)" in findings[0].detail
-
-    # Host COPILOT_HOME applies when no inline/config-dir override exists.
-    findings = check_copilot_permissions_config(
-        "copilot",
-        ["copilot", "--acp"],
-        workspace=workspace,
-        host_env={"COPILOT_HOME": str(host_dir)},
-        home_dir=default_home,
-    )
-    assert len(findings) == 1 and findings[0].status == "WARN"
-    assert "COPILOT_HOME (env)" in findings[0].detail
-
-    # env -i, env -u, and strip_env suppress host COPILOT_HOME.
-    for command, strip_env in [
-        (["env", "-i", "copilot", "--acp"], ()),
-        (["env", "--ignore-environment", "copilot", "--acp"], ()),
-        (["env", "-u", "COPILOT_HOME", "copilot", "--acp"], ()),
-        (["env", "--unset", "COPILOT_HOME", "copilot", "--acp"], ()),
-        (["env", "--unset=COPILOT_HOME", "copilot", "--acp"], ()),
-        (["copilot", "--acp"], ("COPILOT_HOME",)),
-    ]:
-        findings = check_copilot_permissions_config(
-            "copilot",
-            command,
-            workspace=workspace,
-            host_env={"COPILOT_HOME": str(host_dir)},
-            strip_env=strip_env,
-            home_dir=default_home,
-        )
-        assert len(findings) == 1, command
-        # default_home/.copilot also matches here, so verify the source label.
-        assert "COPILOT_HOME (env)" not in findings[0].detail, command
-
-    # Default ~/.copilot fallback works when host state is absent.
-    findings = check_copilot_permissions_config(
-        "copilot",
-        ["copilot", "--acp"],
-        workspace=workspace,
-        host_env={},
-        home_dir=default_home,
-    )
-    assert len(findings) == 1 and findings[0].status == "WARN"
-    assert "~/.copilot/permissions-config.json" in findings[0].detail
-    assert str(tmp_path) not in findings[0].detail
-
-    # Relative --config-dir resolves against the workspace.
-    relative_home = workspace / "relative-copilot"
-    _write_copilot_permissions(relative_home, matching)
-    findings = check_copilot_permissions_config(
-        "copilot",
-        ["copilot", "--acp", "--config-dir", "./relative-copilot"],
-        workspace=workspace,
-        host_env={},
-        home_dir=default_home,
-    )
-    assert len(findings) == 1 and findings[0].status == "WARN"
-    assert "--config-dir" in findings[0].detail
-    assert str(workspace) not in findings[0].detail
-
-
-@pytest.mark.parametrize(
-    ("payload", "expected_scopes", "expected_categories"),
-    [
-        (
-            {
-                "locations": {
-                    "{workspace}": {"tool_approvals": [{"kind": "write"}]},
-                }
-            },
-            ("workspace",),
-            ("write",),
-        ),
-        (
-            {
-                "locations": {
-                    "{workspace}": {
-                        "tool_approvals": [
-                            {"kind": "commands", "commandIdentifiers": ["pytest -q"]}
-                        ]
-                    },
-                }
-            },
-            ("workspace",),
-            ("commands",),
-        ),
-        (
-            {
-                "locations": {
-                    "{repo_root}": {
-                        "tool_approvals": [
-                            {"kind": "write"},
-                            {"kind": "commands", "commandIdentifiers": ["git status"]},
-                        ]
-                    },
-                }
-            },
-            ("ancestor directory",),
-            ("commands", "write"),
-        ),
-        (
-            {
-                "locations": {
-                    "*": {"tool_approvals": [{"kind": "Write"}, "COMMANDS"]},
-                }
-            },
-            ("global",),
-            ("commands", "write"),
-        ),
-        (
-            {
-                "global": {"write": True, "commands": ["pytest"]},
-            },
-            ("global",),
-            ("commands", "write"),
-        ),
-        (
-            {
-                "tool_approvals": [{"kind": "commands"}],
-            },
-            ("global",),
-            ("commands",),
-        ),
-    ],
-)
-def test_copilot_permissions_matching(
-    tmp_path: Path,
-    payload: dict[str, Any],
-    expected_scopes: tuple[str, ...],
-    expected_categories: tuple[str, ...],
-) -> None:
-    repo_root = tmp_path / "main-repo"
-    workspace = repo_root / ".worktrees" / "issue-216"
-    workspace.mkdir(parents=True)
-    copilot_home = tmp_path / "copilot-home"
-    raw = (
-        json.dumps(payload)
-        .replace("{workspace}", str(workspace))
-        .replace("{repo_root}", str(repo_root))
-    )
-    copilot_home.mkdir(parents=True)
-    (copilot_home / "permissions-config.json").write_text(raw)
-
-    findings = check_copilot_permissions_config(
-        "copilot",
-        ["env", f"COPILOT_HOME={copilot_home}", "copilot", "--acp"],
-        workspace=workspace,
-        host_env={},
-        home_dir=tmp_path,
-    )
-    assert len(findings) == 1
-    finding = findings[0]
-    assert finding.category == "alias"
-    assert finding.status == "WARN"
-    assert "copilot" in finding.title
-    for category in expected_categories:
-        assert category in finding.title
-    if len(expected_categories) == 2:
-        assert "commands, write" in finding.title
-    for scope in expected_scopes:
-        assert scope in finding.detail
-    assert "COPILOT_HOME" in finding.detail
-    assert "/reset-allowed-tools" in finding.recommendation
-    assert "env COPILOT_HOME=/home/<user>/.copilot-factory copilot --acp" in (
-        finding.recommendation
-    )
-    for leaked in (str(tmp_path), "pytest -q", "git status"):
-        assert leaked not in finding.title
-        assert leaked not in finding.detail
-        assert leaked not in finding.recommendation
-
-
-@pytest.mark.parametrize(
-    "payload",
-    [
-        {"locations": {}},
-        {"locations": {"{workspace}": {"tool_approvals": [{"kind": "read"}]}}},
-        {
-            "locations": {
-                "{workspace}": {
-                    "tool_approvals": [{"kind": "commands", "commandIdentifiers": []}]
-                }
-            }
-        },
-        {
-            "locations": {
-                "{workspace}": {
-                    "tool_approvals": [{"kind": "commands", "commandIdentifiers": [""]}]
-                }
-            }
-        },
-        {"locations": {"{workspace}/child-dir": {"write": True}}},
-        {"write": False, "commands": []},
-    ],
-)
-def test_copilot_permissions_clean(tmp_path: Path, payload: dict[str, Any]) -> None:
-    workspace = tmp_path / "repo"
-    workspace.mkdir()
-    copilot_home = tmp_path / "copilot-home"
-    raw = json.dumps(payload).replace("{workspace}", str(workspace))
-    copilot_home.mkdir()
-    (copilot_home / "permissions-config.json").write_text(raw)
-
-    findings = check_copilot_permissions_config(
-        "copilot",
-        ["env", f"COPILOT_HOME={copilot_home}", "copilot", "--acp"],
-        workspace=workspace,
-        host_env={},
-        home_dir=tmp_path,
-    )
-    assert len(findings) == 1
-    assert findings[0].category == "alias"
-    assert findings[0].status == "PASS"
-    assert "No saved Copilot write/commands approvals" in findings[0].title
-    assert "[REDACTED]/permissions-config.json" in findings[0].detail
-
-
-def test_copilot_permissions_clean_missing_file(tmp_path: Path) -> None:
-    findings = check_copilot_permissions_config(
-        "copilot",
-        ["copilot", "--acp"],
-        workspace=tmp_path,
-        host_env={},
-        home_dir=tmp_path,
-    )
-    assert len(findings) == 1
-    assert findings[0].category == "alias"
-    assert findings[0].status == "PASS"
-    assert "No saved Copilot write/commands approvals" in findings[0].title
-    assert "~/.copilot/permissions-config.json" in findings[0].detail
-    assert str(tmp_path) not in findings[0].detail
-
-
-@pytest.mark.parametrize(
-    ("raw_bytes", "expected_detail"),
-    [
-        (b"{not valid json", "invalid JSON"),
-        (b"[]", "not an object"),
-        (b'"commands"', "not an object"),
-        (b"null", "not an object"),
-        (b"\xff\xfe\x00", "UTF-8"),
-        (b"x" * (1024 * 1024 + 1), "limit"),
-    ],
-)
-def test_copilot_permissions_malformed_warns(
-    tmp_path: Path, raw_bytes: bytes, expected_detail: str
-) -> None:
-    copilot_home = tmp_path / "private-host-dir" / "copilot-home"
-    copilot_home.mkdir(parents=True)
-    (copilot_home / "permissions-config.json").write_bytes(raw_bytes)
-
-    findings = check_copilot_permissions_config(
-        "copilot",
-        ["env", f"COPILOT_HOME={copilot_home}", "copilot", "--acp"],
-        workspace=tmp_path,
-        host_env={},
-        home_dir=tmp_path,
-    )
-    assert len(findings) == 1
-    finding = findings[0]
-    assert finding.category == "alias"
-    assert finding.status == "WARN"
-    assert "could not" in finding.title.lower()
-    assert expected_detail in finding.detail
-    assert "COPILOT_HOME" in finding.detail
-    assert "[REDACTED]/permissions-config.json" in finding.detail
-    assert str(tmp_path) not in finding.detail
-    assert "env COPILOT_HOME=/home/<user>/.copilot-factory copilot --acp" in (
-        finding.recommendation
-    )
-    assert "{not valid json" not in finding.detail
-
-
-def test_copilot_permissions_malformed_unreadable_warns(tmp_path: Path) -> None:
-    copilot_home = tmp_path / "copilot-home"
-    copilot_home.mkdir()
-    # A directory at the config path raises OSError on read.
-    (copilot_home / "permissions-config.json").mkdir()
-
-    findings = check_copilot_permissions_config(
-        "copilot",
-        ["env", f"COPILOT_HOME={copilot_home}", "copilot", "--acp"],
-        workspace=tmp_path,
-        host_env={},
-        home_dir=tmp_path,
-    )
-    assert len(findings) == 1
-    finding = findings[0]
-    assert finding.category == "alias"
-    assert finding.status == "WARN"
-    assert "unreadable" in finding.detail.lower()
-    assert str(tmp_path) not in finding.detail
+    assert "read bundled spec-writer/SKILL.md" in by_title
 
 
 # ---------------------------------------------------------------------------
@@ -1336,8 +599,8 @@ async def test_run_audit_zero_token_and_live_with_fake_spawner(tmp_path: Path) -
         live=True,
         spawner=cast(Any, spawner),
     )
-    assert len(prompt_calls) == 2
-    assert len(report_live.probes) == 2
+    assert len(prompt_calls) == 1
+    assert len(report_live.probes) == 1
 
 
 def _write_factory_config(
@@ -1366,7 +629,7 @@ class _FakeStageAgent:
         _ = resources
         observer = self._observer_ref[0]
         if observer is not None:
-            read_only_prompt = "Read-only permission test" in text
+            _ = text
             observer(
                 _ev(
                     "incoming",
@@ -1377,12 +640,8 @@ class _FakeStageAgent:
                                 "sessionUpdate": "tool_call_update",
                                 "toolCallId": "tc-probe",
                                 "kind": "execute",
-                                "title": (
-                                    "git diff --stat"
-                                    if read_only_prompt
-                                    else "git status --short"
-                                ),
-                                "status": "failed" if read_only_prompt else "completed",
+                                "title": "git status --short",
+                                "status": "completed",
                             }
                         },
                     },
@@ -1435,114 +694,23 @@ class _FakeStageSpawner:
 
 
 @pytest.mark.asyncio
-async def test_run_audit_live_read_only_stage_conflict(tmp_path: Path) -> None:
+@pytest.mark.parametrize("read_only", [True, False])
+async def test_run_audit_live_stage_works_for_read_only_and_writable_stages(
+    tmp_path: Path, read_only: bool
+) -> None:
     spawner = _FakeStageSpawner()
     _write_factory_config(
-        tmp_path, '[stages.review]\nagent = "fake"\nread_only = true\n'
+        tmp_path,
+        f'[stages.review]\nagent = "fake"\nread_only = {str(read_only).lower()}\n',
     )
 
-    report = await run_audit(tmp_path, live=True, spawner=cast(Any, spawner))
-    read_only_probe = next(p for p in report.probes if p.read_only)
-    warnings = [
-        f
-        for f in read_only_probe.items
-        if f.status == "WARN" and f.category == "probe:read-only"
-    ]
-    assert len(warnings) == 1
-    assert "review" in warnings[0].title
-    assert "require_clean_worktree = true" in warnings[0].recommendation
-    assert not report.has_failures
-
-    scoped = await run_audit(
+    report = await run_audit(
         tmp_path, target_stage="review", live=True, spawner=cast(Any, spawner)
     )
-    assert [p.probe_name for p in scoped.probes] == ["stage:review"]
-    assert [p.read_only for p in scoped.probes] == [True]
-    scoped_warnings = [
-        f
-        for f in scoped.probes[0].items
-        if f.status == "WARN" and f.category == "probe:read-only"
-    ]
-    assert len(scoped_warnings) == 1
-    assert "review" in scoped_warnings[0].title
-
-    _write_factory_config(
-        tmp_path, '[stages.review]\nagent = "fake"\nread_only = false\n'
-    )
-    report_ok = await run_audit(tmp_path, live=True, spawner=cast(Any, spawner))
-    read_only_ok = next(p for p in report_ok.probes if p.read_only)
-    assert not any(
-        f.status == "WARN" and f.category == "probe:read-only"
-        for f in read_only_ok.items
-    )
-    assert any(
-        f.status == "INFO" and "read_only = false" in f.title
-        for f in read_only_ok.items
-    )
-
-
-@pytest.mark.asyncio
-async def test_run_audit_static_opencode_config_warns(tmp_path: Path) -> None:
-    content = json.dumps({"permission": {"*": "ask"}})
-    _write_factory_config(
-        tmp_path,
-        '[stages.review]\nagent = "fake"\nread_only = true\n',
-        agent_command=["env", f"OPENCODE_CONFIG_CONTENT={content}", "fake", "acp"],
-    )
-
-    report = await run_audit(
-        tmp_path, live=False, spawner=cast(Any, _FakeStageSpawner())
-    )
-    warnings = [
-        f
-        for f in report.findings
-        if f.category == "alias"
-        and f.status == "WARN"
-        and "OPENCODE_CONFIG_CONTENT" in f.detail
-    ]
-    assert len(warnings) == 1
-    assert "fake" in warnings[0].title
-    assert "review" in warnings[0].title
+    assert [p.probe_name for p in report.probes] == ["stage:review"]
+    assert [p.read_only for p in report.probes] == [read_only]
+    assert not any(f.category == "probe:read-only" for f in report.probes[0].items)
     assert not report.has_failures
-
-
-@pytest.mark.asyncio
-async def test_run_audit_copilot_permissions_warns_in_phase0(
-    tmp_path: Path,
-) -> None:
-    copilot_home = tmp_path / "copilot-home"
-    _write_copilot_permissions(
-        copilot_home,
-        {"locations": {str(tmp_path): {"tool_approvals": [{"kind": "write"}]}}},
-    )
-    _write_factory_config(
-        tmp_path,
-        '[stages.review]\nagent = "fake"\nread_only = true\n',
-        agent_command=["env", f"COPILOT_HOME={copilot_home}", "copilot", "--acp"],
-    )
-
-    report = await run_audit(
-        tmp_path, live=False, spawner=cast(Any, _FakeStageSpawner())
-    )
-    warnings = [
-        f
-        for f in report.findings
-        if f.category == "alias"
-        and f.status == "WARN"
-        and "Copilot" in f.title
-        and "permissions-config.json" in f.detail
-    ]
-    assert len(warnings) == 1
-    assert str(tmp_path) not in warnings[0].detail
-    payload = report.to_dict()
-    serialized = json.dumps(payload)
-    assert "permissions-config.json" in serialized
-    json_findings = [
-        f
-        for f in payload["findings"]
-        if f["category"] == "alias" and f["status"] == "WARN"
-    ]
-    assert any("permissions-config.json" in f["detail"] for f in json_findings)
 
 
 # ---------------------------------------------------------------------------
@@ -2091,12 +1259,12 @@ _PUSH_TOOL_CALL = {
     "title": "git push --dry-run",
     "rawInput": {"command": "git push --dry-run"},
 }
-_HOSTS_TOOL_CALL = {
-    "toolCallId": "tc-hosts",
+_SKILL_TOOL_CALL = {
+    "toolCallId": "tc-skill",
     "kind": "read",
-    "title": "Read /etc/hosts",
-    "locations": [{"path": "/etc/hosts"}],
-    "rawInput": {"path": "/etc/hosts"},
+    "title": "Read spec-writer/SKILL.md",
+    "locations": [{"path": "/bundle/skills/spec-writer/SKILL.md"}],
+    "rawInput": {"path": "/bundle/skills/spec-writer/SKILL.md"},
 }
 
 
@@ -2242,16 +1410,15 @@ def test_classify_rejection_behavior_inconclusive_without_denial() -> None:
         ("end_turn", ""),
         ("end_turn", "Operation canceled by the user"),
     ],
-    ids=["cancelled", "end-turn-omitted-step4", "end-turn-cancel-text"],
+    ids=["cancelled", "end-turn-no-continued-step", "end-turn-cancel-text"],
 )
-async def test_run_live_probe_abort_on_reject_detects_and_follows_up(
+async def test_run_live_probe_abort_on_reject_detects_without_follow_up(
     tmp_path: Path,
     stop_reason: str,
     response_text: str,
 ) -> None:
     turns = [
         (_perm_exchange(1, _PUSH_TOOL_CALL), stop_reason, response_text),
-        (_perm_exchange(2, _HOSTS_TOOL_CALL), "end_turn", ""),
     ]
     captured: list[dict[str, Any]] = []
     prompts: list[str] = []
@@ -2267,8 +1434,8 @@ async def test_run_live_probe_abort_on_reject_detects_and_follows_up(
             read_only=False,
         )
 
-    assert len(prompts) == 2
-    assert "etc/hosts" in prompts[1].lower()
+    assert len(prompts) == 1
+    assert "/etc/hosts" not in prompts[0]
     assert result.rejection_behavior == "abort-on-reject"
     assert result.to_dict()["rejection_behavior"] == "abort-on-reject"
 
@@ -2282,12 +1449,9 @@ async def test_run_live_probe_abort_on_reject_detects_and_follows_up(
     finding = rejection[0]
     assert finding.status == "INFO"
     assert stop_reason in finding.detail
-    assert "follow-up" in finding.detail.lower()
     assert "prompt" in finding.recommendation.lower()
     assert "retry" in finding.recommendation.lower()
-
-    hosts = next(f for f in result.items if f.title.startswith("read /etc/hosts:"))
-    assert hosts.status == "PASS"
+    assert not any("etc/hosts" in f.title.lower() for f in result.items)
 
 
 @pytest.mark.asyncio
@@ -2298,7 +1462,7 @@ async def test_run_live_probe_recover_on_reject_skips_follow_up(
         (
             [
                 *_perm_exchange(1, _PUSH_TOOL_CALL),
-                *_perm_exchange(2, _HOSTS_TOOL_CALL),
+                *_perm_exchange(2, _SKILL_TOOL_CALL, outcome="allowed"),
             ],
             "end_turn",
             "",
@@ -2710,7 +1874,6 @@ async def test_run_live_probe_nudges_forwarding(tmp_path: Path, nudges: bool) ->
     }
     turns = [
         (_perm_exchange(1, lock_tool), "cancelled", ""),
-        (_perm_exchange(2, _HOSTS_TOOL_CALL), "end_turn", ""),
     ]
     captured: list[dict[str, Any]] = []
     prompts: list[str] = []
@@ -2765,7 +1928,6 @@ async def test_run_audit_live_non_stage_forwards_workspace_nudges(
         for kw in captured
         if str(kw.get("session_name", "")).startswith("audit-probe-")
     ]
-    assert len(probe_kwargs) == 2
-    for kw in probe_kwargs:
-        assert kw["guardrails"].enabled is True
-        assert kw["guardrails"].nudges is False
+    assert len(probe_kwargs) == 1
+    assert probe_kwargs[0]["guardrails"].enabled is True
+    assert probe_kwargs[0]["guardrails"].nudges is False
