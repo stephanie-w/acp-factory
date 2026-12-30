@@ -155,7 +155,7 @@ stateDiagram-v2
 3. **Bundled Core, Layered `resource_dirs`, & `apm` Auto-Discovery**:
    - Core orchestration personas, stage prompts, and skills/validators (`issue-triage`, `spec-writer`, `tdd-builder`, `code-reviewer`, `security-auditor`, `retro`) are bundled inside `acp_factory/resources/` as the lowest-precedence fallback.
    - Additional catalogs (e.g., org policy auditors or custom overrides) can be layered via `resource_dirs = [...]` (or legacy `resources_dir`), `FACTORY_RESOURCES_DIRS` / `FACTORY_RESOURCES_DIR`, or `.factory/`.
-   - Target workspaces bring their own `apm.yml` + `apm.lock.yaml` and run `apm install --frozen` in `pre` / `setup`. When `discover_apm_resources = true` (the default), `acp-factory` auto-discovers deployed domain skills and `*.instructions.md` files from `apm.lock.yaml` (`deployed_files`) and standard directories (`.agents/skills/`, `.apm/skills/`, `.github/instructions/`, `apm_modules/`)—injecting them lazily under `# Available Workspace Skills` and `# Domain & Policy Instructions` with YAML frontmatter summaries.
+   - **Explicit vs. auto-discovered resources**: Explicitly configured `skills` and `instructions` are **inlined directly** into the Turn 1 prompt (frontmatter stripped, up to `16,384` chars per file, falling back to an attached ACP resource link above the cap) under `# Active Skills` and `# Domain & Policy Instructions`, so every agent receives them even without `additionalDirectories` or an extra file-read call. Target workspaces can also bring their own `apm.yml` + `apm.lock.yaml` and run `apm install --frozen` in `pre` / `setup`: when `discover_apm_resources = true` (the default), `acp-factory` auto-discovers deployed domain skills and `*.instructions.md` files from `apm.lock.yaml` (`deployed_files`) and standard directories (`.agents/skills/`, `.apm/skills/`, `.github/instructions/`, `apm_modules/`)—injecting those lazily as path-only references with YAML frontmatter summaries (`applyTo` / `description`) so they are only read when relevant.
 
 ### B. Stage Configuration Reference
 
@@ -170,7 +170,8 @@ Each `[stages.<name>]` section accepts the following stage-specific overrides:
 | `thought_level` | string | inherited | ACP reasoning/thinking level applied via `session/set_config_option`. Values are agent-defined (e.g. `low`, `medium`, `high`). Inherits `[agent].thought_level`; ignored with a warning when the agent does not advertise a `thought_level` option. |
 | `read_only` | bool | inherited | Enforce read-only mode. |
 | `persona` | string | inherited | Persona Markdown path or inline text. |
-| `skills` | list | inherited | Skill paths or APM skill names. |
+| `skills` | list | inherited | Skill paths or APM skill names (inlined on Turn 1 up to 16,384 chars each). |
+| `instructions` | list | inherited | Explicit domain/policy Markdown paths (inlined on Turn 1 up to 16,384 chars each; works even without `additionalDirectories`). |
 | `prompt` | string | inherited | Stage prompt Markdown path or inline text. |
 | `pre` | list | inherited | Pre-stage setup commands. |
 | `context_commands` | list of string or table | `[]` | Optional shell commands (plain strings or `[[stages.<name>.context_commands]]` with `cmd`/`command`, optional `name`, `description`, `max_chars` ≥ 1 capping a single command's injected output body, and `timeout` ≥ 1 overriding the 30s per-command timeout) run before Turn 1 (30s timeout each by default, best-effort, strictly capped to 16,000 chars total; budget exhaustion logs a `WARNING` naming skipped commands) whose stdout is injected as `# Pre-Injected Repository Context` in unbranched, `prime`, and non-forked branch prompts (`FACTORY_BASE_BRANCH` and `FACTORY_BASE_REF` are exposed). |

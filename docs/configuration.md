@@ -101,7 +101,10 @@ base_branch = "develop"
 # Optional external AI resource catalogs (layered before bundled defaults).
 # resource_dirs = ["~/org-ai-resources"]
 
-# Auto-discover workspace/APM skills and instructions (.agents/skills/, .apm/, .github/instructions/).
+# Explicit instruction files (inlined on Turn 1 up to 16,384 chars each; works without additionalDirectories).
+# instructions = ["python-testing.md"]
+
+# Auto-discover workspace/APM skills and instructions (.agents/skills/, .apm/, .github/instructions/) as path-only references.
 discover_apm_resources = true
 
 # Review-round circuit breaker before escalating to factory:needs-human.
