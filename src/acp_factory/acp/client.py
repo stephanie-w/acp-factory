@@ -66,6 +66,7 @@ CANCEL_GRACE_SECONDS: float = 5.0
 STOP_RPC_TIMEOUT_SECONDS: float = 2.0
 STOP_TERMINATE_TIMEOUT_SECONDS: float = 5.0
 MAX_INLINE_SKILL_CHARS: int = 16_384
+MAX_INLINE_INSTRUCTION_CHARS: int = MAX_INLINE_SKILL_CHARS
 
 
 @dataclass
@@ -195,7 +196,10 @@ class FactoryACPClient:
             discover_apm=effective_discover,
         )
         self.persona_text: str | None = resolved.persona_text
+        self.explicit_instruction_paths: list[Path] = resolved.explicit_instructions
+        self.discovered_instruction_paths: list[Path] = resolved.discovered_instructions
         self.instruction_paths: list[Path] = resolved.instructions
+        self.inlined_instruction_paths: list[Path] = []
         self.explicit_skill_paths: list[Path] = resolved.explicit_skills
         self.discovered_skill_paths: list[Path] = resolved.discovered_skills
         self.skill_paths: list[Path] = resolved.skills
@@ -702,26 +706,76 @@ class FactoryACPClient:
                     )
         return "\n".join(lines)
 
+    @classmethod
+    def _format_instruction_block(
+        cls,
+        explicit_instructions: list[Path],
+        discovered_instructions: list[Path],
+        *,
+        inlined_paths: list[Path],
+    ) -> str:
+        """Render the Markdown instruction section, inlining explicit instructions within the size cap."""
+        intro = (
+            "Follow the domain/policy instructions below. When an instruction body is "
+            "already included inline, do NOT re-read that file; read path-only entries "
+            "only when applicable:"
+            if explicit_instructions
+            else "Read and follow the applicable domain/policy instructions:"
+        )
+        lines = ["# Domain & Policy Instructions", intro]
+        for index, ip in enumerate(explicit_instructions):
+            lines.append(cls._format_resource_entry(ip, kind="instruction"))
+            body = cls._read_skill_body(ip)
+            if body and len(body) <= MAX_INLINE_INSTRUCTION_CHARS:
+                lines.extend(["", body])
+                inlined_paths.append(ip)
+                if index < len(explicit_instructions) - 1 or discovered_instructions:
+                    lines.append("")
+            elif len(body) > MAX_INLINE_INSTRUCTION_CHARS:
+                lines.append(
+                    f"  - Note: body exceeds the inline size cap; read `{ip}` directly before proceeding."
+                )
+        for ip in discovered_instructions:
+            lines.append(cls._format_resource_entry(ip, kind="instruction"))
+        return "\n".join(lines)
+
     def _decorate_first_turn_prompt(
         self,
         prompt: str,
         attached_skills: list[Path],
         attached_instructions: list[Path] | None = None,
         discovered_skills: list[Path] | None = None,
+        discovered_instructions: list[Path] | None = None,
     ) -> str:
         """Prepend persona, domain instructions, and active/workspace skill references on turn 1."""
         self.inlined_skill_paths = []
+        self.inlined_instruction_paths = []
         sections: list[str] = []
         if self.persona_text:
             sections.append(f"# Agent Persona & Role\n{self.persona_text}")
-        if attached_instructions:
-            instr_lines = [
-                "# Domain & Policy Instructions",
-                "Read and follow the applicable domain/policy instructions:",
-            ]
-            for ip in attached_instructions:
-                instr_lines.append(self._format_resource_entry(ip, kind="instruction"))
-            sections.append("\n".join(instr_lines))
+        if attached_instructions or discovered_instructions:
+            if discovered_instructions is None:
+                discovered_set = set(self.discovered_instruction_paths) - set(
+                    self.explicit_instruction_paths
+                )
+                explicit_instrs = [
+                    ip
+                    for ip in (attached_instructions or [])
+                    if ip not in discovered_set
+                ]
+                discovered_instrs = [
+                    ip for ip in (attached_instructions or []) if ip in discovered_set
+                ]
+            else:
+                explicit_instrs = list(attached_instructions or [])
+                discovered_instrs = list(discovered_instructions)
+            sections.append(
+                self._format_instruction_block(
+                    explicit_instrs,
+                    discovered_instrs,
+                    inlined_paths=self.inlined_instruction_paths,
+                )
+            )
         if attached_skills:
             skill_intro = (
                 "Follow the skill instructions below. When a skill body is already "
@@ -783,11 +837,15 @@ class FactoryACPClient:
                 effective_prompt = self._decorate_first_turn_prompt(
                     prompt,
                     self.explicit_skill_paths,
-                    self.instruction_paths,
+                    self.explicit_instruction_paths,
                     self.discovered_skill_paths,
+                    self.discovered_instruction_paths,
                 )
             for ip in self.instruction_paths:
-                if ip not in turn_resources:
+                if (
+                    ip not in self.inlined_instruction_paths
+                    and ip not in turn_resources
+                ):
                     turn_resources.append(ip)
             for sp in self.explicit_skill_paths:
                 if sp not in self.inlined_skill_paths and sp not in turn_resources:

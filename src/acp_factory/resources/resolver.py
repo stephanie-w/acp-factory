@@ -24,6 +24,8 @@ class ResolvedResources:
     resource_dirs: list[Path]
     explicit_skills: list[Path] = field(default_factory=list)
     discovered_skills: list[Path] = field(default_factory=list)
+    explicit_instructions: list[Path] = field(default_factory=list)
+    discovered_instructions: list[Path] = field(default_factory=list)
 
 
 _BUNDLED_EXIT_STACK = ExitStack()
@@ -649,14 +651,20 @@ def resolve_resources(
         resources_dir=resources_dir,
         resource_dirs=effective_dirs,
     )
-    resolved_instructions = resolve_instruction_paths(
+    explicit_instructions = resolve_instruction_paths(
         list(instructions or []),
         workspace=workspace,
         config_dir=config_dir,
         resources_dir=resources_dir,
         resource_dirs=effective_dirs,
-        discover_apm=discover_apm,
+        discover_apm=False,
     )
+    discovered_instructions: list[Path] = []
+    if discover_apm:
+        for ip in discover_workspace_instructions(workspace):
+            if ip not in explicit_instructions and ip not in discovered_instructions:
+                discovered_instructions.append(ip)
+    resolved_instructions = [*explicit_instructions, *discovered_instructions]
     explicit_skills = resolve_skill_paths(
         list(skills or []),
         workspace=workspace,
@@ -678,4 +686,6 @@ def resolve_resources(
         resource_dirs=effective_dirs,
         explicit_skills=explicit_skills,
         discovered_skills=discovered_skills,
+        explicit_instructions=explicit_instructions,
+        discovered_instructions=discovered_instructions,
     )

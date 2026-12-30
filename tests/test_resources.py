@@ -19,7 +19,11 @@ from acp.schema import (
     SessionConfigSelectOption,
 )
 
-from acp_factory.acp.client import MAX_INLINE_SKILL_CHARS, FactoryACPClient
+from acp_factory.acp.client import (
+    MAX_INLINE_INSTRUCTION_CHARS,
+    MAX_INLINE_SKILL_CHARS,
+    FactoryACPClient,
+)
 from acp_factory.acp.events import TurnSummary
 from acp_factory.acp.spawn import ForkUnsupportedError, SpawnHandshake, SpawnSpec
 from acp_factory.config import (
@@ -561,6 +565,159 @@ async def test_send_prompt_non_inlineable_skill_falls_back_without_note(
     assert client.inlined_skill_paths == []
     assert str(resolved_skill) in prompt
     assert resolved_skill in resources
+    assert "directly before proceeding" not in prompt
+
+
+async def test_send_prompt_inlines_explicit_instructions_and_keeps_discovered_as_resources(
+    tmp_path: Path,
+) -> None:
+    """Explicit instructions (including external paths) are inlined; discovered ones stay path-listed."""
+    ws = tmp_path / "repo"
+    ws.mkdir()
+
+    external_dir = tmp_path / "global-instructions"
+    external_dir.mkdir()
+    explicit_instr = external_dir / "python-testing.md"
+    explicit_instr.write_text(
+        "---\ndescription: Global Python PBT rules\n---\n"
+        "# Python Testing Rules\nAlways assert invariants with Hypothesis.",
+        encoding="utf-8",
+    )
+
+    discovered_instr = ws / ".github" / "instructions" / "api.instructions.md"
+    discovered_instr.parent.mkdir(parents=True)
+    discovered_instr.write_text(
+        "---\napplyTo: 'src/api/**'\ndescription: API conventions\n---\n"
+        "DISCOVERED_INSTR_BODY_DO_NOT_INLINE",
+        encoding="utf-8",
+    )
+
+    calls: list[tuple[str, list[Path]]] = []
+    client = FactoryACPClient(
+        workspace=ws,
+        agent_config=AgentConfig(instructions=["python-testing.md"]),
+        resource_dirs=[external_dir],
+        discover_apm_resources=True,
+        spawner=_FakeSpawner(_recording_agent(calls, "sess-instr-inline")),
+    )
+    resolved_explicit = explicit_instr.resolve()
+    resolved_discovered = discovered_instr.resolve()
+    assert client.explicit_instruction_paths == [resolved_explicit]
+    assert client.discovered_instruction_paths == [resolved_discovered]
+    assert client.instruction_paths == [resolved_explicit, resolved_discovered]
+
+    await client.start()
+    await client.send_prompt("implement feature")
+
+    first_prompt, first_resources = calls[0]
+    assert "# Domain & Policy Instructions" in first_prompt
+    assert "do NOT re-read that file" in first_prompt
+    assert "# Python Testing Rules" in first_prompt
+    assert "Always assert invariants with Hypothesis." in first_prompt
+    assert "description: Global Python PBT rules" not in first_prompt
+    assert client.inlined_instruction_paths == [resolved_explicit]
+    assert resolved_explicit not in first_resources
+
+    # Auto-discovered instruction stays path-listed and attached, never inlined.
+    assert "DISCOVERED_INSTR_BODY_DO_NOT_INLINE" not in first_prompt
+    assert str(resolved_discovered) in first_prompt
+    assert "src/api/**" in first_prompt
+    assert resolved_discovered in first_resources
+
+
+async def test_send_prompt_inlines_instruction_at_size_cap_and_falls_back_above_it(
+    tmp_path: Path,
+) -> None:
+    """Explicit instructions at the cap are inlined; oversized ones fall back to attached resources."""
+    ws = tmp_path / "repo"
+    instr_file = ws / ".factory" / "instructions" / "bounded.md"
+    instr_file.parent.mkdir(parents=True)
+    body = "I" * MAX_INLINE_INSTRUCTION_CHARS
+    instr_file.write_text(
+        f"---\ndescription: At cap\n---\n{body}",
+        encoding="utf-8",
+    )
+
+    calls: list[tuple[str, list[Path]]] = []
+    client = FactoryACPClient(
+        workspace=ws,
+        agent_config=AgentConfig(instructions=["bounded.md"]),
+        resource_dirs=[],
+        discover_apm_resources=False,
+        spawner=_FakeSpawner(_recording_agent(calls, "sess-instr-cap")),
+    )
+    resolved_instr = instr_file.resolve()
+    await client.start()
+    await client.send_prompt("first turn")
+
+    first_prompt, first_resources = calls[0]
+    assert body in first_prompt
+    assert resolved_instr not in first_resources
+    assert client.inlined_instruction_paths == [resolved_instr]
+
+    oversized_ws = tmp_path / "oversized-repo"
+    oversized_instr = oversized_ws / ".factory" / "instructions" / "huge.md"
+    oversized_instr.parent.mkdir(parents=True)
+    oversized_body = "J" * (MAX_INLINE_INSTRUCTION_CHARS + 1)
+    oversized_instr.write_text(
+        f"---\ndescription: Over cap\n---\n{oversized_body}",
+        encoding="utf-8",
+    )
+    oversized_calls: list[tuple[str, list[Path]]] = []
+    oversized_client = FactoryACPClient(
+        workspace=oversized_ws,
+        agent_config=AgentConfig(instructions=["huge.md"]),
+        resource_dirs=[],
+        discover_apm_resources=False,
+        spawner=_FakeSpawner(_recording_agent(oversized_calls, "sess-instr-big")),
+    )
+    resolved_oversized = oversized_instr.resolve()
+    await oversized_client.start()
+    await oversized_client.send_prompt("first turn")
+
+    prompt, resources = oversized_calls[0]
+    assert oversized_body not in prompt
+    assert str(resolved_oversized) in prompt
+    assert f"read `{resolved_oversized}` directly before proceeding" in prompt
+    assert resolved_oversized in resources
+    assert oversized_client.inlined_instruction_paths == []
+
+
+@pytest.mark.parametrize("mode", ["empty", "missing", "invalid_utf8"])
+async def test_send_prompt_non_inlineable_instruction_falls_back_without_note(
+    tmp_path: Path, mode: str
+) -> None:
+    """Empty or unreadable explicit instructions fall back to attached resources cleanly."""
+    ws = tmp_path / "repo"
+    instr_file = ws / ".factory" / "instructions" / "fallback.md"
+    instr_file.parent.mkdir(parents=True)
+    if mode == "invalid_utf8":
+        instr_file.write_bytes(b"---\ndescription: Broken\n---\n\xff\xfe")
+    elif mode == "empty":
+        instr_file.write_text("---\ndescription: Empty\n---\n   \n", encoding="utf-8")
+    else:
+        instr_file.write_text(
+            "---\ndescription: Missing\n---\nUNUSED", encoding="utf-8"
+        )
+
+    calls: list[tuple[str, list[Path]]] = []
+    client = FactoryACPClient(
+        workspace=ws,
+        agent_config=AgentConfig(instructions=["fallback.md"]),
+        resource_dirs=[],
+        discover_apm_resources=False,
+        spawner=_FakeSpawner(_recording_agent(calls, f"sess-instr-{mode}")),
+    )
+    resolved_instr = instr_file.resolve()
+    if mode == "missing":
+        instr_file.unlink()
+    await client.start()
+    await client.send_prompt("first turn")
+
+    prompt, resources = calls[0]
+    assert client.inlined_instruction_paths == []
+    assert str(resolved_instr) in prompt
+    assert resolved_instr in resources
     assert "directly before proceeding" not in prompt
 
 
