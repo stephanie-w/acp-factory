@@ -1593,35 +1593,38 @@ def evaluate_permission_request(
 
         is_read = normalized_kind in ("read", "view")
 
-        target_paths = _extract_permission_paths(path, raw_input)
-        for location in locations or ():
-            text = _non_empty_text(location)
-            if text is not None and text not in target_paths:
-                target_paths.append(text)
-        if normalized_kind in _FILE_OPERATION_KINDS and not target_paths:
-            return GuardrailDecision(
-                allowed=False,
-                reason=(
-                    f"File operation '{normalized_kind}' has no resolvable target path"
-                ),
-                category="missing_path",
-            )
+        # Command executions carry tool summaries in path/location fields, so
+        # containment checks are governed by command safety instead.
+        if normalized_kind not in _COMMAND_OPERATION_KINDS:
+            target_paths = _extract_permission_paths(path, raw_input)
+            for location in locations or ():
+                text = _non_empty_text(location)
+                if text is not None and text not in target_paths:
+                    target_paths.append(text)
+            if normalized_kind in _FILE_OPERATION_KINDS and not target_paths:
+                return GuardrailDecision(
+                    allowed=False,
+                    reason=(
+                        f"File operation '{normalized_kind}' has no resolvable target path"
+                    ),
+                    category="missing_path",
+                )
 
-        for candidate_path in target_paths:
-            decision = _evaluate_path_containment(
-                candidate_path,
-                cwd,
-                allowed_paths=list(allowed_paths or ()),
-                blocked_paths=list(blocked_paths or ()),
-                is_read=is_read,
-                resource_dirs=resource_dirs,
-                deny_runs=deny_runs,
-                allow_runs=allow_runs,
-                runs_dir=runs_dir,
-                nudges=nudges,
-            )
-            if not decision.allowed:
-                return decision
+            for candidate_path in target_paths:
+                decision = _evaluate_path_containment(
+                    candidate_path,
+                    cwd,
+                    allowed_paths=list(allowed_paths or ()),
+                    blocked_paths=list(blocked_paths or ()),
+                    is_read=is_read,
+                    resource_dirs=resource_dirs,
+                    deny_runs=deny_runs,
+                    allow_runs=allow_runs,
+                    runs_dir=runs_dir,
+                    nudges=nudges,
+                )
+                if not decision.allowed:
+                    return decision
 
     commands = _extract_permission_commands(
         command, raw_input, path, title, kind=normalized_kind

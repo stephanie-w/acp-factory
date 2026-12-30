@@ -1643,6 +1643,41 @@ def test_guardrails_file_operation_missing_path_fails_closed(
     )
 
 
+_COMMAND_KINDS = ("execute", "command", "bash")
+
+
+def _non_path_location(ws: Path) -> str:
+    return f"{ws}, branch, log, diff, main ... HEAD"
+
+
+@pytest.mark.parametrize("kind", _COMMAND_KINDS)
+@pytest.mark.parametrize("field", ["path", "locations", "raw_input_path"])
+def test_execute_non_path_values_not_denied_by_containment(
+    tmp_path: Path, kind: str, field: str
+) -> None:
+    """AC-1: execute commands are governed by command safety, not path containment."""
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    non_path = _non_path_location(ws)
+    if field == "path":
+        decision = evaluate_permission_request(
+            kind=kind, command="git status", cwd=ws, path=non_path
+        )
+    elif field == "locations":
+        decision = evaluate_permission_request(
+            kind=kind, command="git status", cwd=ws, locations=[non_path]
+        )
+    else:
+        decision = evaluate_permission_request(
+            kind=kind,
+            command="git status",
+            cwd=ws,
+            raw_input={"path": non_path},
+        )
+
+    assert decision.allowed is True
+
+
 @pytest.mark.parametrize("kind", ["execute", "command", "bash", "", "unknown"])
 @pytest.mark.parametrize(
     ("env_extra", "expected_code"),
@@ -1703,6 +1738,133 @@ def test_guardrails_permission_command_and_raw_input(
         "ACPTERM_CWD": str(ws),
         **env_extra,
     }
+
+    with patch.dict("os.environ", env, clear=True), pytest.raises(SystemExit) as exc:
+        guardrails_main([])
+
+    assert exc.value.code == expected_code
+    if expected_code == 1:
+        assert capsys.readouterr().err.startswith("[guardrails] DENIED:")
+
+
+@pytest.mark.parametrize("kind", _COMMAND_KINDS)
+@pytest.mark.parametrize(
+    ("field", "command", "expected_category"),
+    [
+        ("path", "git push origin main", "dangerous_command"),
+        ("path", "rm -rf .", "dangerous_command"),
+        ("path", "cat .env", "env_secret"),
+        ("locations", "git push origin main", "dangerous_command"),
+    ],
+    ids=["push_via_path", "rm_via_path", "env_via_path", "push_via_locations"],
+)
+def test_execute_dangerous_commands_still_denied_with_non_path_values(
+    tmp_path: Path,
+    kind: str,
+    field: str,
+    command: str,
+    expected_category: str,
+) -> None:
+    """AC-2: command safety remains authoritative for execute-style calls."""
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    non_path = _non_path_location(ws)
+    if field == "path":
+        decision = evaluate_permission_request(
+            kind=kind, command=command, cwd=ws, path=non_path
+        )
+    else:
+        decision = evaluate_permission_request(
+            kind=kind, command=command, cwd=ws, locations=[non_path]
+        )
+
+    assert decision.allowed is False
+    assert decision.category == expected_category
+
+
+@pytest.mark.parametrize("kind", _COMMAND_KINDS)
+def test_execute_blocked_path_custom_denied_and_runs_still_enforced(
+    tmp_path: Path, kind: str
+) -> None:
+    """AC-2: blocked_paths, custom_denied, and deny_runs still deny commands."""
+    ws = tmp_path / "workspace"
+    (ws / "dist").mkdir(parents=True)
+    (ws / "dist" / "bundle.js").write_text("x")
+    runs_dir = ws / ".factory" / "runs"
+    runs_dir.mkdir(parents=True)
+    (runs_dir / "run.json").write_text("{}")
+
+    non_path = _non_path_location(ws)
+    blocked = evaluate_permission_request(
+        kind=kind,
+        path=non_path,
+        command="cat dist/bundle.js",
+        blocked_paths=["dist"],
+        cwd=ws,
+    )
+    custom = evaluate_permission_request(
+        kind=kind,
+        locations=[non_path],
+        command="npm install foo",
+        custom_denied=["npm install"],
+        cwd=ws,
+    )
+    runs = evaluate_permission_request(
+        kind=kind,
+        path=non_path,
+        command="cat .factory/runs/run.json",
+        deny_runs=True,
+        runs_dir=runs_dir,
+        cwd=ws,
+    )
+
+    assert blocked.allowed is False
+    assert blocked.category == "blocked_path"
+    assert custom.allowed is False
+    assert custom.category == "custom_denied"
+    assert runs.allowed is False
+    assert runs.category == "runs_dir"
+
+
+@pytest.mark.parametrize("kind", _COMMAND_KINDS)
+@pytest.mark.parametrize(
+    ("field", "command", "expected_code"),
+    [
+        ("path", "git status", 0),
+        ("locations", "git status", 0),
+        ("path", "git push origin main", 1),
+        ("locations", "rm -rf .", 1),
+    ],
+    ids=[
+        "safe_path",
+        "safe_locations",
+        "dangerous_path",
+        "dangerous_locations",
+    ],
+)
+def test_guardrails_main_execute_non_path_values(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    kind: str,
+    field: str,
+    command: str,
+    expected_code: int,
+) -> None:
+    """AC-4: hook CLI allows safe execute calls and denies dangerous ones."""
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    non_path = _non_path_location(ws)
+    env = {
+        "ACPTERM_PERMISSION_KIND": kind,
+        "ACPTERM_CWD": str(ws),
+    }
+    if field == "path":
+        env["ACPTERM_PERMISSION_PATH"] = non_path
+        env["ACPTERM_PERMISSION_COMMAND"] = command
+    else:
+        env["ACPTERM_PERMISSION_RAW_INPUT"] = json.dumps(
+            {"locations": [{"path": non_path}], "command": command}
+        )
 
     with patch.dict("os.environ", env, clear=True), pytest.raises(SystemExit) as exc:
         guardrails_main([])
