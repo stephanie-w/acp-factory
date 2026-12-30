@@ -315,8 +315,16 @@ def test_spawner_wraps_command_and_cleans_up_podman_env_file(tmp_path: Path) -> 
 # ---------------------------------------------------------------------------
 
 
-def test_check_sandbox_readiness_disabled_returns_empty() -> None:
-    assert check_sandbox_readiness(SandboxConfig(backend="none")) == []
+def test_check_sandbox_readiness_disabled_warns() -> None:
+    findings = check_sandbox_readiness(SandboxConfig(backend="none"))
+    assert len(findings) == 1
+    finding = findings[0]
+    assert finding.category == "sandbox"
+    assert finding.status == "WARN"
+    assert "disabled" in finding.title.lower()
+    assert "containment" in finding.detail.lower()
+    assert "bwrap" in finding.recommendation
+    assert "podman" in finding.recommendation
 
 
 def test_check_sandbox_readiness_pass_and_fail() -> None:
@@ -549,7 +557,7 @@ async def test_audit_handshake_forwards_sandbox_config(
     assert captured_kwargs["sandbox_read_only"] is True
 
 
-def test_audit_skips_guardrails_disabled_warning_when_sandbox_active(
+def test_audit_does_not_emit_removed_guardrails_disabled_warning(
     tmp_path: Path,
 ) -> None:
     from acp_factory.audit import validate_config_and_stages
@@ -564,19 +572,10 @@ def test_audit_skips_guardrails_disabled_warning_when_sandbox_active(
         "stages": {"build": StageConfig(read_only=False)},
     }
 
-    unsandboxed = FactoryConfig(**base_kwargs, sandbox=SandboxConfig(backend="none"))
-    findings_unsandboxed = validate_config_and_stages(unsandboxed, tmp_path, {})
-    assert any(
-        f.status == "WARN" and "with [guardrails] disabled" in f.title
-        for f in findings_unsandboxed
-    )
-
-    sandboxed = FactoryConfig(**base_kwargs, sandbox=SandboxConfig(backend="bwrap"))
-    findings_sandboxed = validate_config_and_stages(sandboxed, tmp_path, {})
-    assert not any(
-        f.status == "WARN" and "with [guardrails] disabled" in f.title
-        for f in findings_sandboxed
-    )
+    for backend in ("none", "bwrap"):
+        cfg = FactoryConfig(**base_kwargs, sandbox=SandboxConfig(backend=backend))
+        findings = validate_config_and_stages(cfg, tmp_path, {})
+        assert not any(f.status == "WARN" and "guardrails" in f.title for f in findings)
 
 
 # ---------------------------------------------------------------------------
