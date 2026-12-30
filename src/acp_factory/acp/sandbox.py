@@ -233,7 +233,7 @@ def _is_safe_builtin_rw_path(path: Path, home: Path) -> bool:
     resolved = path.resolve()
     if resolved == Path("/"):
         return False
-    if home == resolved or home.is_relative_to(resolved):
+    if home.is_relative_to(resolved):
         return False
     system_roots = tuple(
         sorted(

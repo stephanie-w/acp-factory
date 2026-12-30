@@ -901,6 +901,69 @@ def test_wrap_skips_venv_python_symlink_outside_toolchain_layout(
     assert str((fake_home / ".ssh").resolve()) not in cmd
 
 
+@pytest.mark.parametrize("target_kind", ["directory", "non_executable_file"])
+def test_wrap_skips_venv_python_symlink_to_non_executable_target(
+    tmp_path: Path,
+    target_kind: str,
+) -> None:
+    ws = tmp_path / "repo"
+    fake_home = tmp_path / "home"
+    toolchain_root = tmp_path / "uv"
+    target = toolchain_root / "bin" / "python"
+    for d in (ws, fake_home, ws / ".venv" / "bin"):
+        d.mkdir(parents=True, exist_ok=True)
+    target.parent.mkdir(parents=True)
+    if target_kind == "directory":
+        target.mkdir()
+    else:
+        target.write_text("#!/bin/sh\n", encoding="utf-8")
+        target.chmod(0o644)
+    (ws / ".venv" / "bin" / "python").symlink_to(target)
+
+    ctx = SandboxContext(
+        workspace=ws,
+        read_only_workspace=False,
+        home_dir=fake_home,
+        env={},
+    )
+    cmd = wrap_command(
+        ["copilot", "--acp"], SandboxConfig(backend="bwrap"), ctx
+    ).command
+    assert str(toolchain_root.resolve()) not in cmd
+
+
+def test_wrap_skips_venv_python_symlink_under_system_ro_dir(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ws = tmp_path / "repo"
+    fake_home = tmp_path / "home"
+    fake_system = tmp_path / "uv"
+    target = fake_system / "bin" / "python"
+    for d in (ws, fake_home, ws / ".venv" / "bin"):
+        d.mkdir(parents=True, exist_ok=True)
+    target.parent.mkdir(parents=True)
+    target.write_text("#!/bin/sh\n", encoding="utf-8")
+    target.chmod(0o755)
+    (ws / ".venv" / "bin" / "python").symlink_to(target)
+    resolved_system = str(fake_system.resolve())
+    monkeypatch.setattr(
+        "acp_factory.acp.sandbox._BWRAP_SYSTEM_RO_DIRS", (resolved_system,)
+    )
+
+    ctx = SandboxContext(
+        workspace=ws,
+        read_only_workspace=False,
+        home_dir=fake_home,
+        env={},
+    )
+    cmd = wrap_command(
+        ["copilot", "--acp"], SandboxConfig(backend="bwrap"), ctx
+    ).command
+    # Only the standard system RO bind pair is present; no duplicate auto-mount.
+    assert cmd.count(resolved_system) == 2
+
+
 @pytest.mark.parametrize(
     ("command", "unsafe_path_attr"),
     [
@@ -908,6 +971,10 @@ def test_wrap_skips_venv_python_symlink_outside_toolchain_layout(
         (
             ["copilot", "--acp", "--config-dir", "{home}"],
             "home",
+        ),
+        (
+            ["copilot", "--acp", "--config-dir", "{home_parent}"],
+            "home_parent",
         ),
         (["env", "COPILOT_HOME=/", "copilot", "--acp"], "root"),
         (
@@ -928,8 +995,17 @@ def test_wrap_copilot_rejects_unsafe_builtin_rw_mount(
     default_dir = fake_home / ".copilot"
     for d in (ws, fake_home, default_dir):
         d.mkdir(parents=True, exist_ok=True)
-    unsafe = Path("/") if unsafe_path_attr == "root" else fake_home
-    rendered = [part.replace("{home}", str(fake_home)) for part in command]
+    unsafe = {
+        "root": Path("/"),
+        "home": fake_home,
+        "home_parent": fake_home.parent,
+    }[unsafe_path_attr]
+    rendered = [
+        part.replace("{home_parent}", str(fake_home.parent)).replace(
+            "{home}", str(fake_home)
+        )
+        for part in command
+    ]
 
     ctx = SandboxContext(
         workspace=ws,
