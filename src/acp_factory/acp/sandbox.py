@@ -35,6 +35,11 @@ _PODMAN_TLS_RO_DIRS: tuple[str, ...] = (
 )
 
 _ENV_VAR_RE = re.compile(r"\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))")
+_PYTHON_EXE_NAME_RE = re.compile(r"^python(?:3(?:\.\d+)?)?t?$")
+_PYTHON_TOOLCHAIN_ROOT_RE = re.compile(
+    r"(?:^|[-_.])(?:uv|python|cpython|pypy|venv)(?:$|[-_.\d])|^\d+\.\d+",
+    re.IGNORECASE,
+)
 
 _DEFAULT_AGENT_RW_PATHS: dict[str, tuple[str, ...]] = {
     "kiro": ("~/.kiro", "~/.local/share/kiro-cli", "~/.aws/sso/cache"),
@@ -218,14 +223,58 @@ def _default_agent_rw_paths(
     resolved: list[Path] = []
     for raw in raw_paths:
         path = _expand_path(raw, env, home)
-        if path is not None and path.exists():
-            resolved.append(path)
+        if path is not None and path.exists() and _is_safe_builtin_rw_path(path, home):
+            resolved.append(path.resolve())
     return resolved
+
+
+def _is_safe_builtin_rw_path(path: Path, home: Path) -> bool:
+    """Reject auto-derived RW mounts that would expose root, home, or system dirs."""
+    resolved = path.resolve()
+    if resolved == Path("/"):
+        return False
+    if home == resolved or home.is_relative_to(resolved):
+        return False
+    system_roots = tuple(
+        sorted(
+            {
+                candidate
+                for raw in _BWRAP_SYSTEM_RO_DIRS
+                for candidate in (Path(raw), Path(raw).resolve())
+            }
+        )
+    )
+    return not _is_under_any(resolved, system_roots)
 
 
 def _is_under_any(path: Path, roots: tuple[Path, ...]) -> bool:
     """Return True when ``path`` is equal to or below any root in ``roots``."""
     return any(path.is_relative_to(root) for root in roots)
+
+
+def _is_valid_python_toolchain_target(
+    target: Path,
+    install_root: Path,
+    allowed_roots: tuple[Path, ...],
+    system_roots: tuple[Path, ...],
+    home: Path,
+) -> bool:
+    """Return True when a resolved ``.venv/bin/python`` target is a safe toolchain."""
+    if not _PYTHON_EXE_NAME_RE.fullmatch(target.name):
+        return False
+    if not target.is_file() or not os.access(target, os.X_OK):
+        return False
+    if (
+        install_root == Path("/")
+        or home == install_root
+        or home.is_relative_to(install_root)
+    ):
+        return False
+    if _is_under_any(target, system_roots) or _is_under_any(install_root, system_roots):
+        return False
+    if _is_under_any(target, allowed_roots):
+        return True
+    return bool(_PYTHON_TOOLCHAIN_ROOT_RE.search(install_root.name))
 
 
 def _collect_uv_python_dirs(
@@ -247,8 +296,16 @@ def _collect_uv_python_dirs(
     raw_install_dir = env.get("UV_PYTHON_INSTALL_DIR") or os.environ.get(
         "UV_PYTHON_INSTALL_DIR"
     )
-    if raw_install_dir:
-        _add(_expand_path(raw_install_dir, env, home))
+    custom_uv_root = (
+        _expand_path(raw_install_dir, env, home) if raw_install_dir else None
+    )
+    if custom_uv_root is not None:
+        _add(custom_uv_root)
+
+    allowed_roots: list[Path] = [home / ".local" / "share" / "uv"]
+    if custom_uv_root is not None:
+        allowed_roots.append(custom_uv_root.resolve())
+    allowed_root_tuple = tuple(allowed_roots)
 
     ws_resolved = workspace.resolve()
     system_roots: list[Path] = []
@@ -264,18 +321,18 @@ def _collect_uv_python_dirs(
         if not venv_exe.exists():
             continue
         try:
-            target = venv_exe.resolve()
+            target = venv_exe.resolve(strict=True)
         except OSError:
             continue
-        if not target.exists():
-            continue
-        if target.is_relative_to(ws_resolved) or _is_under_any(
-            target, system_root_tuple
-        ):
+        if not target.exists() or target.is_relative_to(ws_resolved):
             continue
         install_root = (
             target.parent.parent if target.parent.name == "bin" else target.parent
         )
+        if not _is_valid_python_toolchain_target(
+            target, install_root, allowed_root_tuple, system_root_tuple, home
+        ):
+            continue
         _add(install_root)
 
     return dirs

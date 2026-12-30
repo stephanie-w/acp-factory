@@ -814,6 +814,139 @@ def test_wrap_copilot_reads_os_environ_when_env_mapping_omits_it(
     assert cmd[idx - 1] == "--bind"
 
 
+@pytest.mark.parametrize(
+    "command",
+    [
+        ["env", "copilot", "--acp"],
+        ["env", "FOO=bar", "copilot", "--acp"],
+        ["env", "--", "copilot", "--acp"],
+    ],
+)
+def test_wrap_copilot_non_unsetting_env_prefix_inherits_env_mapping(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    command: list[str],
+) -> None:
+    monkeypatch.delenv("COPILOT_HOME", raising=False)
+    ws = tmp_path / "repo"
+    fake_home = tmp_path / "home"
+    default_dir = fake_home / ".copilot"
+    env_dir = tmp_path / "env-copilot"
+    for d in (ws, fake_home, default_dir, env_dir):
+        d.mkdir(parents=True, exist_ok=True)
+
+    ctx = SandboxContext(
+        workspace=ws,
+        read_only_workspace=False,
+        agent_name="copilot",
+        home_dir=fake_home,
+        env={"COPILOT_HOME": str(env_dir)},
+    )
+    cmd = wrap_command(command, SandboxConfig(backend="bwrap"), ctx).command
+
+    env_resolved = str(env_dir.resolve())
+    idx = cmd.index(env_resolved)
+    assert cmd[idx - 1] == "--bind"
+    assert str(default_dir.resolve()) not in cmd
+
+
+def test_wrap_skips_venv_python_symlink_to_non_python_target(
+    tmp_path: Path,
+) -> None:
+    ws = tmp_path / "repo"
+    fake_home = tmp_path / "home"
+    ssh_dir = fake_home / ".ssh"
+    for d in (ws, fake_home, ssh_dir, ws / ".venv" / "bin"):
+        d.mkdir(parents=True, exist_ok=True)
+    secret = ssh_dir / "id_rsa"
+    secret.write_text("secret\n", encoding="utf-8")
+    secret.chmod(0o755)
+    (ws / ".venv" / "bin" / "python").symlink_to(secret)
+
+    ctx = SandboxContext(
+        workspace=ws,
+        read_only_workspace=False,
+        home_dir=fake_home,
+        env={},
+    )
+    cmd = wrap_command(
+        ["copilot", "--acp"], SandboxConfig(backend="bwrap"), ctx
+    ).command
+    assert str(ssh_dir.resolve()) not in cmd
+    assert str(secret.resolve()) not in cmd
+
+
+def test_wrap_skips_venv_python_symlink_outside_toolchain_layout(
+    tmp_path: Path,
+) -> None:
+    ws = tmp_path / "repo"
+    fake_home = tmp_path / "home"
+    binary_dir = fake_home / ".ssh" / "bin"
+    for d in (ws, fake_home, binary_dir, ws / ".venv" / "bin"):
+        d.mkdir(parents=True, exist_ok=True)
+    target = binary_dir / "python"
+    target.write_text("#!/bin/sh\n", encoding="utf-8")
+    target.chmod(0o755)
+    (ws / ".venv" / "bin" / "python").symlink_to(target)
+
+    ctx = SandboxContext(
+        workspace=ws,
+        read_only_workspace=False,
+        home_dir=fake_home,
+        env={},
+    )
+    cmd = wrap_command(
+        ["copilot", "--acp"], SandboxConfig(backend="bwrap"), ctx
+    ).command
+    assert str((fake_home / ".ssh").resolve()) not in cmd
+
+
+@pytest.mark.parametrize(
+    ("command", "unsafe_path_attr"),
+    [
+        (["copilot", "--acp", "--config-dir", "/"], "root"),
+        (
+            ["copilot", "--acp", "--config-dir", "{home}"],
+            "home",
+        ),
+        (["env", "COPILOT_HOME=/", "copilot", "--acp"], "root"),
+        (
+            ["env", "COPILOT_HOME={home}", "copilot", "--acp"],
+            "home",
+        ),
+    ],
+)
+def test_wrap_copilot_rejects_unsafe_builtin_rw_mount(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    command: list[str],
+    unsafe_path_attr: str,
+) -> None:
+    monkeypatch.delenv("COPILOT_HOME", raising=False)
+    ws = tmp_path / "repo"
+    fake_home = tmp_path / "home"
+    default_dir = fake_home / ".copilot"
+    for d in (ws, fake_home, default_dir):
+        d.mkdir(parents=True, exist_ok=True)
+    unsafe = Path("/") if unsafe_path_attr == "root" else fake_home
+    rendered = [part.replace("{home}", str(fake_home)) for part in command]
+
+    ctx = SandboxContext(
+        workspace=ws,
+        read_only_workspace=False,
+        agent_name="copilot",
+        home_dir=fake_home,
+        env={},
+    )
+    cmd = wrap_command(rendered, SandboxConfig(backend="bwrap"), ctx).command
+
+    bind_targets = [
+        cmd[idx + 1] for idx, token in enumerate(cmd[:-1]) if token == "--bind"
+    ]
+    assert str(unsafe.resolve()) not in bind_targets
+    assert str(default_dir.resolve()) not in bind_targets
+
+
 def test_orchestrator_forwards_spill_dir_to_factory_client(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
