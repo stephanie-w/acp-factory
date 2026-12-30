@@ -47,14 +47,14 @@ Omitting `--unshare-net` (or using `podman --network=host`) avoids all four issu
 
 | Gotcha | Why It Happens | Solution |
 | :--- | :--- | :--- |
-| **1. Agent auth & session state** | `--tmpfs $HOME` hides login tokens and session DBs | Bind-mount **only** the active agent's state dir (`--bind`), e.g. `~/.kiro` + `~/.local/share/kiro-cli`, `~/.local/share/opencode`, or a dedicated clean `COPILOT_HOME`. For AWS SSO, mount only `~/.aws/sso/cache` — never `~/.aws/credentials`. |
-| **2. `uv`, `.venv`, and caches** | `.venv/bin/python` symlinks into `~/.local/share/uv/python/`; `uv`/`rg`/`fd` live in `~/.local/bin` | Run `uv sync --frozen` in `pre` (outside sandbox). Mount `--ro-bind ~/.local/bin` and `--ro-bind ~/.local/share/uv`, **leave `~/.cache/uv` unmounted**, and set `UV_OFFLINE=1`, `UV_CACHE_DIR=/tmp/uv-cache`, `PYTEST_ADDOPTS="-o cache_dir=/tmp/pytest-cache"`, and `RUFF_CACHE_DIR=/tmp/ruff-cache`. |
+| **1. Agent auth & session state** | `--tmpfs $HOME` hides login tokens, session DBs, and `/run/user/$UID` (desktop keyring/D-Bus) | By default (`use_default_agent_paths = true`), `acp-factory` bind-mounts only the active agent's state dir (`~/.kiro` + `~/.local/share/kiro-cli`, `~/.local/share/opencode`, `~/.copilot`). For Copilot CLI, keyring-backed interactive logins cannot reach D-Bus inside `bwrap`/`podman`: authenticate via `COPILOT_GITHUB_TOKEN` (in `keep_env`) with `use_default_agent_paths = false` so `--tmpfs $HOME` gives every run an ephemeral clean `~/.copilot` (no separate `COPILOT_HOME` needed), or mount file-backed auth state. For AWS SSO, mount only `~/.aws/sso/cache` — never `~/.aws/credentials`. |
+| **2. `uv`, `.venv`, and caches** | `.venv/bin/python` symlinks into `~/.local/share/uv/python/` (or custom `UV_PYTHON_INSTALL_DIR`); `uv`/`rg`/`fd` live in `~/.local/bin` | Run `uv sync --frozen` in `pre` (outside sandbox). `acp-factory` automatically mounts `--ro-bind ~/.local/bin`, `--ro-bind ~/.local/share/uv`, `UV_PYTHON_INSTALL_DIR` / resolved `.venv/bin/python` toolchain roots, and check `spill_dir`, **leaves `~/.cache/uv` unmounted**, and sets `UV_OFFLINE=1`, `UV_CACHE_DIR=/tmp/uv-cache`, `PYTEST_ADDOPTS="-o cache_dir=/tmp/pytest-cache"`, and `RUFF_CACHE_DIR=/tmp/ruff-cache`. |
 | **3. Git worktrees** | `.worktrees/issue-<id>/.git` is a file pointing to `<main-repo>/.git/worktrees/issue-<id>` | Mount the worktree (`--ro-bind` for `review`, `--bind` for `build`) **and** mount only `<main-repo>/.git` with the same RO/RW mode — keeping the main working tree invisible. |
 | **4. Corporate proxies, TLS & `gh`** | Custom CA bundles or `gh` auth may live under `$HOME` | `--ro-bind /etc /etc` covers `/etc/pki/tls/certs` and `/etc/ssl/certs`; also `--ro-bind` any custom `SSL_CERT_FILE`/`REQUESTS_CA_BUNDLE`. Keep `gh` wrapped by `acp-factory`'s read-only shim and only mount `gh` auth on stages that need it. |
 
 > [!NOTE]
-> **Dedicated `COPILOT_HOME` and Git Worktrees still apply alongside sandboxing.**
-> - A dedicated `COPILOT_HOME` keeps personal global skills, MCP servers, and interactive history cleanly separated from factory runs.
+> **No dedicated `COPILOT_HOME` needed under `[sandbox]`; Git Worktrees remain orthogonal.**
+> - Under `[sandbox]`, `--tmpfs $HOME` already isolates `$HOME` and kernel mounts enforce read-only stages and `.env`/`runs_dir` hiding regardless of Copilot's `permissions-config.json`. Keep `~/.acpterm/config.json` plain (`"copilot": "copilot --acp --excluded-tools skill task glob --no-ask-user"`). If you do keep an existing `env COPILOT_HOME=...` or `--config-dir` alias, `sandbox.py` detects and bind-mounts that path automatically rather than falling back to `~/.copilot`.
 > - **Sandboxes** isolate the host filesystem/processes; **git worktrees** isolate git branches and concurrent runs so `build` never disturbs your main checkout.
 
 ---
@@ -134,6 +134,9 @@ unshare --user --mount --map-root-user echo "userns works!"
 
 ## 6. Relationship with `factory-guardrails`
 
-Once OS sandboxing is verified across all environments:
-- **Prune from `guardrails.py`**: Host path containment (`outside_workspace`, `SENSITIVE_HOST_PATHS`), `.env` read regexes, `runs_dir` path checks, and read-only write blocking (all enforced at the kernel level by the mount table).
-- **Keep in `guardrails.py`**: Lightweight token-economy nudges (`uv.lock`, `node_modules`, broad `find .` / `grep -r .`) and in-workspace destructive-git / remote seatbelts (`git push`, `gh auth`, etc.) during `build`, alongside `env.py` secret scrubbing and the read-only `gh` shim.
+OS sandboxing (`[sandbox]`, or running inside an external container with `backend = "none"`) is the **sole filesystem and write-isolation boundary** for `acp-factory`:
+
+- **Removed from `guardrails.py`:** Userspace host path containment (`outside_workspace`, `SENSITIVE_HOST_PATHS`), `.env` read regexes, `env_dump` inspection, `runs_dir` path checks, and `deny_writes` file-kind blocking are all gone—enforced at the kernel level by the sandbox mount table and `env.py`.
+- **Remaining in `guardrails.py` (optional):** Lightweight token-economy nudges (`uv.lock`, `node_modules`, broad `find .` / `grep -r .`, `blocked_paths`) and destructive-git / remote seatbelts (`git push`, `gh auth`, `rm -rf`).
+- **Opting out under `[sandbox]`:** Because `bwrap`/`podman` hides `~/.ssh`, `~/.git-credentials`, and `~/.config/gh` under `--tmpfs $HOME` and `env.py` already scrubs secrets, sets `RIPGREP_CONFIG_PATH`, and wraps `gh` read-only, you can cleanly set `[guardrails] enabled = false` in your sandbox profile (`~/.acp-factory/profiles/bwrap.toml`) to eliminate hook latency and regex false positives.
+- **Unsandboxed warning:** When `sandbox.backend = "none"`, `acp-factory audit` emits a `WARN` noting that host filesystem isolation is not enforced by `acp-factory`.

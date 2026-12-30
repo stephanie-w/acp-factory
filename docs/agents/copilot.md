@@ -1,6 +1,6 @@
 # GitHub Copilot CLI (`copilot`)
 
-This guide covers running `acp-factory` with **GitHub Copilot CLI** (`copilot --acp`), including `read_only = false` + `factory-guardrails` configuration, optional `--sandbox` defense-in-depth, unbranched review configuration, and known ACP capability differences.
+This guide covers running `acp-factory` with **GitHub Copilot CLI** (`copilot --acp`), including `[sandbox]` (`bwrap`/`podman`) OS isolation, `read_only = false` stage posture, unbranched review configuration, and known ACP capability differences.
 
 ---
 
@@ -42,35 +42,24 @@ The **recommended** setup (see [ADR-0002](../adr/0002-no-userspace-read-only-she
 > Any command matched by `--allow-tool` is auto-approved internally by Copilot **without** sending ACP `session/request_permission`, which bypasses `acp-factory`'s `factory-guardrails` permission hook (`git push`, `rm -rf`, `.env` reads, etc.). Keep `copilot` as plain `copilot --acp` so `factory-guardrails` evaluates every permissioned call.
 
 > [!IMPORTANT]
-> **Isolate `COPILOT_HOME` if you also use Copilot CLI interactively.**
+> **Use `[sandbox]` (`bwrap` / `podman`) instead of `COPILOT_HOME` workarounds.**
 >
-> Interactive `"Yes, and don't ask again"` approvals are saved in `$COPILOT_HOME/permissions-config.json` (default: `~/.copilot/permissions-config.json`). Because `acp-factory` inherits `COPILOT_HOME`, any saved `write` or `commands` approval for a workspace runs inside Copilot **without** sending `session/request_permission`—silently bypassing both `factory-guardrails` and `read_only = true` just like `--allow-tool`.
+> Enable `[sandbox] backend = "bwrap"` (or `"podman"`) in your machine profile (see [`docs/sandboxing.md`](sandboxing.md)). Under `[sandbox]`, `--tmpfs $HOME` hides host credentials and kernel mounts enforce read-only stages (`triage`/`spec`/`review`/`retro`), masked `.env`, and `runs_dir` isolation regardless of Copilot's local state.
 >
-> To keep interactive approvals out of autonomous factory runs, point the `acpterm` alias at a dedicated `COPILOT_HOME`:
-> ```json
-> {
->   "agents": {
->     "copilot": "env COPILOT_HOME=/home/<user>/.copilot-factory copilot --acp --excluded-tools skill task glob --no-ask-user"
->   }
-> }
-> ```
-> Authenticate that isolated home once (`COPILOT_HOME=~/.copilot-factory copilot login`), or pass `COPILOT_GITHUB_TOKEN` via `keep_env` in `.factory/config.toml` for headless/CI runs. *(Note: `~/.acpterm/config.json` command strings are parsed with `shlex.split`, so use an explicit path rather than `~` in the `env` assignment.)*
-
-*(If you specifically require `read_only = true` without `--sandbox`, a narrow `copilot-ro` `--allow-tool` alias remains a legacy fallback, keeping in mind that `--allow-tool` bypasses `factory-guardrails`.)*
+> Because `/run/user/$UID` (desktop keyring / D-Bus) is not mounted inside `bwrap`/`podman`, keyring-stored logins cannot be read inside the sandbox. Prefer passing `COPILOT_GITHUB_TOKEN` via `keep_env` in `.factory/config.toml` (or your profile) with `use_default_agent_paths = false`—each run then starts with a clean ephemeral `$HOME/.copilot` and needs no separate `COPILOT_HOME`. *(If you do mount a custom `COPILOT_HOME` or `--config-dir` with file-backed auth, `sandbox.py` automatically detects inline `env COPILOT_HOME=...` and `--config-dir` and bind-mounts that directory RW.)*
 
 ---
 
 ## 3. Sandbox Mode & Guardrails
 
-- **Keep `[guardrails] enabled = true` in `.factory/config.toml`.** Even if you enable Copilot's OS-level `--sandbox`, `acp-factory`'s guardrails enforce workflow and token-economy policies that an OS sandbox does not know about (`git push` blocking, run-artifact isolation outside `retro`, lockfile/cache dump blocking, `.env` / env-dump filtering, and `rg`/`fd` redirection).
-- **Set `[guardrails] nudges = false` for Copilot CLI.** Copilot aborts the entire turn on `reject_once` (`"Operation canceled by the user"`), and ACP's `RequestPermissionResponse` has no `reason` field to explain a redirect. Disabling `nudges` allows the three token-economy redirects (`grep_redirect`, `find_redirect`, `lockfile_redirect`) so harmless commands like `cat uv.lock` do not burn a retry attempt and premium request, while all security and containment guardrails (`dangerous_command`, `env_secret`, `outside_workspace`, `runs_dir`, `deny_writes`, `blocked_path`, `noisy_dir`, `custom_denied`, `missing_path`) stay enforced. `acp-factory audit --live` warns when abort-on-reject is detected with `nudges = true`.
-- **Optional `--sandbox` (defense-in-depth):** Because `acp-factory`'s guardrails operate at the ACP permission layer rather than the OS kernel layer, Copilot's `--sandbox` can be layered on top if your host supports it. Verified on Copilot CLI `1.0.125`: `--sandbox` **is honored alongside `--acp`**, and on Linux Bubblewrap (`bwrap`) requires **`slirp4netns`** (plus `iproute2`, `iptables`, `nf_conntrack`, `/dev/net/tun`, and unprivileged user/network namespaces) for sandbox networking—if `slirp4netns` is missing, sandboxed shell commands fail fast with exit code `1`. Before enabling `--sandbox` permanently, also verify on your host that:
-  1. Git worktrees work inside the sandbox (`.worktrees/issue-<id>` requires write access to the main repository's `.git/worktrees/`).
-  2. External `resource_dirs`, bundled skills, `runs_dir` (for `retro`), and package manager caches (`uv`) remain readable.
-- **Stage `read_only` configuration (see [ADR-0002](../adr/0002-no-userspace-read-only-shell-allowlist.md)):**
-  - **`read_only = false` + `[guardrails] enabled = true`** is recommended for all Copilot stages that run shell commands—including `triage`, `spec`, `refactor-plan`, `retro`, `build`, `refactor-apply`, `review`, `refactor-review`, and `[checks.security]`. Verified on Copilot CLI `1.0.128`: `read_only = true` hard-denies `git diff --stat` and `rg` because Copilot requests ACP execute permission for them, whereas `read_only = false` lets `factory-guardrails` evaluate every permissioned call while `review` enforces the clean-worktree / `HEAD` SHA integrity check before publication.
-  - **`read_only = true`** only works for stages that rely solely on ACP file reads and never invoke shell commands (`git`, `rg`, `uv`, `pytest`).
-  - **Trade-off on `review` (`read_only = false`):** `fs/write_text_file` remains enabled inside the workspace (bounded by `factory-guardrails` containment and `review`'s integrity check), and `branch_concurrency > 1` is disallowed when `read_only = false`.
+- **Prefer `acp-factory`'s `[sandbox]` (`bwrap` or `podman`) over Copilot's `--sandbox`:** Copilot's native `--sandbox` relies on `--unshare-net` + `slirp4netns`, which breaks behind corporate WSL proxies and is missing on minimal UBI 10 images. `acp-factory`'s `[sandbox]` wraps the entire `copilot --acp` process in kernel mount/PID isolation while keeping `network = "host"` so LLM APIs and corporate proxies work out of the box (see [`docs/sandboxing.md`](sandboxing.md) and [ADR-0004](../adr/0004-os-sandbox-backends.md)).
+- **Guardrails posture for Copilot CLI:** Copilot aborts the entire turn on `reject_once` (`"Operation canceled by the user"`), and ACP's `RequestPermissionResponse` has no `reason` field to explain a redirect.
+  - When running inside `[sandbox]` (`bwrap`/`podman`), you can either set `[guardrails] enabled = false` (relying on the OS sandbox + `env.py` credential scrubbing + read-only `gh` shim) or keep `[guardrails] enabled = true` with `nudges = false` so redirect nudges (`grep_redirect`, `find_redirect`, `lockfile_redirect`) do not burn retry attempts while destructive-command seatbelts (`git push`, `rm -rf`, `gh auth`) remain active.
+  - `acp-factory audit --live` warns when `abort-on-reject` is detected with `nudges = true`.
+- **Stage `read_only` configuration (see [ADR-0002](../adr/0002-no-userspace-read-only-shell-allowlist.md) & [ADR-0004](../adr/0004-os-sandbox-backends.md)):**
+  - **`read_only = false`** is recommended for all Copilot stages that run shell commands—including `triage`, `spec`, `refactor-plan`, `retro`, `build`, `refactor-apply`, `review`, `refactor-review`, and `[checks.security]`. Verified on Copilot CLI `1.0.128`: `read_only = true` hard-denies `git diff --stat` and `rg` because Copilot requests ACP execute permission for them.
+  - Under `[sandbox]`, stages with `read_only = true` or `require_clean_worktree = true` (`review`, `refactor-review`) mount the workspace **read-only (`--ro-bind` / `:ro`)** at the kernel level even when `read_only = false`, eliminating the write-safety trade-off on inspection stages.
+  - `branch_concurrency > 1` is disallowed when `read_only = false` without `require_clean_worktree = true` (and Copilot lacks `session/fork`, so keep `review` unbranched).
 
 ---
 
@@ -208,7 +197,7 @@ max_turns = 7
 | :--- | :--- | :--- |
 | **`session/fork`** | Unsupported over ACP | Use unbranched `[stages.review]` + `[checks.security]` (if branches are configured, `acp-factory` falls back to fresh sessions and wastes the prime turn). |
 | **Permission `reject_once`** | Aborts the entire turn (`"Operation canceled by the user"`) with no ACP reason field | Set `[guardrails] nudges = false` so token-economy redirect nudges (`grep_redirect`, `find_redirect`, `lockfile_redirect`) are allowed while security/containment guardrails remain enforced; `audit --live` warns about `nudges = true` on `abort-on-reject` agents. |
-| **`mode` (`session/set_mode`)** | Uses ACP mode URI (`https://agentclientprotocol.com/protocol/session-modes#agent`), not `opencode`'s `plan`/`build` IDs | Omit `mode`; rely on `read_only` + `[guardrails] enabled = true` (plus optional `--sandbox`). |
+| **`mode` (`session/set_mode`)** | Uses ACP mode URI (`https://agentclientprotocol.com/protocol/session-modes#agent`), not `opencode`'s `plan`/`build` IDs | Omit `mode`; rely on `[sandbox]` (`bwrap`/`podman`) for kernel isolation. |
 | **`thought_level`** | Supported via ACP `category == "thought_level"` | Works with `[stages.*].thought_level` (older CLI builds may need `--reasoning-effort <level>` in `~/.acpterm/config.json`). |
 | **`usage_update` cost** | Reports full token & context-window counts (`inputTokens`, `outputTokens`, `thoughtTokens`, `cachedReadTokens`, `size`) on `1.0.125+`; USD cost is `0`/omitted | Rely on `max_tokens_per_run` and `max_turns` rather than `max_cost_usd` alone. |
 | **`additionalDirectories`** | Unsupported (`acpterm` logs a warning and ignores `--add-dir` paths) | If Copilot blocks reading external `resource_dirs` or bundled skills, add `--add-dir <path>` to your `~/.acpterm/config.json` command string. |

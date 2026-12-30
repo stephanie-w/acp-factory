@@ -233,7 +233,7 @@ Avoid `--allow-tool` / `--allow-all` (Copilot) or `--trust-all-tools` (Kiro) in 
 ```json
 {
   "agents": {
-    "copilot": "env COPILOT_HOME=/home/<user>/.copilot-factory copilot --acp --excluded-tools skill task glob --no-ask-user",
+    "copilot": "copilot --acp --excluded-tools skill task glob --no-ask-user",
     "kiro": "kiro-cli acp --workspace-trust untrusted"
   }
 }
@@ -342,7 +342,6 @@ max_turns = 5
 [guardrails]
 enabled = true
 nudges = true
-allowed_paths = []
 blocked_paths = ["dist", ".venv"]
 denied_commands = []
 
@@ -351,7 +350,7 @@ backend = "none"                  # "none" | "bwrap" | "podman" (typically set p
 # image = "localhost/acp-dev:ubi10" # Required when backend = "podman"
 network = "host"                  # "host" (default, proxy & LLM API friendly) | "none"
 use_default_agent_paths = true    # Auto-mount known auth/state dirs for the active agent when present
-agent_rw_paths = []               # Extra RW auth/state paths (supports ~ and $ENV_VAR, e.g. "$COPILOT_HOME")
+agent_rw_paths = []               # Extra RW auth/state paths (supports ~ and $ENV_VAR)
 extra_ro_paths = []               # Extra RO host paths (e.g. ["/etc/pki/tls/certs"])
 extra_rw_paths = []               # Extra RW host paths
 mask_env_file = true              # Overlay workspace .env with /dev/null

@@ -1,7 +1,7 @@
 # ADR-0004: Pluggable OS Sandbox Backends (`bwrap` & `podman`) Over Userspace Filesystem Guardrails
 
-- **Status:** Proposed
-- **Date:** 2026-12-29
+- **Status:** Accepted
+- **Date:** 2026-12-30
 
 ## Context
 
@@ -21,22 +21,22 @@
    - *Cons:* Unavailable on `kiro` and `opencode`; relies on `slirp4netns` + `--unshare-net` on Linux, which breaks on UBI 10 and corporate WSL proxies.
 3. **Option C — Pluggable OS sandbox wrapper in `acp-factory` (`acp/spawn.py`) with `bwrap` and `podman` backends (Chosen)**
    - *Pros:* Kernel-enforced mount & PID isolation across **all** ACP agents (`kiro`, `opencode`, `copilot`, `agy`); turns `triage`/`spec`/`review` into kernel-enforced read-only workspaces (`--ro-bind` / `:ro`) even when `read_only = false`; hides `$HOME` (`--tmpfs $HOME`) so `~/.ssh`, `~/.aws`, `~/.cache/uv`, `runs_dir`, and sibling repos do not exist inside the sandbox; keeps host networking (no `--unshare-net` / `--network=host`) so LLM APIs and corporate WSL proxies work transparently; `podman` provides a fallback on hosts where `bwrap` cannot be installed or `userns` is restricted; keeps `~/.acpterm/config.json` plain and machine-agnostic via named `acp-factory` profiles.
-   - *Cons:* Requires a small per-agent allowlist of auth/state directories to bind-mount (`~/.kiro`, `~/.local/share/opencode`, `$COPILOT_HOME`, etc.); `podman` backend requires maintaining a base dev/agent image; does not block outbound network exfiltration (mitigated by hiding secrets/credentials from the mount namespace + `env.py` env scrubbing + read-only `gh` shim + `git push` guardrails).
+   - *Cons:* Requires a small per-agent allowlist of auth/state directories to bind-mount (`~/.kiro`, `~/.local/share/opencode`, `~/.copilot`, etc.); `podman` backend requires maintaining a base dev/agent image; does not block outbound network exfiltration (mitigated by hiding secrets/credentials from the mount namespace + `env.py` env scrubbing + read-only `gh` shim + `git push` guardrails).
 
 ## Decision
 
 1. **Wrap the spawned ACP agent command dynamically in `src/acp_factory/acp/spawn.py`** (keeping `~/.acpterm/config.json` aliases plain and static):
    - Support a pluggable `[sandbox]` configuration (selectable per machine via named `acp-factory` profiles) with backends:
-     - `backend = "none"` (current default until sandboxing is verified across target hosts),
+     - `backend = "none"` (opt-out / bring-your-own-container mode; `acp-factory audit` emits a `WARN` because host filesystem isolation is not enforced),
      - `backend = "bwrap"` (primary Linux/WSL2 backend: ~5 ms startup, zero container images, read-only host `/usr`/`/bin`/`/lib*`/`/etc`, `--tmpfs /tmp`, `--tmpfs $HOME`, `--unshare-pid`, `--die-with-parent`, host network shared),
      - `backend = "podman"` (fallback/container backend: `podman run --rm -i --network=host --userns=keep-id` with 1:1 host-path volume mirroring and `--env-file` for scrubbed env vars).
 2. **Drive mount policy automatically from the `acp-factory` stage:**
    - `triage`, `spec`, `review`: workspace (or linked worktree + main `.git`) mounted **read-only**; `runs_dir` unmounted.
    - `build`: linked worktree + main `.git` mounted **read-write**; main working tree and `runs_dir` unmounted.
    - `retro`: workspace mounted **read-only** + `runs_dir` mounted **read-only**.
-   - Workspace `.env` masked via `/dev/null` on all stages; `$RESOURCES_DIR` mounted read-only; `~/.local/bin` and `~/.local/share/uv` mounted read-only (with `UV_OFFLINE=1` and `/tmp` cache dirs) while `~/.cache/uv` stays unmounted.
+   - Workspace `.env` masked via `/dev/null` on all stages; `$RESOURCES_DIR`, check `spill_dir`, `~/.local/bin`, `~/.local/share/uv`, and custom `uv`/`.venv` Python installs mounted read-only (with `UV_OFFLINE=1` and `/tmp` cache dirs) while `~/.cache/uv` stays unmounted.
 3. **Keep git worktrees orthogonal to sandboxing:** Worktrees isolate git branches and concurrent runs; sandboxes isolate the host OS filesystem and processes.
-4. **Long-term guardrail pruning:** Once `[sandbox]` is verified across all target environments (personal Linux + corporate UBI 10 WSL), progressively prune userspace filesystem-containment rules from `guardrails.py` (`outside_workspace`, `SENSITIVE_HOST_PATHS`, `.env` path regexes, `runs_dir` string checks), keeping only lightweight token-economy nudges (`uv.lock`, `find .`, `grep -r .`) and in-workspace destructive-git/remote seatbelts (`git push`, `gh auth`, etc.) for `build`.
+4. **Sandbox-first security boundary & pruned guardrails (completed in #282, #283, #284):** OS sandboxing (`[sandbox]`, or an external container) is the sole filesystem and write-isolation boundary. Userspace filesystem containment (`outside_workspace`, `SENSITIVE_HOST_PATHS`, `.env` path regexes, `runs_dir` checks, `env_dump`, `deny_writes`) has been pruned from `guardrails.py`, and unsandboxed per-agent forensics (`COPILOT_HOME`/`permissions-config.json`, `OPENCODE_CONFIG`, Linux `--sandbox` `slirp4netns` probes) have been pruned from `audit.py`. `guardrails.py` retains only optional token-economy nudges (`uv.lock`, `find .`, `grep -r .`, `blocked_paths`, noisy dirs) and destructive-git/remote seatbelts (`git push`, `gh auth`, `rm -rf`), alongside `env.py` secret scrubbing and the read-only `gh` shim; operators running inside `[sandbox]` may also set `[guardrails] enabled = false` for zero-overhead runs.
 5. **Future extraction to `acpterm`:** Start in `acp-factory`'s `spawn.py` for zero cross-repo coupling; once proven, the sandbox command builder can be extracted into `acpterm` (`--sandbox`) so interactive `acpterm` sessions share the same isolation.
 
 ## Consequences

@@ -10,9 +10,9 @@ Proposals here are directional; empirical hypotheses live in [`docs/experimentat
 
 | Priority | Proposal | Status | Primary Payoff | Related |
 | :--- | :--- | :--- | :--- | :--- |
-| **P1** | [1. Agent & Environment Profiles + Harness Audit Rules](#1-agent--environment-profiles--harness-audit-rules) | `In Progress` *(profiles, agent-aware `init`, and Copilot `permissions-config.json` audit shipped; [#234](https://github.com/stephanie-w/acp-factory/issues/234) closes P1)* | Eliminates multi-environment config drift (`opencode` / `copilot` / `kiro` / `agy`) | [`docs/agents/`](agents/README.md), [`docs/configuration.md`](configuration.md) |
-| **P2** | [2. Rate-Limit & Quota Resilience](#2-rate-limit--quota-resilience) | `Planned` *([#235](https://github.com/stephanie-w/acp-factory/issues/235))* | Fails fast on 429/quota errors without corrupting issue labels into `factory:needs-human` | [`docs/fleet-orchestration.md`](fleet-orchestration.md), [`docs/scheduling.md`](scheduling.md) |
-| **P3** | [3. Low-Latency Guardrails & Native Sandboxing](#3-low-latency-guardrails--native-sandboxing) | `Planned` | Cuts ~1.4s/call hook tax via in-process guardrails and leverages native agent sandboxes | [ADR-0002](adr/0002-no-userspace-read-only-shell-allowlist.md), [`docs/guardrails.md`](guardrails.md) |
+| **P1** | [1. Agent & Environment Profiles + Harness Audit Rules](#1-agent--environment-profiles--harness-audit-rules) | `In Progress` *(profiles and agent-aware `init` shipped; [#234](https://github.com/stephanie-w/acp-factory/issues/234) closes P1)* | Eliminates multi-environment config drift (`opencode` / `copilot` / `kiro` / `agy`) | [`docs/agents/`](agents/README.md), [`docs/configuration.md`](configuration.md) |
+| **P2** | [2. Rate-Limit & Quota Resilience](#2-rate-limit--quota-resilience) | `Done` *([#235](https://github.com/stephanie-w/acp-factory/issues/235))* | Fails fast on 429/quota errors without corrupting issue labels into `factory:needs-human` | [`docs/fleet-orchestration.md`](fleet-orchestration.md), [`docs/scheduling.md`](scheduling.md) |
+| **P3** | [3. OS Sandboxing (`bwrap` & `podman`) & Pruned Guardrails](#3-os-sandboxing-bwrap--podman--pruned-guardrails) | `Done` *([ADR-0004](adr/0004-os-sandbox-backends.md), #282, #283, #284)* | Kernel-enforced mount/PID isolation across all ACP agents; pruned userspace FS guardrails | [ADR-0004](adr/0004-os-sandbox-backends.md), [`docs/sandboxing.md`](sandboxing.md) |
 | **P4** | [4. Optional Per-Stage MCP Servers](#4-optional-per-stage-mcp-servers) | `Proposed` | Thin ACP `mcpServers` pass-through for reliable ad-hoc mid-turn tool use in unconstrained environments | [`docs/acp-schema.json`](acp-schema.json), [EXP-002](experimentations.md#exp-002-cli-code-indexer-skill-for-token-efficient-exploration) |
 | **P5** | [5. Lightweight A/B Stats Comparison Helper](#5-lightweight-ab-stats-comparison-helper) | `Low Priority` *(workflow covered by `factory-experiment` skill)* | Optional standalone script to diff `acp-factory stats --json` across `--profile` runs without adding core code | [`docs/experimentations.md`](experimentations.md), [`docs/transcript-inspection.md`](transcript-inspection.md) |
 | **Done** | Codebase Navigation (`context_commands`) | `Done` *([#230](https://github.com/stephanie-w/acp-factory/issues/230), [EXP-003](experimentations.md#exp-003-deterministic-turn-1-outline-pre-injection-context_commands))* | Deterministic Turn-0 repository context & diff-touched outlines with zero MCP overhead | [`docs/configuration.md`](configuration.md), [`docs/token-economy.md`](token-economy.md) |
@@ -22,12 +22,11 @@ Proposals here are directional; empirical hypotheses live in [`docs/experimentat
 ## 1. Agent & Environment Profiles + Harness Audit Rules
 
 ### Problem
-Moving between environments (e.g., personal `opencode`/`agy`, work `copilot`/`kiro`, and headless CI) currently requires maintaining separate `.factory/config.toml` copies and manually remembering per-agent `~/.acpterm/config.json` flags (`--excluded-tools`, `--workspace-trust`, isolated `COPILOT_HOME`, `read_only`, `branch_concurrency`, `mode`).
+Moving between environments (e.g., personal `opencode`/`agy`, work `copilot`/`kiro`, and headless CI) currently requires maintaining separate `.factory/config.toml` copies and manually remembering per-agent `~/.acpterm/config.json` flags (`--excluded-tools`, `--workspace-trust`, `read_only`, `branch_concurrency`, `mode`).
 
 ### Proposed Direction
-- **Named config overlays / profiles (`Shipped` — [#231](https://github.com/stephanie-w/acp-factory/issues/231) / [#233](https://github.com/stephanie-w/acp-factory/pull/233)):** Thin agent/environment overlays (`--profile <name>`, `FACTORY_PROFILE`, `default_profile`) merging `[agent]`, `[stage_defaults]`, `[stages.*]`, `[budget]`, `[retry]`, and `[guardrails]` on top of an agent-agnostic `.factory/config.toml`, paired with agent-aware `acp-factory init --agent` / `--stage-agent` ([#232](https://github.com/stephanie-w/acp-factory/pull/232)).
+- **Named config overlays / profiles (`Shipped` — [#231](https://github.com/stephanie-w/acp-factory/issues/231) / [#233](https://github.com/stephanie-w/acp-factory/pull/233)):** Thin agent/environment overlays (`--profile <name>`, `FACTORY_PROFILE`, `default_profile`) merging `[agent]`, `[stage_defaults]`, `[stages.*]`, `[budget]`, `[retry]`, `[guardrails]`, and `[sandbox]` on top of an agent-agnostic `.factory/config.toml`, paired with agent-aware `acp-factory init --agent` / `--stage-agent` ([#232](https://github.com/stephanie-w/acp-factory/pull/232)).
 - **Proactive harness checks in `acp-factory audit`:** Extend zero-token `audit` to warn on known harness footguns before any LLM tokens are spent:
-  - [x] Saved interactive Copilot `write`/`commands` approvals in `$COPILOT_HOME/permissions-config.json` that silently bypass `factory-guardrails` ([#227](https://github.com/stephanie-w/acp-factory/pull/227)).
   - [ ] Copilot alias missing `--excluded-tools skill task glob --no-ask-user` ([`docs/agents/copilot.md`](agents/copilot.md), [#234](https://github.com/stephanie-w/acp-factory/issues/234)).
   - [ ] Kiro `v3` alias missing `--workspace-trust untrusted` ([`docs/agents/kiro.md`](agents/kiro.md), [#234](https://github.com/stephanie-w/acp-factory/issues/234)).
 
@@ -45,15 +44,11 @@ When a provider rate limit (HTTP 429) or hard quota cap hits, `acp-factory` curr
 
 ---
 
-## 3. Low-Latency Guardrails & Native Sandboxing
+## 3. OS Sandboxing (`bwrap` & `podman`) & Pruned Guardrails
 
-### Problem
-1. **Per-call hook latency:** `factory-guardrails` currently spawns a fresh Python process (`python -m acp_factory.runner.guardrails`) on every permissioned shell call (~1.4s/call on Copilot/Kiro, adding ~15–25s per turn).
-2. **Userspace-only enforcement gaps:** Agents that skip ACP `session/request_permission` (such as `agy` or workspace-local built-in tools like Copilot's `glob`) cannot be contained by userspace permission hooks alone.
+*Completed in [ADR-0004](adr/0004-os-sandbox-backends.md), #282, #283, and #284.*
 
-### Proposed Direction
-- **In-process guardrail evaluation (primary payoff):** Evaluate `evaluate_permission_request` in-process via a callable `acpterm` permission hook (or single long-lived helper per run) to eliminate Python startup overhead on every tool call.
-- **Native agent sandbox integration:** Prefer passing through each agent's own OS sandbox flags/settings (e.g., Copilot `--sandbox`, Kiro `3.11.1+` ACP sandbox) via aliases/profiles rather than building and maintaining a custom cross-OS `bwrap`/Seatbelt/container mount layer inside `acp-factory`.
+Instead of relying on fragmented agent-native `--sandbox` flags (which break behind corporate WSL proxies due to `slirp4netns`) or maintaining thousands of lines of userspace filesystem-containment regexes, `acp-factory` wraps spawned ACP agents directly in pluggable OS sandboxes (`[sandbox]` `bwrap` or `podman`) with stage-driven RO/RW mounts, `--tmpfs $HOME`, and `network = "host"`. Userspace FS containment and unsandboxed agent-quirk forensics have been pruned, and operators using `[sandbox]` can optionally disable `[guardrails]` (`enabled = false`) for zero hook latency.
 
 ---
 

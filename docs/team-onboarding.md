@@ -65,7 +65,7 @@ acp-factory --help
   "agents": {
     "opencode": "opencode acp",
     "agy": "agy acp",
-    "copilot": "env COPILOT_HOME=/home/<user>/.copilot-factory copilot --acp --excluded-tools skill task glob --no-ask-user",
+    "copilot": "copilot --acp --excluded-tools skill task glob --no-ask-user",
     "kiro": "kiro-cli acp --workspace-trust untrusted"
   }
 }

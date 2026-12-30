@@ -25,31 +25,10 @@
 }
 ```
 
-No separate read-only alias is required: OpenCode runs read-only inspection commands (`git diff`, `git log`, `rg`, `fd`) without tripping `acpterm`'s `read_only = true` shell gate, while `acpterm` still disables `fs/write_text_file` at the ACP handshake.
+No separate read-only alias is required. For OS-level filesystem and write isolation across all stages, enable `[sandbox] backend = "bwrap"` (or `"podman"`) in your machine profile (see [`docs/sandboxing.md`](../sandboxing.md) and [ADR-0004](../adr/0004-os-sandbox-backends.md))—`acp-factory` automatically mounts `~/.local/share/opencode`, `~/.config/opencode`, and `~/.cache/opencode` RW while isolating `$HOME`, `.env`, and read-only stages (`triage`, `spec`, `review`, `retro`) at the kernel level.
 
-> [!IMPORTANT]
-> **Routing tool permissions through `factory-guardrails`:** When no OpenCode config exists, OpenCode's built-in defaults auto-allow `bash` and `read` locally without sending ACP `session/request_permission`, which bypasses `factory-guardrails`. To enforce ACP permissions **only** for `acp-factory` without affecting your interactive `opencode` CLI sessions, save a dedicated `~/.config/opencode/factory.json`:
-> ```json
-> {
->   "$schema": "https://opencode.ai/config.json",
->   "permission": {
->     "*": "ask"
->   }
-> }
-> ```
-> and point your `~/.acpterm/config.json` alias at it via `OPENCODE_CONFIG`:
-> ```json
-> {
->   "agents": {
->     "opencode": "env OPENCODE_CONFIG=/path/to/.config/opencode/factory.json opencode acp"
->   }
-> }
-> ```
-> With `OPENCODE_CONFIG` set to `{"permission": {"*": "ask"}}`, use `read_only = false` + `[guardrails] enabled = true` on stages that run shell commands (`triage`, `review`, `retro`, `refactor-review`) so `factory-guardrails` evaluates every command without maintaining a shell allowlist (ADR-0002). Review stages (`review`, `refactor-review`) default to `require_clean_worktree = true`, which automatically passes `--deny-writes` to `factory-guardrails` and allows `branch_concurrency = 2` (parallel forked review branches).
-> *(Or pass `OPENCODE_CONFIG_CONTENT='...'` if you also want it to override any repo-local `./opencode.json`.)* Verify enforcement with `acp-factory audit --agent opencode --live`.
-
-> [!NOTE]
-> **Audit coverage for `read_only = true` stages:** Zero-token `acp-factory audit` inspects the `OPENCODE_CONFIG` / `OPENCODE_CONFIG_CONTENT` assignments in the resolved alias command and warns when the OpenCode config asks on `bash` (`"*": "ask"`, `"bash": "ask"`, or `"bash": {"*": "ask"}`) while configured stages target `opencode` with `read_only = true`. `acp-factory audit --live` additionally warns when `git diff --stat` / `rg` are denied under `--read-only` for an agent that still has `read_only = true` stages. Both warnings recommend only the ADR-0002 / [#204](https://github.com/stephanie-w/acp-factory/issues/204) path: `read_only = false` + `[guardrails] enabled = true`, plus `require_clean_worktree = true` for stages with `branch_concurrency > 1`.
+> [!TIP]
+> **Optional ACP permission routing (`OPENCODE_CONFIG`):** By default, OpenCode auto-allows `bash` and `read` locally without sending ACP `session/request_permission`. Under `[sandbox]`, kernel mounts already handle filesystem and read-only isolation (and you can set `[guardrails] enabled = false` in your sandbox profile). If you still want OpenCode to route commands through `factory-guardrails` (for example for token-economy nudges or `denied_commands`), point your alias at a config with `{"permission": {"*": "ask"}}` via `OPENCODE_CONFIG` and set `read_only = false` on stages that run shell commands (`review` / `refactor-review` keep `require_clean_worktree = true` so `branch_concurrency = 2` stays allowed).
 
 ---
 

@@ -28,7 +28,7 @@ Keeping `build` + `review` local (Hybrid), running both stages inside the same j
 | **AWS (Bedrock / CodeBuild / IAM OIDC)** | **`opencode` (Amazon Bedrock)** *(recommended)* | Single native ACP binary (`opencode acp`), IAM role / OIDC auth (no static API keys), stays within AWS billing & VPC/data residency, supports `session/fork` (parallel review) and multi-family Bedrock models (cross-model review). | Allowlist AWS vars in `keep_env` (`env.py` strips `^AWS_`). |
 | **AWS (Bedrock, Claude-only teams)** | **Claude Code (`@zed-industries/claude-code-acp`)** | Claude-tuned harness and prompt caching via `CLAUDE_CODE_USE_BEDROCK=1`; supports `session/fork` and effort levels. | Requires Node/npm ACP adapter in CI; Claude models only. |
 | **AWS (Kiro / IAM Identity Center)** | **`kiro` (`kiro-cli acp`)** | AWS-native CLI when org standardizes on Kiro. | Auth is geared toward interactive SSO; no `session/fork`. |
-| **GitHub Actions + Copilot Enterprise** | **`copilot`** | Reuses GitHub Copilot seats; auth via `COPILOT_GITHUB_TOKEN`. | Add `COPILOT_GITHUB_TOKEN` to `keep_env`; unbranched review + `copilot-ro` (or `read_only = false` + `--sandbox`). |
+| **GitHub Actions + Copilot Enterprise** | **`copilot`** | Reuses GitHub Copilot seats; auth via `COPILOT_GITHUB_TOKEN`. | Add `COPILOT_GITHUB_TOKEN` to `keep_env`; unbranched review + `read_only = false` (CI container or `[sandbox]` provides OS isolation). |
 | **GCP / Direct API Keys** | **`opencode`** or **`agy`** | Direct API key or Google auth; `opencode` for parallel review, `agy` for `thought_level` planning. | Allowlist provider keys in `keep_env`. |
 
 See [`docs/agents/README.md`](agents/README.md) for per-agent setup details.

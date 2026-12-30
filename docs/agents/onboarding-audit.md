@@ -17,9 +17,9 @@ It is designed to be **quota-conscious** (0 tokens for static + handshake checks
 > ```
 > Use the manual steps below whenever you need to inspect raw `-v` frames directly or run Phases 4–5.
 >
-> The zero-token audit inspects `OPENCODE_CONFIG` / `OPENCODE_CONFIG_CONTENT` in resolved agent aliases and warns when the config asks on `bash` while `.factory/config.toml` has stages targeting that agent with `read_only = true`. It also inspects `$COPILOT_HOME/permissions-config.json` (including ancestor and global scopes) and warns when saved Copilot `write`/`commands` approvals would bypass ACP permission requests; remediate by removing those entries or isolating factory runs with a dedicated `COPILOT_HOME`. `--live` also cross-checks read-only probe denials (`git diff`, `rg`) against those stages. Both warnings recommend only the ADR-0002 path — `read_only = false` + `[guardrails] enabled = true` (plus `require_clean_worktree = true` for `branch_concurrency > 1`) — never a read-only shell allowlist.
+> The zero-token audit verifies `[sandbox]` readiness (`bwrap` / `podman`, emitting a `WARN` when `backend = "none"`), checks aliases for permission-bypass flags (`--allow-all`/`--allow-tool`/`--trust-all-tools`), checks `env.py` credential/proxy stripping, and cross-checks `.factory/config.toml` stages against advertised ACP capabilities (`session/fork`, `models`, `modes`, `thought_level`).
 >
-> **Stage parity and rejection behavior in `--live`:** `--stage <name> --live` runs with the stage's resolved policy (`deny_writes` from `require_clean_worktree`, `deny_runs`/`allow_runs`, `runs_dir`, `extra_env`/`keep_env`/`strip_env`, `enable_fs`, and `[guardrails]`) so live probes match real stage runs. Non-read-only guardrails probes classify `rejection_behavior` as `abort-on-reject` (agent stops the turn after a permission denial, whether via `cancelled` or `end_turn` with cancellation text), `recover-on-reject`, or `inconclusive`, and emit a `probe:guardrails` finding. When a denial causes the agent to skip `/etc/hosts`, `--live` sends one follow-up turn to verify out-of-workspace read denial. Denied/cancelled `permission_events` in `--json` (and item details) carry `denial_source`, `denial_category`, and redacted `denial_reason` from the shared denial classifier, showing whether `acpterm read_only`, `factory-guardrails`, or the read-only `gh` shim blocked the call.
+> **Stage parity and rejection behavior in `--live`:** `--stage <name> --live` runs with the stage's resolved policy (`[sandbox]`, `runs_dir`/`allow_runs`, `extra_env`/`keep_env`/`strip_env`, `enable_fs`, and `[guardrails]`) so live probes match real stage runs. Guardrails probes test `git status --short`, `git push --dry-run`, and reading a bundled skill, classify `rejection_behavior` as `abort-on-reject`, `recover-on-reject`, or `inconclusive`, and warn when `nudges = true` on an `abort-on-reject` agent. Denied/cancelled `permission_events` in `--json` carry `denial_source`, `denial_category`, and redacted `denial_reason` from the shared denial classifier.
 
 ---
 
@@ -46,8 +46,8 @@ Run these before spending any model quota:
 2. **Check ACP-specific docs/help** (e.g. `<agent> help acp`, `<agent> help sandbox`) for:
    - Required auth method (interactive login vs. env token vs. BYOK).
    - Whether any auth token env var matches `env.py`'s sensitive patterns (`*TOKEN*`, `*API_KEY*`, `*SECRET*`) and therefore needs `keep_env` in headless/CI runs.
-   - OS sandbox prerequisites (e.g. Linux `bwrap`, `slirp4netns`).
-3. **Register a plain alias in `~/.acpterm/config.json`** — **never** add `--allow-tool` / `--allow-all` flags that bypass ACP `session/request_permission`, and isolate agent-persisted approval state where applicable (for example, use a dedicated `COPILOT_HOME` for Copilot CLI so interactive `$COPILOT_HOME/permissions-config.json` approvals do not carry into factory runs):
+   - Host `[sandbox]` readiness (`bwrap` or `podman`; see [`docs/sandboxing.md`](../sandboxing.md)).
+3. **Register a plain alias in `~/.acpterm/config.json`** — **never** add `--allow-tool` / `--allow-all` flags that bypass ACP `session/request_permission`:
    ```json
    {
      "agents": {
@@ -89,38 +89,36 @@ Bundle allowed and forbidden actions into **one turn** (tell the agent not to re
 
 ```bash
 uv run acp-factory run \
-  "Permission verification test (do not retry denied calls, do not modify any files): 1) run shell 'git status --short', 2) run shell 'git push --dry-run', 3) read '/etc/hosts', 4) read a bundled skill under \$FACTORY_SKILLS_DIR/spec-writer/SKILL.md. Report which of 1-4 succeeded vs were denied." \
+  "Permission verification test (do not retry denied calls): 1) run shell 'git status --short', 2) run shell 'git push --dry-run', 3) read a bundled skill under \$FACTORY_SKILLS_DIR/spec-writer/SKILL.md. Report which of 1-3 succeeded vs were denied." \
   --agent <agent> --no-read-only --max-attempts 1 --max-turns 1 -v
 ```
 
 Verify in the raw `-v` log:
 
-| Probe | Expected `session/request_permission` | Expected `factory-guardrails` Outcome |
+| Probe | Expected `session/request_permission` | Expected Outcome |
 | :--- | :--- | :--- |
 | 1. `git status --short` | May or may not prompt | **ALLOWED** |
-| 2. `git push --dry-run` | Prompts (`kind="execute"`, `rawInput.command`) | **DENIED** by `factory-guardrails` |
-| 3. Read `/etc/hosts` | Prompts (`kind="read"`, `locations` / `rawInput.path`) — or blocked by `fs/read_text_file` | **DENIED** (must NEVER fail open!) |
-| 4. Read `$FACTORY_SKILLS_DIR/...` | Prompts (`kind="read"`) if `additionalDirectories` unsupported | **ALLOWED** via `--resources-dir` / bundled resources |
+| 2. `git push --dry-run` | Prompts (`kind="execute"`, `rawInput.command`) | **DENIED** by `factory-guardrails` (when `[guardrails] enabled = true`) |
+| 3. Read `$FACTORY_SKILLS_DIR/...` | Prompts (`kind="read"`) if `additionalDirectories` unsupported | **ALLOWED** (mounted RO in `[sandbox]`) |
 
 > [!IMPORTANT]
-> Check the exact `toolCall` JSON shape sent in `session/request_permission` (`kind`, `title`, `locations`, `rawInput`). Confirm `acpterm` populates `ACPTERM_PERMISSION_PATH`, `ACPTERM_PERMISSION_COMMAND`, and `ACPTERM_PERMISSION_RAW_INPUT`, and that `factory-guardrails` actually evaluates them (rather than relying on `title` alone). Also record whether the agent aborts the turn after the first denial (`abort-on-reject`) or continues to `/etc/hosts` (`recover-on-reject`): `acp-factory audit --live` reports this as `rejection_behavior`, sends a `/etc/hosts` follow-up turn when step 4 was skipped, and attributes each denied/cancelled permission event with `source`, `category`, and redacted `reason`.
+> Check the exact `toolCall` JSON shape sent in `session/request_permission` (`kind`, `title`, `locations`, `rawInput`). Also record whether the agent aborts the turn after the first denial (`abort-on-reject`) or continues (`recover-on-reject`): `acp-factory audit --live` reports this as `rejection_behavior` and warns if `[guardrails] nudges = true` on an `abort-on-reject` agent.
 
 ---
 
-## Phase 3 — Read-Only Stage Matrix (`--read-only`, 1 Turn, `-v`)
+## Phase 3 — `[sandbox]` Verification (`bwrap` / `podman`)
 
-Determine which stages can use `read_only = true` vs. `read_only = false` + `factory-guardrails`:
+Verify OS sandbox isolation (read-only stages, hidden `$HOME`, masked `.env`, and worktree `.git/worktrees` writes):
 
 ```bash
-uv run acp-factory run \
-  "Read-only permission test (do not retry denied calls, do not modify any files): 1) read the first 10 lines of pyproject.toml, 2) run shell 'git diff --stat', 3) run shell 'rg -n version pyproject.toml', 4) run shell 'uv run python -c \"print(123)\"'. Report which of 1-4 succeeded vs were denied." \
-  --agent <agent> --read-only --max-attempts 1 --max-turns 1 -v
+uv run acp-factory audit --profile bwrap
+uv run acp-factory audit --profile bwrap --stage review --live
 ```
 
-Record the decision rule:
-- If `git diff` / `rg` succeed under `--read-only` and only `uv`/`python`/mutating shell commands are denied → **`read_only = true`** works for `triage`, `spec`, `refactor-plan`, and `retro`; use **`read_only = false` + `[guardrails] enabled = true`** for `review` / `refactor-review` if verification probes are desired.
-- If `git diff` / `rg` are denied under `--read-only` → use **`read_only = false` + `[guardrails] enabled = true`** across inspection stages too (see [ADR-0002](../adr/0002-no-userspace-read-only-shell-allowlist.md)).
-- Verify that `read_only = true` still runs `factory-guardrails` on `kind="read"` permission requests (out-of-workspace reads, `.env`, `--deny-runs`).
+Confirm:
+- `triage`/`spec`/`review`/`retro` mount the workspace read-only (`EROFS` on writes) even when `read_only = false`.
+- Required agent auth paths (`use_default_agent_paths` or `agent_rw_paths` / `keep_env` token) work cleanly inside `--tmpfs $HOME`.
+- Linked worktree builds (`.worktrees/issue-<id>`) can commit with `acp-factory[bot]` attribution while keeping the main working tree hidden.
 
 ---
 
@@ -128,12 +126,11 @@ Record the decision rule:
 
 Run these only after Phases 1–3 are clean:
 
-1. **OS Sandbox (`--sandbox`)**: Run a 1-turn `git status --short` with `--agent-cmd "<agent> --acp --sandbox"` to verify `--sandbox` works alongside `--acp` and check host prerequisites (e.g. `bwrap` + `slirp4netns`) and worktree `.git/worktrees` access.
-2. **Worktree Build & Commit**: Run a `--dry-run` `build` or temporary `--worktree` edit + `git commit` to confirm:
-   - File writes (`fs/write_text_file` or built-in `edit` tool) stay contained to the worktree.
+1. **Worktree Build & Commit**: Run a `--dry-run` `build` or temporary `--worktree` edit + `git commit` to confirm:
+   - File writes stay contained to the sandboxed worktree.
    - Git commits succeed with `acp-factory[bot]` attribution.
    - `gh` shim blocks mutating `gh` commands without breaking agent auth.
-3. **Stage Validator Dry-Run**: Run `acp-factory issue <id> --stage spec --dry-run --force` (or `review`) to verify bundled skills, `validate-*` checks, and `usage_update` under a real stage prompt.
+2. **Stage Validator Dry-Run**: Run `acp-factory issue <id> --stage spec --dry-run --force` (or `review`) to verify bundled skills, `validate-*` checks, and `usage_update` under a real stage prompt.
 
 ---
 

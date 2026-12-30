@@ -1,34 +1,35 @@
 # Security & Execution Guardrails
 
-`acp-factory` enforces defense-in-depth guardrails around ACP agent sessions, shell checks, GitHub mutations, and worktree state. All enforcement lives in the orchestrator—agents cannot disable or bypass these controls.
+`acp-factory` uses a **sandbox-first** security model ([ADR-0004](adr/0004-os-sandbox-backends.md)):
+
+- **OS sandbox (`[sandbox]` — `bwrap` / `podman`):** Enforces kernel-level filesystem isolation (`--tmpfs $HOME`, read-only workspaces on `triage`/`spec`/`review`/`retro`, `/dev/null` over `.env`, `runs_dir` hidden outside `retro`, and isolated PID namespaces). See [`docs/sandboxing.md`](sandboxing.md).
+- **Subprocess environment isolation & read-only `gh` shim (`env.py`):** Scrubs host credentials and blocks mutating `gh` commands.
+- **Optional ACP permission hook (`acp_factory.runner.guardrails`):** Lightweight token-economy nudges (`rg`/`fd`/lockfiles/noisy dirs/`blocked_paths`) and destructive-command seatbelts (`git push`, `rm -rf`, `gh auth`, `denied_commands`).
+
+All enforcement lives in the orchestrator—agents cannot disable or bypass these controls.
 
 ---
 
 ## 1. ACP Permission Hook (`acp_factory.runner.guardrails`)
 
-When `guardrails.enabled` is `true` (default), [`FactoryACPClient.start()`](../src/acp_factory/acp/client.py) registers `python -m acp_factory.runner.guardrails` as an `acpterm` `permission` hook. Every file access or command permission request is checked before execution. When `guardrails.nudges` is `false`, the hook is registered with `--no-nudges` so token-economy redirect nudges are allowed while security and containment guardrails remain enforced.
+When `guardrails.enabled` is `true` (default), [`FactoryACPClient.start()`](../src/acp_factory/acp/client.py) registers `python -m acp_factory.runner.guardrails` as an `acpterm` `permission` hook. When running inside `[sandbox]` (`bwrap` or `podman`), you may also set `[guardrails] enabled = false` in your sandbox profile to skip the hook entirely and rely on kernel isolation + `env.py`.
 
-### Redirect Nudges vs. Security Guardrails
+### Redirect Nudges vs. Seatbelt Rules
 
-Three denial categories are **redirect nudges** for token economy, not security boundaries: `grep_redirect` (use `rg`), `find_redirect` (use `fd`), and `lockfile_redirect` (read the manifest instead of the lockfile). They are controlled by `[guardrails] nudges` (default `true`), the hook CLI flag `--no-nudges`, and `FACTORY_GUARDRAILS_NUDGES` (`0`/`false`/`no`/`off` disables nudges; `--no-nudges` takes precedence over the environment variable).
+Three denial categories are **redirect nudges** for token economy, not security boundaries: `grep_redirect` (use `rg`), `find_redirect` (use `fd`), and `lockfile_redirect` (read the manifest instead of the lockfile). They are controlled by `[guardrails] nudges` (default `true`), `--no-nudges`, and `FACTORY_GUARDRAILS_NUDGES` (`0`/`false`/`no`/`off` disables nudges; `--no-nudges` takes precedence).
 
-When `nudges = false`, the three nudge checks are skipped in place rather than filtered out after denial, so non-nudge rules are never shadowed: `dangerous_command`, `env_secret`, `outside_workspace`, `runs_dir`, `deny_writes`, `blocked_path`, `noisy_dir`, `custom_denied`, and `missing_path` remain strictly enforced. For example, a lockfile explicitly listed in `blocked_paths` is still denied as `blocked_path`, and a chained command such as `grep -r foo . && cat node_modules/foo` is still denied as `noisy_dir`. Disable nudges for abort-on-reject agents such as GitHub Copilot CLI, which abort the entire turn on `reject_once` and waste a retry attempt on a harmless redirect.
+When `nudges = false`, the three nudge checks are skipped in place so non-nudge rules stay enforced: `dangerous_command`, `blocked_path`, `noisy_dir`, and `custom_denied`. Disable nudges (or disable `[guardrails]` under `[sandbox]`) for abort-on-reject agents such as GitHub Copilot CLI, which terminate the entire turn on `reject_once`.
 
-### Workspace Path Containment (`is_path_contained`)
-- **Workspace boundary:** Relative and symlinked paths are resolved against `ACPTERM_CWD`. Any path outside the active workspace (or worktree) is denied.
-- **Permission payload sources:** The hook reads `ACPTERM_PERMISSION_KIND`, `ACPTERM_PERMISSION_TITLE`, `ACPTERM_PERMISSION_PATH`, `ACPTERM_PERMISSION_COMMAND`, and `ACPTERM_PERMISSION_RAW_INPUT`. For file operations (`read`, `view`, `edit`, `write`, `delete`, `move`), target paths are collected from `ACPTERM_PERMISSION_PATH` plus raw-input fields (`path`, `file_path`, `filePath`, `target_path`, `targetPath`, `source_path`, `sourcePath`, `destination_path`, `destinationPath`, `old_path`, `new_path`, `oldPath`, `newPath`) and from `paths`, `files`, and `locations` list entries. Every extracted path is containment-checked.
-- **Fail closed on missing file targets:** A file operation with no resolvable target path—empty or missing path fields, invalid raw-input JSON, or a non-object payload—is denied with exit code `1` instead of being approved.
-- **Generated lockfiles (redirect nudge):** Reads of `uv.lock`, `poetry.lock`, `package-lock.json`, `pnpm-lock.yaml`, `yarn.lock`, and `Cargo.lock` are denied with a pointer to the corresponding manifest (`pyproject.toml`, `package.json`, or `Cargo.toml`) when `nudges = true` (default). Package managers may still create or update lockfiles. When `nudges = false`, lockfile reads/dumps are allowed unless matched by `noisy_dir` or `blocked_paths`.
-- **Noisy cache/vendor directories:** Reads inside `node_modules`, `__pycache__`, `.pytest_cache`, `.ruff_cache`, `.mypy_cache`, `.ty_cache`, `.tox`, `.nox`, and `.git/objects` are denied. Detection uses workspace-relative path components, so a workspace whose parent directory happens to be named `node_modules` is not affected.
-- **`.venv` stays readable by default:** Agents may inspect `.venv/pyvenv.cfg` and installed sources under `.venv/lib/.../site-packages`. Add `.venv` to `blocked_paths` to opt into blocking it.
-- **External & bundled resources catalogs (read-only):** When `kind` is `read` or `view`, reading from configured `resource_dirs` / `resources_dir` (`--resources-dir` / `FACTORY_RESOURCES_DIRS` / `FACTORY_RESOURCES_DIR`) and `acp-factory`'s package-bundled resources is permitted.
-- **Explicit allowlist:** Paths listed in `[guardrails].allowed_paths` (`--allow-path` / `FACTORY_GUARDRAILS_ALLOWED_PATHS`) are permitted.
-- **Custom blocked paths:** Paths or directories listed in `[guardrails].blocked_paths` (`--block-path` / `FACTORY_GUARDRAILS_BLOCKED_PATHS`) are denied for direct access and file-dump commands.
-- **Run artifact isolation (`--deny-runs` + `--runs-dir`):** In all stages except `retro`, access to the resolved run artifacts directory (`FACTORY_RUNS_DIR` / `runs_dir` / repo-scoped XDG bucket) is denied, even when it lives outside the workspace, inside the workspace, behind a symlink, or under an allowed path. Legacy `.factory/runs/`, `.factory/latest-report.md`, and `.factory/latest-build-notes.md` remain blocked as well.
-- **Read-only run artifact access for `retro` (`--allow-runs --runs-dir`):** The `retro` stage may read transcripts and artifacts inside the resolved `runs_dir`, while writes to an external `runs_dir` stay denied (a workspace-internal custom `runs_dir` is governed by normal workspace containment and `retro`'s `read_only` stage mode). The `runs_dir` is not added to `allowed_paths`, so it never grants external write access.
+### Target Path Filtering (Nudges & `blocked_paths`)
+For file-read requests (`read` / `view`), target paths collected from `ACPTERM_PERMISSION_PATH`, `locations`, and raw-input path fields are checked against:
+- **Generated lockfiles (redirect nudge):** Reads of `uv.lock`, `poetry.lock`, `package-lock.json`, `pnpm-lock.yaml`, `yarn.lock`, and `Cargo.lock` are denied with a pointer to the corresponding manifest (`pyproject.toml`, `package.json`, or `Cargo.toml`) when `nudges = true`.
+- **Noisy cache/vendor directories (`noisy_dir`):** Reads inside `node_modules`, `__pycache__`, `.pytest_cache`, `.ruff_cache`, `.mypy_cache`, `.ty_cache`, `.tox`, `.nox`, and `.git/objects` are denied (checked via workspace-relative path components). `.venv` stays readable by default unless added to `blocked_paths`.
+- **Custom blocked paths (`blocked_path`):** Workspace-relative or absolute paths listed in `[guardrails].blocked_paths` (`--block-path` / `FACTORY_GUARDRAILS_BLOCKED_PATHS`) are denied for direct access and file-dump commands.
 
-### Command & Sensitive Path Filtering (`is_command_safe`)
-For `execute` / `command` / `bash` and untyped (`""` / `unknown`) requests, every non-empty candidate from `ACPTERM_PERMISSION_COMMAND`, raw-input `command` / `cmd` (a string or an argv string list joined with `shlex.join`), `ACPTERM_PERMISSION_PATH` (command kinds only), and `ACPTERM_PERMISSION_TITLE` is checked, so a benign title or path cannot mask a dangerous command. Commands are checked against:
+*(Host filesystem containment, `.env` masking, `runs_dir` isolation, and read-only stage enforcement are handled by `[sandbox]`, not by `guardrails.py`. `[guardrails].allowed_paths` is retained only as a deprecated no-op for backwards config compatibility.)*
+
+### Command Filtering (`is_command_safe`)
+For `execute` / `command` / `bash` and untyped requests, every non-empty candidate from `ACPTERM_PERMISSION_COMMAND`, raw-input `command` / `cmd`, `ACPTERM_PERMISSION_PATH` (command kinds only), and `ACPTERM_PERMISSION_TITLE` is checked against:
 
 - **Built-in dangerous command patterns (`DANGEROUS_COMMAND_PATTERNS`):**
   - Privilege escalation: `sudo`, `su`, `doas`
@@ -36,19 +37,13 @@ For `execute` / `command` / `bash` and untyped (`""` / `unknown`) requests, ever
   - Remote script piping: `curl ... | sh`, `wget ... | bash` (and `zsh`/`dash`/`ash`)
   - Disk/filesystem formatting: `mkfs*`, `newfs_*`, `wipefs`, `parted`, `fdisk`, `gdisk`, `sgdisk`, `cryptsetup`
   - Raw device writes: `dd ... of=/dev/...`
-  - Destructive or unauthorized git operations: `git push`, `git reset --hard`, `git clean -f` / `--force`
+  - Destructive or unauthorized git/GitHub operations: `git push`, `git reset --hard`, `git clean -f` / `--force`, `gh auth`
   - System power commands: `shutdown`, `reboot`, `poweroff`, `init 0`
-  - Output redirection (`>` / `>>`) into `/dev/sd*`, `/dev/nvme*`, `/etc/`, `/boot/`, `/root/`, `~/.ssh/`, `~/.aws/`, `~/.gnupg/`, `~/.config/gh/`, `~/.config/gcloud/`
-- **Sensitive host paths (`SENSITIVE_HOST_PATHS`):**
-  - `/etc/shadow`, `/etc/passwd`, `/etc/sudoers`
-  - `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.kube`, `~/.docker/config.json`, `~/.config/gh`, `~/.config/gcloud`
-- **Dotenv secret files:** `.env` and `.env.*` (e.g., `.env.local`, `.env.production`) are blocked for both path access and shell commands, while safe templates (`.env.example`, `.env.sample`, `.env.template`) remain allowed.
-- **Lockfile & cache dumps:** File-dump commands (`cat`, `head`, `tail`, `less`, `more`) targeting generated lockfiles (a redirect nudge, honored only when `nudges = true`), noisy cache/vendor directories, or configured `blocked_paths` are denied. Wrapper invocations such as `bash -c 'cat uv.lock'`, `xargs cat uv.lock`, and `eval 'head package-lock.json'` are inspected. Non-dump commands such as `ls .venv/bin` and reads of `.venv` sources remain permitted.
-- **Broad recursive `grep` redirection (redirect nudge):** When `rg` (ripgrep) is available on `PATH` and `nudges = true`, workspace-wide recursive `grep`/`egrep`/`fgrep` forms (`-r`, `-R`, `-rn`, `--recursive`, `--dereference-recursive`) targeting an omitted path, `.`, `./`, `$PWD`, `${PWD}`, or the workspace root are denied with a message pointing to `rg`, which respects `.gitignore` and skips `.venv`/cache directories automatically. Targeted subdirectory or file scans (e.g. `grep -rn foo src/`) remain permitted, mirroring broad `find`. If `rg` is unavailable or `nudges = false`, recursive `grep` is permitted.
-- **Broad `find` redirection (redirect nudge):** When `fd` (or `fdfind`) is available on `PATH` and `nudges = true`, workspace-wide `find` invocations (`find`, `find .`, `find ./`, `find $PWD`) without `-maxdepth` or with `-maxdepth` greater than 1 are denied in favour of `fd`. Shallow bounded scans (`find . -maxdepth 1`) and targeted subdirectory scans (`find src -name '*.py'`) remain permitted. When `nudges = false`, broad `find` is permitted.
-- **Environment-dumping commands:** Bare `env` / `/usr/bin/env` (no target command), bare `printenv` / `/usr/bin/printenv` (no specific variable names), `export` / `export -p`, and inline Python `-c` probes that dump `os.environ` / `os.environb` are blocked. Inline Python is also checked through module aliases (`import os as o`) and imported names (`from os import environ` / `from os import environ as e`). The check also descends through shell prefixes and wrappers (`eval`, `command`, `builtin`, `time`, `exec`, `nice`, `nohup`, `xargs`, `busybox env`), including shells whose `-c` is bundled into a short-flag cluster (`bash -lc 'env'`), and process substitution (`cat <(env)`), so one-word prefixes cannot bypass it. Launcher forms such as `env FOO=bar pytest`, specific-variable queries such as `printenv USER`, assignments such as `export FOO=bar`, single-variable Python reads such as `os.environ.get("USER")`, and repository searches such as `rg os.environ` remain allowed.
-- **Custom denied patterns:** Case-insensitive substring matches from `[guardrails].denied_commands` (`--deny-cmd` / `FACTORY_GUARDRAILS_DENIED_COMMANDS`).
-- **Run artifact commands (`--deny-runs`):** Shell commands referencing `.factory/runs`, `.factory/latest-report.md`, `.factory/latest-build-notes.md`, `$FACTORY_RUNS_DIR`, the default `acp-factory/runs` bucket, or the resolved `runs_dir` (including its `~` form under `$HOME`) are blocked outside `retro`. Boundary-checked matching keeps sibling directories such as `<runs_dir>-other` readable.
+  - Output redirection (`>` / `>>`) into system/credential paths (`/dev/sd*`, `/dev/nvme*`, `/etc/`, `/boot/`, `/root/`, `~/.ssh/`, `~/.aws/`, `~/.gnupg/`, `~/.config/gh/`, `~/.config/gcloud/`)
+- **Lockfile & cache dumps:** File-dump commands (`cat`, `head`, `tail`, `less`, `more`) targeting generated lockfiles (when `nudges = true`), noisy cache/vendor directories, or configured `blocked_paths` are denied, including wrapped forms (`bash -c`, `xargs`, `env -S`, `eval`).
+- **Broad recursive `grep` redirection (redirect nudge):** When `rg` is on `PATH` and `nudges = true`, workspace-wide recursive `grep`/`egrep`/`fgrep` forms targeting `.`, `./`, `$PWD`, `${PWD}`, or the workspace root are denied in favour of `rg`. Targeted subdirectory scans remain permitted.
+- **Broad `find` redirection (redirect nudge):** When `fd` (or `fdfind`) is on `PATH` and `nudges = true`, workspace-wide `find` invocations without `-maxdepth` (or `-maxdepth > 1`) are denied in favour of `fd`. Shallow or subdirectory scans remain permitted.
+- **Custom denied patterns (`custom_denied`):** Case-insensitive substring matches from `[guardrails].denied_commands` (`--deny-cmd` / `FACTORY_GUARDRAILS_DENIED_COMMANDS`).
 
 ---
 
@@ -116,18 +111,19 @@ ACP does not define a protocol-wide read-only shell mode. When `read_only = true
 - Agents like `opencode` run read-only shell commands (`git diff`, `git log`, `rg`) internally without sending `session/request_permission`, so they work out of the box.
 - Stricter agents like `copilot` send `session/request_permission(kind="execute")` for every shell command, so `git diff` is denied in `review`, `spec`, `triage`, or `retro`.
 
-**Recommended setup for Copilot (see [ADR-0002](adr/0002-no-userspace-read-only-shell-allowlist.md) and [`docs/agents/copilot.md`](agents/copilot.md)):** keep a single plain `"copilot": "copilot --acp"` alias in `~/.acpterm/config.json` (no `--allow-tool` flags) and set `read_only = false` with `[guardrails] enabled = true` on Copilot stages (including `[checks.security]`):
+**Recommended setup for Copilot / Kiro (see [ADR-0002](adr/0002-no-userspace-read-only-shell-allowlist.md), [ADR-0004](adr/0004-os-sandbox-backends.md), and [`docs/agents/copilot.md`](agents/copilot.md)):** keep a plain alias in `~/.acpterm/config.json` (no `--allow-tool` flags), set `read_only = false` on stages that run shell commands, and enable `[sandbox] backend = "bwrap"` (or `"podman"`) in your machine profile:
 
 ```toml
-[guardrails]
-enabled = true
+[sandbox]
+backend = "bwrap"
 
 [stages.review]
 agent = "copilot"
 read_only = false
+require_clean_worktree = true
 ```
 
-In this mode, every path and shell command passes through `factory-guardrails` (blocking `git push`, `rm -rf`, `.env`, env dumps, and out-of-workspace writes), `review` still enforces its pre-publish clean-worktree and `HEAD` SHA integrity check, and reviewers can run `pytest`/`python` verification probes. Layer Copilot's OS-level `--sandbox` on top when supported by the host. If you also use Copilot CLI interactively on the same machine, isolate factory sessions with a dedicated `COPILOT_HOME` (see [`docs/agents/copilot.md`](agents/copilot.md#2-acpterm-configuration-acptermconfigjson)) so saved interactive approvals in `$COPILOT_HOME/permissions-config.json` do not silently bypass `factory-guardrails`. *(If you specifically require `read_only = true` with Copilot without `--sandbox`, a narrow `copilot-ro` `--allow-tool` alias remains a legacy fallback, keeping in mind that `--allow-tool` bypasses `factory-guardrails`.)*
+In this mode, the OS sandbox mounts the workspace read-only on `triage`/`spec`/`review`/`retro` (and masks `.env`, `$HOME`, and `runs_dir`), `review` enforces its pre-publish clean-worktree and `HEAD` SHA integrity check, and reviewers can run `pytest`/`python` verification probes safely.
 
 ---
 
@@ -144,7 +140,6 @@ In this mode, every path and shell command passes through `factory-guardrails` (
 [guardrails]
 enabled = true
 nudges = true
-allowed_paths = []
 blocked_paths = []
 denied_commands = []
 
@@ -159,6 +154,6 @@ max_diff_lines = 1000
 diff_ignore_patterns = ["*.snap", "docs/generated/*"]
 ```
 
-`nudges` defaults to `true` and can be overridden per named profile under `[guardrails]` in `.factory/profiles/<name>.toml`; omitting it in a profile preserves the base value. Set `nudges = false` for abort-on-reject agents (such as GitHub Copilot CLI) that terminate the whole turn on `reject_once`; security and containment guardrails stay active.
+`nudges` defaults to `true` and can be overridden per named profile under `[guardrails]` in `.factory/profiles/<name>.toml`; omitting it in a profile preserves the base value. Set `nudges = false` (or `enabled = false` when `[sandbox]` is active) for abort-on-reject agents such as GitHub Copilot CLI.
 
 `blocked_paths` entries may be workspace-relative (e.g. `dist`, `.venv`, `vendor/generated`) or absolute directories. They apply to both direct file access and file-dump commands, even when `nudges = false`.
