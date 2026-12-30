@@ -77,7 +77,7 @@ Avoid chatty prose and bloated, 20-box Mermaid sequence diagrams that merely reh
    ```diff
     src/
     ├── runner/
-   +│   └── checks.py
+   +│   └── checks.ext
    ```
 > *Use Mermaid diagrams ONLY when illustrating multi-process or multi-service protocol choreography, never for standard intra-service sequential calls.*
 

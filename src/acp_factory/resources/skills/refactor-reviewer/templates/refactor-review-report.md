@@ -11,7 +11,7 @@
 | Documentation Pointer Sync | PASS / FAIL | `<AGENTS.md / docs updated or N/A>` |
 
 ### Findings
-1. `[blocking|major|minor]` `[unambiguous|needs_human]` `path/to/file.py:123`
+1. `[blocking|major|minor]` `[unambiguous|needs_human]` `path/to/file.ext:123`
    - **Problem**: <factual description of the defect>
    - **Impact**: <what behavior or boundary is compromised>
    - **Fix**: <concrete action to resolve>

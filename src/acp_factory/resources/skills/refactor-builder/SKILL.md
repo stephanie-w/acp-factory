@@ -17,13 +17,13 @@ Use this skill during the `refactor-apply` stage to execute an approved Refactor
    - Read `AGENTS.md` / `CLAUDE.md` and the approved Refactor Contract (`## Invariant`, `## Target Seam & Dependency Direction`, `## Compatibility & Re-export Policy`, `## Files to Touch`, `## Baseline & Seam Tests`, `## Decisions`).
    - If `## Latest PR Review Findings`, `## PR Review Feedback`, or `## Human Review Comments` are present, fix every actionable finding (`[blocking]`, `[major]`, and `[minor]`) at its root cause plus obvious variants.
 2. **Baseline Green First**:
-   - Before editing production code, run the baseline verification command from `## Baseline & Seam Tests` (e.g., `just typecheck && just test-fast`) and record the exact passing summary.
+   - Before editing production code, run the targeted baseline verification command from `## Baseline & Seam Tests` and record the exact passing summary.
    - If baseline tests are missing coverage for a seam you are about to move, add characterization tests FIRST and verify they pass on the unmodified code.
 3. **Behavior-Preserving Structural Move**:
    - Execute the move strictly within `## Files to Touch`. Do NOT slip in bug fixes, feature tweaks, or opportunistic formatting/rewrites outside the contract.
    - Enforce `## Compatibility & Re-export Policy` verbatim: preserve declared public re-exports and migrate declared internal callers cleanly.
    - Keep dependency direction strictly acyclic (no circular imports or runtime-only import hacks unless explicitly justified by the contract).
-   - **Feedback Cadence**: Use a tight inner loop (`uv run pytest tests/test_focused.py`) during the move, then run the full project verification suite (`just fix`, `just typecheck`, `just test-fast`) once before self-review and commit.
+   - **Feedback Cadence**: Use a tight inner loop (focused seam tests from the repository's test runner) during the move. Before self-review and commit, satisfy the repository's configured checks (`## Verification Checks`, `AGENTS.md`, and repo instructions) without redundantly re-running a full project test suite that the orchestrator already runs under `## Verification Checks`.
 4. **Never Weaken Existing Tests**:
    - Do not delete, skip, loosen, or mock away existing behavior assertions to make the refactor pass.
    - Only update import paths or internal patch targets when explicitly moving a symbol, and add direct unit tests for the newly extracted seam.

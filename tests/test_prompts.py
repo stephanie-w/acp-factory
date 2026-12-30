@@ -112,7 +112,7 @@ def test_build_initial_prompt_forbids_skill_tool_and_subagent_delegation() -> No
 
 
 def test_build_initial_prompt_warns_against_broad_root_globs() -> None:
-    """Tool discipline warns against root globs that ignore .gitignore and dump .venv."""
+    """Tool discipline warns against root globs that ignore .gitignore and dump dependency/cache trees."""
     prompt = prompts.build_initial_prompt("Review diff", [], report_only=True)
     discipline = prompt.split("## Tool & Token Discipline (First Priority)", 1)[
         1

@@ -35,8 +35,8 @@ Look for evidence-backed improvement candidates in these categories:
    - *Action*: Propose a 1–2 line **navigation pointer** in `AGENTS.md` (or a codebase map) when the agent wasted turns hunting for where something lives.
 
 2. **Automated Checks (Highest Leverage)**:
-   - Did the agent or reviewer catch a mistake that a deterministic check (`[checks.*]`, linter rule, typecheck, schema/template validator, or `just` recipe) could catch automatically?
-   - Read the repo's existing check commands first (`pyproject.toml`, `justfile`, `.factory/config.toml`, CI workflows) so an existing check that sits unwired is wired up rather than reinvented.
+   - Did the agent or reviewer catch a mistake that a deterministic check (`[checks.*]`, linter rule, typecheck, schema/template validator, or task-runner recipe) could catch automatically?
+   - Read the repo's existing check commands first (repo manifests, task runners, `.factory/config.toml`, CI workflows) so an existing check that sits unwired is wired up rather than reinvented.
    - *Rule*: Any **mechanical** requirement (syntactic pattern, forbidden API/path, required heading/status format, import boundary) gets a **deterministic check**, full stop—never a prose instruction.
 
 3. **Coding Standards & Reviewer Rubric**:
@@ -66,4 +66,4 @@ Look for evidence-backed improvement candidates in these categories:
 Present findings ordered by **impact / severity** (`HIGH`, `MEDIUM`, `LOW`). Omit any category that has no evidence-backed finding. For every finding, include:
 1. **Category & Severity**: e.g., `[HIGH] Automated Checks` or `[MEDIUM] Navigation`
 2. **Evidence**: Exact run ID, transcript turn, check failure, or file/command that demonstrated the friction.
-3. **Proposed Fix (Unified Diff)**: Exact `diff` targeting the specific file (`AGENTS.md`, `.factory/config.toml`, `justfile`, or skill/prompt file).
+3. **Proposed Fix (Unified Diff)**: Exact `diff` targeting the specific file (`AGENTS.md`, `.factory/config.toml`, task runner config, or skill/prompt file).

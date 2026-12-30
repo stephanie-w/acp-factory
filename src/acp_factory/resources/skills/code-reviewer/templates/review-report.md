@@ -7,7 +7,7 @@
 | AC-1 | PASS / FAIL | `<repo-relative file:line and test name>` |
 
 ### Findings
-1. `[blocking|major|minor]` `[unambiguous|needs_human]` `path/to/file.py:123`
+1. `[blocking|major|minor]` `[unambiguous|needs_human]` `path/to/file.ext:123`
    - **Problem**: <factual description of the defect>
    - **Impact**: <what breaks or goes wrong>
    - **Fix**: <concrete action to resolve>

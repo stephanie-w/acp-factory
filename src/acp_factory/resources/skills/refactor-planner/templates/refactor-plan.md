@@ -10,8 +10,8 @@
 ## Target Seam & Dependency Direction
 ```diff
  src/package/
- ├── existing_module.py   (delegates to new seam; no reverse import)
-+└── new_seam.py          (owns cohesive responsibility; depends only on lower layers)
+ ├── existing_module.ext  (delegates to new seam; no reverse import)
++└── new_seam.ext         (owns cohesive responsibility; depends only on lower layers)
 ```
 - **Dependency Direction:** `<caller> -> <new_seam> -> <lower_layer>` (acyclic; verify no circular imports).
 - **Seam Depth:** <Why this boundary hides real complexity rather than acting as a shallow pass-through wrapper.>
@@ -21,13 +21,13 @@
 - **Internal Caller Migration:** <List internal modules/tests updated to import from the new seam directly.>
 
 ## Files to Touch
-- `path/to/new_module.py` — (new) <cohesive responsibility extracted>
-- `path/to/existing_module.py` — <delegate to new module, remove extracted code>
-- `tests/test_seam.py` — <characterization / seam tests>
+- `path/to/new_module.ext` — (new) <cohesive responsibility extracted>
+- `path/to/existing_module.ext` — <delegate to new module, remove extracted code>
+- `tests/test_seam.ext` — <characterization / seam tests>
 - `AGENTS.md` — <update codebase map / module pointers if affected>
 
 ## Baseline & Seam Tests
-- **Baseline command (must pass before edits):** `<e.g. just typecheck && just test-fast>`
+- **Baseline command (must pass before edits):** `<targeted baseline verification command for the seam>`
 - **Targeted seam tests:** `<existing or new tests pinning the invariant and new seam boundary>`
 
 ## Decisions
