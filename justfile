@@ -89,7 +89,7 @@ test-cov:
 
 # Run fast tests only (skips slow markers)
 test-fast:
-    uv run pytest -n auto -v -m "not slow"
+    uv run pytest -n auto -q -m "not slow"
 
 # ========== SECURITY ==========
 

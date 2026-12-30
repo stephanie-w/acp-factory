@@ -38,12 +38,12 @@ agent = "opencode"
 mode = "build"
 model = "deepseek/deepseek-flash"
 read_only = false
-pre = ["uv sync --frozen", "uv run --frozen pytest -n auto -x -q -m 'not slow'", "uv run --frozen ruff format", "uv run --frozen ruff check", "uv run --frozen ty check", "if [ -f apm.yml ]; then apm install --frozen; fi", "if [ -f apm.yml ]; then apm audit --ci; fi"]
+pre = ["uv sync --frozen", "uv run --frozen pytest -n auto -x -q -m 'not slow'", "uv run --frozen ruff format --check", "uv run --frozen ruff check", "uv run --frozen ty check", "if [ -f apm.yml ]; then apm install --frozen; fi", "if [ -f apm.yml ]; then apm audit --ci; fi"]
 persona = "agents/implementer.agent.md"
 skills = ["tdd-builder"]
 instructions = [".factory/instructions/python-testing.md"]
 prompt = "prompts/build.md"
-checks = ["lint", "test"]
+checks = ["lint", "typecheck", "test"]
 thought_max_chars = 100
 
 [stages.build.env]
@@ -125,12 +125,12 @@ mode = "build"
 model = "deepseek/deepseek-flash"
 read_only = false
 worktree = true
-pre = ["uv sync --frozen", "uv run --frozen pytest -n auto -x -q -m 'not slow'", "uv run --frozen ruff format", "uv run --frozen ruff check", "uv run --frozen ty check", "if [ -f apm.yml ]; then apm install --frozen; fi", "if [ -f apm.yml ]; then apm audit --ci; fi"]
+pre = ["uv sync --frozen", "uv run --frozen pytest -n auto -x -q -m 'not slow'", "uv run --frozen ruff format --check", "uv run --frozen ruff check", "uv run --frozen ty check", "if [ -f apm.yml ]; then apm install --frozen; fi", "if [ -f apm.yml ]; then apm audit --ci; fi"]
 persona = "agents/implementer.agent.md"
 skills = ["refactor-builder"]
 instructions = [".factory/instructions/python-testing.md"]
 prompt = "prompts/refactor-apply.md"
-checks = ["lint", "test"]
+checks = ["lint", "typecheck", "test"]
 thought_max_chars = 100
 
 [stages.refactor-apply.env]
@@ -175,7 +175,10 @@ command = "uv run --frozen python \"$FACTORY_SKILLS_DIR/code-reviewer/scripts/va
 command = "uv run --frozen python \"$FACTORY_SKILLS_DIR/security-auditor/scripts/validate_security.py\" \"$FACTORY_RESPONSE_FILE\""
 
 [checks.lint]
-command = "base=\"${FACTORY_BASE_BRANCH:-main}\"; ref=$(git rev-parse --verify --quiet \"$base\" >/dev/null && printf '%s' \"$base\" || printf 'origin/%s' \"$base\"); git diff --name-only --diff-filter=ACMR \"$ref\" -- '*.py' | xargs -r uv run --frozen ruff check"
+command = "base=\"${FACTORY_BASE_BRANCH:-main}\"; ref=$(git rev-parse --verify --quiet \"$base\" >/dev/null && printf '%s' \"$base\" || printf 'origin/%s' \"$base\"); git diff --name-only --diff-filter=ACMR \"$ref\" -- '*.py' | xargs -r uv run --frozen ruff check && git diff --name-only --diff-filter=ACMR \"$ref\" -- '*.py' | xargs -r uv run --frozen ruff format --check"
+
+[checks.typecheck]
+command = "uv run --frozen ty check"
 
 [checks.test]
 command = "uv run --frozen pytest -n auto -m 'not slow'"

@@ -35,6 +35,7 @@ This document defines the **mandatory operational behaviors and protocols** for 
 	just test-fast
     ```
 	 You can also `uv run pytest` to run specific test(s).
+    *Autonomous `acp-factory` runs*: run focused tests (`uv run pytest <path> -q`) plus fast `just fix && just typecheck` before committing, and skip running the full `just test-fast` suite inside your turn when `[checks.test]` is listed under `## Verification Checks` (the orchestrator runs it once deterministically after commit).
     *Do NOT run tests or linters for documentation-only, markdown, or text changes.*
     *Fix all errors reported by these linting and typechecking tools before asking the user to review.*
 4.  **UI Testing Protocol**: For UI implementations that require user interaction (modals, keyboard navigation, visual layout), explicitly ask the user to test before marking tasks complete. Create test scripts in `demos/` directory when debugging complex UI issues.
@@ -149,7 +150,7 @@ Before signaling completion, verify:
 ### Check & Validator Wiring
 - Stage check commands: `.factory/config.toml` `[checks.<name>]` vs bundled defaults in `src/acp_factory/cli.py`.
 - Validator scripts live in `$FACTORY_SKILLS_DIR/<skill>/scripts/validate_*.py` (bundled under `src/acp_factory/resources/skills/<skill>/scripts/`, e.g. `issue-triage/scripts/validate_triage.py`).
-- `justfile` recipes (`just test`, `just test-fast`, `just fix`, `just typecheck`) vs `[checks.*]` — note `[checks.test]` runs `pytest -m 'not slow'`.
+- `justfile` recipes (`just test`, `just test-fast`, `just fix`, `just typecheck`) vs `[checks.*]` — `[checks.lint]` runs diff-scoped `ruff check` + `ruff format --check`, `[checks.typecheck]` runs `ty check`, and `[checks.test]` runs `pytest -m 'not slow'`.
 - `<runs-dir>/latest/` is a symlink pointing to the most recent run directory for every completed non-dry-run stage (use `<runs-dir>/latest/attempt-1/transcript.summary.json` directly with `jq`).
 - `<runs-dir>/latest-report-issue-<n>.md` / `latest-report-branch-<slug>.md` and `latest-build-notes-issue-<n>.md` / `latest-build-notes-branch-<slug>.md` are scoped stage pointers (symlinks with a plain-copy fallback); unscoped `latest-*.md` is written only when neither issue nor branch is known. Standalone `acp-factory review` injects prior build notes only when the build run's recorded `branch` (and `head_sha` when both are present) matches, preventing stale-note leakage.
 - `history` (including `--fleet`), `inspect`, and `stats` read the resolved `runs_dir` and still surface legacy `<workspace>/.factory/runs/` entries (resolved `run_id`s win collisions).
