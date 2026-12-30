@@ -212,13 +212,10 @@ def _format_denied_permissions_section(
         else:
             lines.append(f"- `{kind}`: `{title}`")
     has_outside_workspace = any(
-        category == "outside_workspace"
-        or (
-            not source
-            and not category
-            and kind.lower() in ("read", "view", "edit", "write", "delete", "move")
-            and title.startswith("/")
-        )
+        not source
+        and not category
+        and kind.lower() in ("read", "view", "edit", "write", "delete", "move")
+        and title.startswith("/")
         for kind, title, source, category, _reason in denied_items
     )
     if workspace is not None and has_outside_workspace:

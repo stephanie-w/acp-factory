@@ -176,8 +176,7 @@ def test_review_prime_prompt_is_read_only_diff_primer() -> None:
     assert "git diff" in text
     assert "read-only" in text.lower()
     assert "STATUS:" not in text
-    assert ".factory/runs/" in text
-    assert "prior stage transcripts" in text
+    assert "Do not emit a review or security verdict" in text
 
 
 def test_review_prompt_owns_code_reviewer_only() -> None:
@@ -746,9 +745,7 @@ def test_skill_backed_prompts_slim_and_preserve_stage_boundaries(
     assert not text.lstrip().startswith("Execute the ")
     assert f"Execute the `{skill_name}` skill" not in text
 
-    if prompt_name != "retro.md":
-        assert "Do NOT read `.factory/runs/`" in text
-        assert "prior stage transcripts" in text
+    assert ".factory/runs/" not in text
     if prompt_name in {
         "review.md",
         "security.md",

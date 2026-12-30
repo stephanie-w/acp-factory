@@ -256,8 +256,13 @@ def test_build_denial_abort_retry_prompt_formats_attribution_and_redaction(
                 "title": "",
                 "outcome": "denied",
                 "denial_source": "factory-guardrails",
-                "denial_category": "outside_workspace",
-                "denial_reason": f"[guardrails] DENIED: path {secret} is outside workspace",
+                "denial_category": "blocked_path",
+                "denial_reason": f"[guardrails] DENIED: path {secret} is blocked",
+            },
+            {
+                "kind": "read",
+                "title": "/parent/repo/secret.py",
+                "outcome": "denied",
             },
             {
                 "kind": "execute",
@@ -296,7 +301,7 @@ def test_build_denial_abort_retry_prompt_formats_attribution_and_redaction(
     assert "[REDACTED]" in prompt
     assert "## Denied Tool Calls from Previous Attempt" in prompt
     assert "`read`: `(unnamed)` — denied by `factory-guardrails`" in prompt
-    assert "path [REDACTED] is outside workspace" in prompt
+    assert "path [REDACTED] is blocked" in prompt
     assert (
         "`execute`: `grep -rn needle .` — denied by `factory-guardrails`: use 'rg' instead"
         in prompt
@@ -335,12 +340,17 @@ def test_build_retry_prompt_preserves_denial_section_and_check_details(
         denied_permissions=[
             {
                 "kind": "read",
+                "title": "/parent/repo/file.py",
+                "outcome": "denied",
+            },
+            {
+                "kind": "read",
                 "title": "",
                 "outcome": "denied",
                 "denial_source": "factory-guardrails",
-                "denial_category": "outside_workspace",
-                "denial_reason": "outside workspace",
-            }
+                "denial_category": "blocked_path",
+                "denial_reason": "blocked path",
+            },
         ],
         workspace=tmp_path,
     )
@@ -349,8 +359,7 @@ def test_build_retry_prompt_preserves_denial_section_and_check_details(
     assert "### Error Output / Trace" in prompt
     assert "## Denied Tool Calls from Previous Attempt" in prompt
     assert (
-        "`read`: `(unnamed)` — denied by `factory-guardrails`: outside workspace"
-        in prompt
+        "`read`: `(unnamed)` — denied by `factory-guardrails`: blocked path" in prompt
     )
     assert f"Active workspace: `{tmp_path.resolve()}`" in prompt
 

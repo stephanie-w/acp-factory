@@ -685,17 +685,11 @@ def test_build_retry_prompt_includes_prior_guardrail_denials_and_workspace(
                 "kind": "read",
                 "title": "/parent/repo/src/acp_factory/ui/display.py",
                 "outcome": "denied",
-                "denial_source": "factory-guardrails",
-                "denial_category": "outside_workspace",
-                "denial_reason": "[guardrails] DENIED: Target path '/parent/repo/src/acp_factory/ui/display.py' escapes workspace",
             },
             {
                 "kind": "read",
                 "title": "/parent/repo/src/acp_factory/ui/display.py",
                 "outcome": "denied",
-                "denial_source": "factory-guardrails",
-                "denial_category": "outside_workspace",
-                "denial_reason": "[guardrails] DENIED: Target path '/parent/repo/src/acp_factory/ui/display.py' escapes workspace",
             },
             {
                 "kind": "execute",
@@ -705,12 +699,8 @@ def test_build_retry_prompt_includes_prior_guardrail_denials_and_workspace(
         ],
     )
     assert "## Denied Tool Calls from Previous Attempt" in prompt
-    assert (
-        "- `read`: `/parent/repo/src/acp_factory/ui/display.py` — denied by `factory-guardrails`: "
-        "Target path '/parent/repo/src/acp_factory/ui/display.py' escapes workspace"
-        in prompt
-    )
-    assert prompt.count("escapes workspace") == 1
+    assert "- `read`: `/parent/repo/src/acp_factory/ui/display.py`" in prompt
+    assert prompt.count("/parent/repo/src/acp_factory/ui/display.py") == 1
     assert "rg -n foo src/" not in prompt
     assert f"Active workspace: `{ws.resolve()}`" in prompt
     assert "never copy a parent-repository path prefix from `# Active Skills`" in prompt
