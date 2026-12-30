@@ -13,6 +13,7 @@ Each experiment follows the reproducible A/B measurement workflow in [`docs/tran
 | [EXP-001](#exp-001-sandboxed-single-tool-bash-only-agent-execution) | Sandboxed Single-Tool (`bash`-Only) Agent Execution | `Proposed` | `spec`, `review`, `build` | — |
 | [EXP-002](#exp-002-cli-code-indexer-skill-for-token-efficient-exploration) | CLI Code-Indexer Skill (`code-indexer-cli`) for Exploration | `Concluded (Pivot)` | `spec` | Passive skill adoption too inconsistent; pivot to deterministic pre-injection |
 | [EXP-003](#exp-003-deterministic-turn-1-outline-pre-injection-context_commands) | Deterministic Turn-1 Outline Pre-Injection (`context_commands`) | `Validated` | `spec`, `review` | Shipped via [#230](https://github.com/stephanie-w/acp-factory/issues/230) (`spec` -25% tokens/-38% time; `review` -6.2% tokens/-7.5% cost) |
+| [EXP-004](#exp-004-behavioral-anomaly-guardrail--external-diagnostician-session-reset) | Behavioral Anomaly Guardrail & External Diagnostician Session Reset | `Proposed` | `triage`, `spec`, `build`, `review` | Offline Layer-1 probe ([`demos/anomaly_probe.py`](../demos/anomaly_probe.py)) validated on 423 historical attempts |
 
 ---
 
@@ -144,3 +145,70 @@ Running bounded, operator-configured `context_commands` (such as `code-indexer o
 
 ### Outcome
 Validated and shipped as generic, language-agnostic `StageConfig.context_commands` / `FactoryConfig.context_commands` in [#230](https://github.com/stephanie-w/acp-factory/issues/230) (strictly capped at 16,000 chars total, 30s timeout per command, injected into unbranched, `prime`, and non-forked branch sessions).
+
+---
+
+## EXP-004: Behavioral Anomaly Guardrail & External Diagnostician Session Reset
+
+- **Status**: `Proposed` *(Layer-1 offline probe completed)*
+- **Date**: 2026-12-30
+- **Related**: [ADR-0004](adr/0004-os-sandbox-backends.md), [`docs/token-economy.md`](token-economy.md), [`demos/anomaly_probe.py`](../demos/anomaly_probe.py)
+
+### Hypothesis
+Even after OS sandboxing (`bwrap`/`podman`) and auto-approval eliminate permission-denial loops, agents can still enter **non-permission deaf loops and dead ends** (hallucinating non-existent libraries and scanning `.venv`/`.cache/uv`, repeating broken regex/shell queries, or oscillating on fixes while anchored to polluted earlier context).
+
+A two-layer mechanism can detect and recover from these pathologies with **$0 overhead on healthy runs**:
+
+1. **Layer 1 — Deterministic Behavioral Anomaly Guardrail (Zero-Token Tripwire)**:
+   Score tool-call trajectories (both offline in `stats`/`retro` and incrementally mid-turn via `stream_observer`) using **agent-, model-, and config-invariant pathology features** rather than raw token or tool counts alone.
+2. **Layer 2 — External "Fresh-Eyes" Diagnostician + Clean-Slate Session Reset**:
+   Triggered *only* on Layer-1 anomaly or failed attempt `>= 2`. A cheap, read-only, 1-shot subagent (zero repo tools) inspects `transcript.summary.json` + the triggered anomaly metrics + `git diff --stat` + failing check output, decides `continue | reset | stop`, and emits a short 5–10 line external diagnosis. On `reset`, the orchestrator drops the poisoned ACP session and resumes in a **fresh ACP session** seeded with `task + git diff --stat + failing check + diagnosis`.
+
+### Critical Caveat: Cross-Agent, Cross-Model & Cross-Config Domain Shift
+Training or tuning an outlier detector across heterogeneous `acp-factory` deployments faces severe **covariate shift**:
+- **Different ACP agents** use completely different tool shapes (`kiro` routes reads/searches through `execute` shell calls, whereas `opencode` and `agy` use native `read`/`search`/`edit`; `kiro` also reports `usage.tokens == 0`).
+- **Different models & thinking effort** (`deepseek-flash` vs. `deepseek-v4-pro` vs. `gemini-4-neon` at `low`/`medium`/`high`) produce wildly different durations, token counts, and call counts.
+- **Different factory configurations** (`context_commands` enabled/disabled, sandbox backend, repo size, stage checks) shift raw baseline volumes.
+- **`succeeded == true` is not a clean label**: Runs can pass final validators while still exhibiting severe hallucination/scanning loops.
+
+#### Mitigation: Separate Invariant Pathologies from Config-Sensitive Volume
+Any heuristic or trainable model (e.g., sliding-window Isolation Forest / Logistic Regression / LightGBM over windows of `W = 8–10` tool calls) MUST train primarily on **self-normalized, domain-invariant pathology features** that are unhealthy under *any* agent, model, thinking effort, or config:
+- **Dependency/cache escape ratio**: calls touching `.venv`, `site-packages`, `.cache/uv`, `node_modules`, `dist-packages` (`venv_escape_calls`, `venv_escape_ratio`).
+- **Overlapping re-read thrash**: repeated reads of overlapping line spans on the *same* file without an intervening edit (distinct non-overlapping windowed reads are *not* penalized).
+- **Command/search loop streak**: consecutive `execute`/`search` calls with high token Jaccard similarity (normalized to strip `cd <ws> &&`).
+- **Consecutive failure / empty-search streaks**: repeated non-zero exits, tool errors, or empty search results.
+- **Exact duplicate call ratio** (computed from full structured `raw_input`, never generic tool titles like `"read"`).
+
+Config-sensitive volume features (`tool_calls`, `tokens`, `duration`) should only be evaluated against a local per-`(repo, stage, agent)` Median/MAD baseline (or hard budget caps), never baked into a global cross-config model.
+
+### Preliminary Signal (2026-12-30, Offline Layer-1 Probe across 423 Historical Attempts)
+Running `uv run python demos/anomaly_probe.py --top 8` across all historical runs in `~/.local/share/acp-factory/runs/` (`acpterm`, `code-indexer`, `factory`; `opencode`, `agy`, `kiro`, `copilot`):
+
+| Stage | Attempts (`n`) | `calls` p50 / p95 | `score` p50 / p95 | #1 Flagged Run | Score | Triggered Signals |
+| :--- | ---: | :---: | :---: | :--- | ---: | :--- |
+| `triage` | 91 | 24 / 46 | 1.54 / 5.82 | `20261228-172418-b2dd4a` (`kiro`, `acpterm#114`) | **10.23** | `venv_escape=4 (9%)`, `loop_streak=3`, `failed=3 (streak=2)`, `reread_overlap=15 (74%)` |
+| `spec` | 109 | 21 / 40 | 0.00 / 3.75 | `20261228-173025-ef06cd` (`kiro`, `acpterm#114`) | **13.82** | `venv_escape=25 (39%)`, `failed=4`, `reread_overlap=10 (71%)`, `calls=64 (z=4.8)` |
+| `build` | 152 | 44 / 108 | 1.97 / 6.63 | `20261212-181600-2e6a1b` (`opencode`) | **9.60** | `venv_escape=12 (25%)`, `reread_overlap=7 (40%)` |
+| `review` | 33 | 21 / 38 | 0.94 / 7.28 | `20261129-112126-ff245c` (`opencode`) | **8.03** | `loop_streak=5`, `reread_overlap=6 (23%)`, `calls=38 (z=2.9)` |
+
+**Key findings from the offline probe:**
+1. Both known-bad Kiro runs (`acpterm#114` `triage` with broken BRE `rg` loops and `spec` hallucinating `acp_sdk.models` and scanning `.venv`/`.cache/uv`) ranked **#1 out of 91 and #1 out of 109 runs respectively**—despite `tokens == 0` and `succeeded == true`. On `spec`, Kiro scored **13.82** vs. median **0.00** and #2 **5.25**.
+2. **Cross-agent false-positive trap caught early**: An initial version fell back to `tool_call.title` for non-`execute` calls and counted file reads by path only—incorrectly flagging healthy `agy` windowed reads (`StartLine`/`EndLine`) and `opencode` `"read"` calls. Parsing full structured `raw_input`, checking overlapping line spans, and resetting seen spans on file `edit` dropped `spec` median score from `2.64` → `0.00` without losing sensitivity to real loops.
+
+### Phased Experiment Plan
+
+#### Phase 1 — Layer-1 Shadow Telemetry (Zero-Impact Observation)
+- Surface the Layer-1 invariant pathology metrics in `acp-factory stats` / `retro` (warn-only, no auto-cancel yet) to verify false-positive rates across real runs and collect active-learning labels (`healthy` / `deaf-loop` / `venv-hallucination` / `oscillation`).
+
+#### Phase 2 — Online Tripwire & Layer-2 Clean-Slate Reset A/B Benchmark
+Compare three variants on multi-attempt / anomalous tickets:
+- **A (Baseline)**: Persistent-session retry (current behavior).
+- **B1**: Layer-1 tripwire + **plain fresh-session reset** (no subagent—`task + git diff + failing check`).
+- **B2**: Layer-1 tripwire + **fresh-session reset + 1-shot external diagnostician subagent**.
+
+#### Phase 3 — Optional Trainable Sliding-Window Detector *(only if heuristics saturate)*
+- Train a lightweight sliding-window classifier (Isolation Forest → Logistic Regression / GBDT on `W = 8–10` calls) strictly on the domain-invariant pathology features (never raw tokens or agent-specific tool ratios), validating leave-one-agent-out generalization (train on `opencode` + `agy`, test on `kiro` / `copilot`).
+
+### Success Criteria
+- Layer-1 surfaces real loop/hallucination runs in the top 5% with low false positives across `opencode`, `agy`, `kiro`, and `copilot` (including agents with `tokens == 0`).
+- In Phase 2, **B1** or **B2** measurably reduces total tokens or improves recovery rate on failed/anomalous attempts compared to **A**, and **B2** is only promoted over **B1** if the external diagnostician beats a plain reset.
