@@ -50,7 +50,7 @@ See [`docs/agents/README.md`](agents/README.md) for per-agent setup details.
 | :--- | :--- | :--- |
 | `FACTORY_GH_TOKEN` | GitHub API / `gh` mutations (labels, issue body, PR creation) | Automatically exported as `GH_TOKEN` for internal `gh` calls while agents stay on the read-only `gh` shim (see [`docs/guardrails.md`](guardrails.md)). Needs `issues: write`, `contents: write`, `pull-requests: write`. |
 | LLM / Agent API keys & AWS IAM vars | Model provider auth for the ACP agent (e.g. `DEEPSEEK_API_KEY`, `GEMINI_API_KEY`, `COPILOT_GITHUB_TOKEN`, `AWS_*`) | `build_workspace_env()` strips `*_API_KEY`, `*_TOKEN`, and `^AWS_` from **both** checks and the ACP agent subprocess by default (see [`docs/guardrails.md`](guardrails.md#3-subprocess-environment-isolation-envpy)). List the exact variables your agent needs in `keep_env` in `.factory/config.toml`. |
-| `FACTORY_RUNS_DIR` | Directory where `run.json`, transcripts, and `report.md` are written | Point at a workspace-local path (e.g. `./factory-runs`) so CI can upload run artifacts. |
+| `FACTORY_RUNS_DIR` | Directory where `run.json`, transcripts, and `report.md` are written | Point at an external runner temp path (e.g. `${{ runner.temp }}/factory-runs` or `/tmp/factory-runs`) outside the workspace so CI can upload run artifacts without exposing them inside the checkout. |
 
 ### `FACTORY_GH_TOKEN` vs. GitHub Actions `GITHUB_TOKEN`
 
@@ -105,7 +105,7 @@ jobs:
       - name: Run factory stage for issue #${{ github.event.issue.number }}
         env:
           FACTORY_GH_TOKEN: ${{ secrets.FACTORY_GH_TOKEN }}
-          FACTORY_RUNS_DIR: ${{ github.workspace }}/factory-runs
+          FACTORY_RUNS_DIR: ${{ runner.temp }}/factory-runs
           DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
         run: |
@@ -118,7 +118,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: factory-run-issue-${{ github.event.issue.number }}-${{ github.run_id }}
-          path: factory-runs/
+          path: ${{ runner.temp }}/factory-runs/
           retention-days: 14
 ```
 
@@ -163,7 +163,7 @@ jobs:
       - name: Run review
         env:
           FACTORY_GH_TOKEN: ${{ secrets.FACTORY_GH_TOKEN }}
-          FACTORY_RUNS_DIR: ${{ github.workspace }}/factory-runs
+          FACTORY_RUNS_DIR: ${{ runner.temp }}/factory-runs
           DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
         run: |
           acp-factory review --base origin/${{ github.base_ref }} --dry-run
@@ -173,7 +173,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: factory-review-pr-${{ github.event.pull_request.number }}
-          path: factory-runs/
+          path: ${{ runner.temp }}/factory-runs/
           retention-days: 14
 ```
 
@@ -228,12 +228,13 @@ phases:
       # Install opencode binary (or bake uv, acp-factory, and opencode into a custom ECR image)
   build:
     commands:
-      - export FACTORY_RUNS_DIR="$CODEBUILD_SRC_DIR/factory-runs"
+      - export FACTORY_RUNS_DIR="/tmp/factory-runs"
       - acp-factory issue "$ISSUE_NUMBER" --max-turns 10 --max-cost 2.00
 
 artifacts:
+  base-directory: /tmp/factory-runs
   files:
-    - "factory-runs/**/*"
+    - "**/*"
   discard-paths: no
 ```
 

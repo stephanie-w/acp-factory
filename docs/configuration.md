@@ -94,9 +94,9 @@ version = "1"
 base_branch = "develop"
 
 # Optional run-artifact directory (FACTORY_RUNS_DIR env var takes precedence).
-# Relative paths anchor at the main repository root so linked worktrees share one bucket.
+# Must live outside the repository workspace so sandboxed runs never see or mutate prior transcripts.
 # When unset, artifacts are stored under ${XDG_DATA_HOME:-~/.local/share}/acp-factory/runs/<slug>-<hash12>.
-# runs_dir = ".factory/runs"
+# runs_dir = "/tmp/acp-factory-runs"
 
 # Optional external AI resource catalogs (layered before bundled defaults).
 # resource_dirs = ["~/org-ai-resources"]
