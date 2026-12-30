@@ -135,20 +135,21 @@ read_only = false
 enable_fs = true
 pre = [
     "uv sync --frozen",
+    "uv run --frozen ruff format --check",
     "uv run --frozen ruff check",
     "uv run --frozen ty check",
 ]
 persona = "agents/implementer.agent.md"
 skills = ["tdd-builder"]
 prompt = "prompts/build.md"
-checks = ["lint", "test"]
+checks = ["lint", "typecheck", "test"]
 ```
 
 Key stage fields:
 - `read_only`: `true` for inspection stages (`triage`, `spec`, `review`, `retro`, `refactor-plan`, `refactor-review`); `false` for mutating stages (`build`, `refactor-apply`).
 - `enable_fs`: Default `true` under `[agent]`; overridable per stage under `[stages.<name>]` and in named-profile `[agent]`, `[stage_defaults]`, and `[stages.<name>]` overlays. Setting `enable_fs = false` disables the client `fs/read_text_file` and `fs/write_text_file` capabilities advertised at ACP `initialize` time.
 - `suppress_reads`: Default `false` under `[agent]`; overridable per stage under `[stages.<name>]`, per branch under `[[stages.<name>.branches]]`, and in named-profile `[agent]`, `[stage_defaults]`, and `[stages.<name>]` overlays. Setting `suppress_reads = true` collapses noisy file-read payloads in live terminal streaming into compact line/size summaries. The `--suppress-reads / --no-suppress-reads` CLI switch on `run`, `issue`, `next`, and `review` overrides configuration when passed. Persisted transcripts (`transcript.md`, `transcript.json`, `transcript.summary.json`) remain unchanged.
-- `pre`: Deterministic shell commands executed **before** the agent starts. If any `pre` command fails, the run aborts immediately with zero LLM tokens spent.
+- `pre`: Deterministic shell commands executed **before** the agent starts. If any `pre` command fails, the run aborts immediately with zero LLM tokens spent. Keep formatter checks **read-only** (`ruff format --check`, `prettier --check`, `cargo fmt --check`)—mutating formatters in `pre` rewrite tracked files and leave the worktree dirty for subsequent builds.
 - `checks`: Ordered list of named checks (`[checks.<name>]`) run after each agent attempt. The first failure loops back into the retry prompt.
 - `thought_level`: Optional ACP reasoning level (e.g. `"medium"`, `"high"`) applied via ACP `set_config_option` when supported by the agent.
 
@@ -263,7 +264,7 @@ Instead, disable client-side Git hooks for agent commits via `[stages.build.env]
 
 ```toml
 [stages.build]
-checks = ["lint", "test"]
+checks = ["lint", "typecheck", "test"]
 
 [stages.build.env]
 # Bypass pre-commit / husky / lefthook hooks on agent commits without modifying .git/hooks
@@ -272,7 +273,10 @@ GIT_CONFIG_KEY_0 = "core.hooksPath"
 GIT_CONFIG_VALUE_0 = "/dev/null"
 
 [checks.lint]
-command = "git diff --name-only --diff-filter=ACMR \"${FACTORY_BASE_REF:-main}\" -- '*.py' | xargs -r uv run --frozen ruff check"
+command = "git diff --name-only --diff-filter=ACMR \"${FACTORY_BASE_REF:-main}\" -- '*.py' | xargs -r uv run --frozen ruff check && git diff --name-only --diff-filter=ACMR \"${FACTORY_BASE_REF:-main}\" -- '*.py' | xargs -r uv run --frozen ruff format --check"
+
+[checks.typecheck]
+command = "uv run --frozen ty check"
 
 [checks.test]
 command = "uv run --frozen pytest -m 'not slow'"
