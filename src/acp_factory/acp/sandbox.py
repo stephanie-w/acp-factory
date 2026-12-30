@@ -57,6 +57,7 @@ class SandboxContext:
     resource_dirs: tuple[Path, ...] = ()
     runs_dir: Path | None = None
     allow_runs: bool = False
+    spill_dir: Path | None = None
     agent_name: str = ""
     env: Mapping[str, str] | None = None
     home_dir: Path | None = None
@@ -119,16 +120,98 @@ def _expand_path(raw: str, env: Mapping[str, str], home: Path) -> Path | None:
     return Path(expanded).expanduser().resolve()
 
 
+def _copilot_config_dir_arg(command: Sequence[str]) -> str | None:
+    """Return the last ``--config-dir`` value in ``command``, if any."""
+    config_dir: str | None = None
+    idx = 0
+    while idx < len(command):
+        arg = command[idx]
+        if arg == "--config-dir" and idx + 1 < len(command):
+            value = command[idx + 1].strip()
+            if value:
+                config_dir = value
+            idx += 2
+            continue
+        if arg.startswith("--config-dir="):
+            value = arg.split("=", 1)[1].strip()
+            if value:
+                config_dir = value
+        idx += 1
+    return config_dir
+
+
+def _leading_env_copilot_home(command: Sequence[str]) -> tuple[str | None, bool]:
+    """Return ``(inline COPILOT_HOME, allow_inherited)`` from a leading ``env`` prefix."""
+    if not command or Path(command[0]).name != "env":
+        return None, True
+    inline: str | None = None
+    allow_inherited = True
+    idx = 1
+    while idx < len(command):
+        arg = command[idx]
+        if arg == "--":
+            break
+        if arg in ("-i", "--ignore-environment", "-"):
+            allow_inherited = False
+            inline = None
+            idx += 1
+            continue
+        if arg in ("-u", "--unset", "-C", "--chdir"):
+            if idx + 1 < len(command):
+                if arg in ("-u", "--unset") and command[idx + 1] == "COPILOT_HOME":
+                    allow_inherited = False
+                    inline = None
+                idx += 2
+            else:
+                idx += 1
+            continue
+        if arg.startswith("--unset="):
+            if arg.split("=", 1)[1] == "COPILOT_HOME":
+                allow_inherited = False
+                inline = None
+            idx += 1
+            continue
+        if arg.startswith("-"):
+            idx += 1
+            continue
+        if "=" in arg:
+            name, value = arg.split("=", 1)
+            if name == "COPILOT_HOME":
+                if value.strip():
+                    inline = value.strip()
+                else:
+                    inline = None
+                    allow_inherited = False
+            idx += 1
+            continue
+        break
+    return inline, allow_inherited
+
+
 def _default_agent_rw_paths(
-    agent_name: str, env: Mapping[str, str], home: Path
+    agent_name: str,
+    command: Sequence[str],
+    env: Mapping[str, str],
+    home: Path,
 ) -> list[Path]:
     """Resolve built-in default RW auth/state paths for ``agent_name``."""
     normalized = agent_name.strip().lower()
     if not normalized:
         return []
     if normalized == "copilot":
-        copilot_home = env.get("COPILOT_HOME") or os.environ.get("COPILOT_HOME")
-        raw_paths = (copilot_home,) if copilot_home else ("~/.copilot",)
+        config_dir = _copilot_config_dir_arg(command)
+        inline_home, allow_inherited = _leading_env_copilot_home(command)
+        if config_dir:
+            raw_paths: tuple[str, ...] = (config_dir,)
+        elif inline_home:
+            raw_paths = (inline_home,)
+        else:
+            copilot_home = (
+                (env.get("COPILOT_HOME") or os.environ.get("COPILOT_HOME"))
+                if allow_inherited
+                else None
+            )
+            raw_paths = (copilot_home,) if copilot_home else ("~/.copilot",)
     else:
         raw_paths = _DEFAULT_AGENT_RW_PATHS.get(normalized, ())
 
@@ -138,6 +221,64 @@ def _default_agent_rw_paths(
         if path is not None and path.exists():
             resolved.append(path)
     return resolved
+
+
+def _is_under_any(path: Path, roots: tuple[Path, ...]) -> bool:
+    """Return True when ``path`` is equal to or below any root in ``roots``."""
+    return any(path.is_relative_to(root) for root in roots)
+
+
+def _collect_uv_python_dirs(
+    workspace: Path, env: Mapping[str, str], home: Path
+) -> list[Path]:
+    """Return custom ``uv`` Python toolchain dirs to mount read-only.
+
+    Covers ``UV_PYTHON_INSTALL_DIR`` and resolved ``.venv/bin/python`` targets
+    living outside standard system RO mounts and outside the workspace.
+    """
+    dirs: list[Path] = []
+
+    def _add(path: Path | None) -> None:
+        if path is not None and path.exists():
+            resolved = path.resolve()
+            if resolved not in dirs:
+                dirs.append(resolved)
+
+    raw_install_dir = env.get("UV_PYTHON_INSTALL_DIR") or os.environ.get(
+        "UV_PYTHON_INSTALL_DIR"
+    )
+    if raw_install_dir:
+        _add(_expand_path(raw_install_dir, env, home))
+
+    ws_resolved = workspace.resolve()
+    system_roots: list[Path] = []
+    for raw_root in _BWRAP_SYSTEM_RO_DIRS:
+        root = Path(raw_root)
+        for candidate in (root, root.resolve()):
+            if candidate not in system_roots:
+                system_roots.append(candidate)
+    system_root_tuple = tuple(system_roots)
+
+    for name in ("python", "python3"):
+        venv_exe = ws_resolved / ".venv" / "bin" / name
+        if not venv_exe.exists():
+            continue
+        try:
+            target = venv_exe.resolve()
+        except OSError:
+            continue
+        if not target.exists():
+            continue
+        if target.is_relative_to(ws_resolved) or _is_under_any(
+            target, system_root_tuple
+        ):
+            continue
+        install_root = (
+            target.parent.parent if target.parent.name == "bin" else target.parent
+        )
+        _add(install_root)
+
+    return dirs
 
 
 def _collect_tmp_shim_dirs(env: Mapping[str, str]) -> list[Path]:
@@ -279,6 +420,12 @@ def _collect_mounts(
         _add_ro(tool_dir)
     for bin_dir in _collect_home_binary_dirs(command, env, home):
         _add_ro(bin_dir)
+    for python_dir in _collect_uv_python_dirs(ctx.workspace, env, home):
+        _add_ro(python_dir)
+
+    # 2b. Check spill directory (hidden by --tmpfs /tmp unless re-bound RO)
+    if ctx.spill_dir is not None and ctx.spill_dir.exists():
+        _add_ro(ctx.spill_dir.resolve())
 
     # 3. Bundled/configured resources (skills, templates)
     for res_dir in ctx.resource_dirs:
@@ -298,7 +445,7 @@ def _collect_mounts(
 
     # 7. Agent auth/state RW paths (built-in defaults + explicit overrides)
     if config.use_default_agent_paths:
-        for default_path in _default_agent_rw_paths(ctx.agent_name, env, home):
+        for default_path in _default_agent_rw_paths(ctx.agent_name, command, env, home):
             _add_rw(default_path)
     for raw in config.agent_rw_paths:
         _add_rw(_expand_path(raw, env, home))
