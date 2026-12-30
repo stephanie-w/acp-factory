@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import contextlib
 import logging
-import os
 from io import StringIO
 from pathlib import Path
 from typing import Any
@@ -41,7 +40,6 @@ from acp_factory.resources import (
     resolve_resources,
 )
 from acp_factory.runner.checks import run_single_check
-from acp_factory.runner.guardrails import is_path_contained
 from acp_factory.runner.orchestrator import run_factory
 
 
@@ -865,34 +863,6 @@ instructions = [".github/instructions/ml.instructions.md"]
     ]
 
 
-def test_guardrails_allows_multiple_resource_dirs_and_bundled_readonly(
-    tmp_path: Path,
-) -> None:
-    """Guardrails allow read-only access to all resource_dirs and bundled resources, blocking writes."""
-    ws = tmp_path / "ws"
-    ws.mkdir()
-    res_a = tmp_path / "res_a"
-    res_b = tmp_path / "res_b"
-    (res_a / "skills").mkdir(parents=True)
-    (res_b / "instructions").mkdir(parents=True)
-    file_a = res_a / "skills" / "a.md"
-    file_b = res_b / "instructions" / "b.md"
-    file_a.write_text("A", encoding="utf-8")
-    file_b.write_text("B", encoding="utf-8")
-
-    bundled_skill = get_bundled_resources_dir() / "skills" / "issue-triage" / "SKILL.md"
-
-    for target in (file_a, file_b, bundled_skill):
-        ok_read, _ = is_path_contained(
-            target, ws, is_read=True, resource_dirs=[res_a, res_b]
-        )
-        assert ok_read is True
-        ok_write, _ = is_path_contained(
-            target, ws, is_read=False, resource_dirs=[res_a, res_b]
-        )
-        assert ok_write is False
-
-
 def test_build_workspace_env_uses_bundled_skills_dir_when_no_external_dir(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -956,31 +926,6 @@ dependencies:
     )
     assert resolved.skills == [deployed_skill]
     assert resolved.instructions == [deployed_instr]
-
-
-def test_guardrails_main_parses_pathsep_factory_resources_dirs(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Guardrails hook parses os.pathsep-delimited FACTORY_RESOURCES_DIRS identically to resolver."""
-    from acp_factory.runner.guardrails import main as guardrails_main
-
-    ws = tmp_path / "ws"
-    ws.mkdir()
-    res_a = tmp_path / "res_a"
-    res_b = tmp_path / "res_b"
-    res_a.mkdir()
-    res_b.mkdir()
-    target_b = res_b / "policy.md"
-    target_b.write_text("Policy", encoding="utf-8")
-
-    monkeypatch.setenv("ACPTERM_PERMISSION_KIND", "read")
-    monkeypatch.setenv("ACPTERM_PERMISSION_PATH", str(target_b))
-    monkeypatch.setenv("ACPTERM_CWD", str(ws))
-    monkeypatch.setenv("FACTORY_RESOURCES_DIRS", f"{res_a}{os.pathsep}{res_b}")
-
-    with pytest.raises(SystemExit) as exc_info:
-        guardrails_main([])
-    assert exc_info.value.code == 0
 
 
 def _thought_level_option(

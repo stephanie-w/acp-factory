@@ -1305,7 +1305,10 @@ class GuardrailsConfig(BaseModel):
     )
     allowed_paths: list[str] = Field(
         default_factory=list,
-        description="Additional external host directory paths permitted for agent access",
+        description=(
+            "Deprecated no-op retained for config compatibility; filesystem "
+            "containment is enforced by the OS sandbox"
+        ),
     )
     blocked_paths: list[str] = Field(
         default_factory=list,
@@ -1468,7 +1471,9 @@ class GuardrailsProfileConfig(BaseModel):
     enabled: bool | None = None
     nudges: bool | None = None
     denied_commands: list[str] | None = None
-    allowed_paths: list[str] | None = None
+    allowed_paths: list[str] | None = (
+        None  # Deprecated no-op for backward compatibility.
+    )
     blocked_paths: list[str] | None = None
 
 

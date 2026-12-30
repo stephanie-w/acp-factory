@@ -48,7 +48,6 @@ from .config import AgentConfig, FactoryConfig, GuardrailsConfig, SandboxConfig
 from .env import is_sensitive_env
 from .resources import (
     get_bundled_resources_dir,
-    resolve_resource_dirs,
     resolve_resources,
 )
 from .runner.checks import run_shell_command
@@ -2556,14 +2555,6 @@ async def run_live_probe(
     if bundled not in effective_resource_dirs:
         effective_resource_dirs.append(bundled)
     resolved_workspace = workspace.resolve()
-    client_config_dir = (
-        config_dir.resolve() if config_dir is not None else resolved_workspace
-    )
-    resolved_resource_dirs = resolve_resource_dirs(
-        resources_dir=resources_dir,
-        resource_dirs=effective_resource_dirs,
-        config_dir=client_config_dir,
-    )
 
     def evaluate_guardrail_denial(event: PermissionEvent) -> GuardrailDecision:
         from .runner.guardrails import evaluate_permission_request
@@ -2574,16 +2565,9 @@ async def run_live_probe(
             path=event.locations[0] if event.locations else "",
             raw_input=dict(event.raw_input),
             cwd=resolved_workspace,
-            resource_dirs=resolved_resource_dirs,
-            allowed_paths=effective_guardrails.allowed_paths,
             blocked_paths=effective_guardrails.blocked_paths,
             custom_denied=effective_guardrails.denied_commands,
-            deny_runs=deny_runs,
-            allow_runs=allow_runs,
-            runs_dir=runs_dir,
-            deny_writes=deny_writes,
             nudges=effective_guardrails.nudges,
-            sandboxed=bool(sandbox is not None and sandbox.backend != "none"),
         )
 
     collector = AuditStreamCollector(

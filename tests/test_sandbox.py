@@ -389,25 +389,22 @@ def test_live_bwrap_ro_isolation_and_env_masking(tmp_path: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Sandbox-aware guardrails bypass (--sandboxed)
+# Sandbox-first guardrails: no userspace filesystem containment
 # ---------------------------------------------------------------------------
 
 
-def test_sandboxed_guardrails_skips_fs_containment_but_keeps_git_seatbelt(
+def test_guardrails_allows_outside_paths_but_keeps_git_seatbelt(
     tmp_path: Path,
 ) -> None:
     from acp_factory.runner.guardrails import evaluate_permission_request
 
-    # Path containment, deny_writes, and .env checks are bypassed (kernel enforces them)
+    # Filesystem containment is delegated to the OS sandbox.
     assert evaluate_permission_request(
         kind="execute",
         title="Run external tool",
         path="/tmp/other/file.txt",
         command="echo hello",
         cwd=tmp_path,
-        deny_writes=True,
-        deny_runs=True,
-        sandboxed=True,
     ).allowed
 
     assert evaluate_permission_request(
@@ -415,17 +412,14 @@ def test_sandboxed_guardrails_skips_fs_containment_but_keeps_git_seatbelt(
         title="Edit file",
         path=str(tmp_path / "src/app.py"),
         cwd=tmp_path,
-        deny_writes=True,
-        sandboxed=True,
     ).allowed
 
-    # Destructive git/remote seatbelts remain enforced
+    # Destructive git/remote seatbelts remain enforced.
     push_decision = evaluate_permission_request(
         kind="execute",
         title="Push branch",
         command="git push origin main",
         cwd=tmp_path,
-        sandboxed=True,
     )
     assert not push_decision.allowed
     assert push_decision.category == "dangerous_command"
@@ -435,13 +429,12 @@ def test_sandboxed_guardrails_skips_fs_containment_but_keeps_git_seatbelt(
         title="Auth gh",
         command="gh auth status",
         cwd=tmp_path,
-        sandboxed=True,
     )
     assert not auth_decision.allowed
     assert auth_decision.category == "dangerous_command"
 
 
-def test_sandboxed_guardrails_cli_flag(
+def test_guardrails_cli_allows_outside_path_and_denies_seatbelts(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from acp_factory.runner.guardrails import main as guardrails_main
@@ -451,12 +444,12 @@ def test_sandboxed_guardrails_cli_flag(
     monkeypatch.setenv("ACPTERM_PERMISSION_PATH", "/outside/workspace/file.py")
     monkeypatch.setenv("ACPTERM_PERMISSION_COMMAND", "echo ok")
     with pytest.raises(SystemExit) as exc:
-        guardrails_main(["--sandboxed"])
+        guardrails_main([])
     assert exc.value.code == 0
 
     monkeypatch.setenv("ACPTERM_PERMISSION_COMMAND", "git push origin main")
     with pytest.raises(SystemExit) as exc:
-        guardrails_main(["--sandboxed"])
+        guardrails_main([])
     assert exc.value.code == 1
 
 

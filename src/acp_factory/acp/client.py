@@ -305,25 +305,10 @@ class FactoryACPClient:
             hook_cmd = f'"{sys.executable}" -m acp_factory.runner.guardrails'
             if not self.guardrails.nudges:
                 hook_cmd += " --no-nudges"
-            for res_dir in self.resource_dirs:
-                hook_cmd += f' --resources-dir "{res_dir}"'
-            for p in self.guardrails.allowed_paths:
-                hook_cmd += f' --allow-path "{p}"'
             for p in self.guardrails.blocked_paths:
                 hook_cmd += f' --block-path "{p}"'
             for d in self.guardrails.denied_commands:
                 hook_cmd += f' --deny-cmd "{d}"'
-            if self.deny_runs:
-                hook_cmd += " --deny-runs"
-                if self.runs_dir is not None:
-                    hook_cmd += f' --runs-dir "{self.runs_dir}"'
-            elif self.allow_runs and self.runs_dir is not None:
-                # Read-only run artifact access (retro); writes stay denied.
-                hook_cmd += f' --allow-runs --runs-dir "{self.runs_dir}"'
-            if self.deny_writes:
-                hook_cmd += " --deny-writes"
-            if self.sandbox is not None and self.sandbox.backend != "none":
-                hook_cmd += " --sandboxed"
 
             hooks.append(
                 HookDefinition(
@@ -440,16 +425,9 @@ class FactoryACPClient:
             path=event.locations[0] if event.locations else "",
             raw_input=dict(event.raw_input),
             cwd=self.workspace,
-            resource_dirs=self.resource_dirs,
-            allowed_paths=self.guardrails.allowed_paths,
             blocked_paths=self.guardrails.blocked_paths,
             custom_denied=self.guardrails.denied_commands,
-            deny_runs=self.deny_runs,
-            allow_runs=self.allow_runs,
-            runs_dir=self.runs_dir,
-            deny_writes=self.deny_writes,
             nudges=self.guardrails.nudges,
-            sandboxed=bool(self.sandbox is not None and self.sandbox.backend != "none"),
         )
 
     @staticmethod

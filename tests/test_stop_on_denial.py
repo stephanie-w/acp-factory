@@ -972,33 +972,35 @@ def test_read_only_fallback_matches_upstream_classification(
     assert observed[0].denial_source == expected_source
 
 
-def test_guardrails_source_writable_path_denial(tmp_path: Path) -> None:
-    """AC-2: a writable-stage path block is attributed to factory-guardrails."""
-    outside = tmp_path.parent / "outside.txt"
-    outside.write_text("secret")
-    observer, observed = _guarded_observer(tmp_path)
+def test_guardrails_source_writable_stage_blocked_path_denial(
+    tmp_path: Path,
+) -> None:
+    """AC-2: a writable-stage blocked path is attributed to factory-guardrails."""
+    blocked = tmp_path / "secret.txt"
+    blocked.write_text("classified")
+    observer, observed = _guarded_observer(tmp_path, blocked_paths=[str(blocked)])
 
     _deny(
         observer,
         1,
         {
-            "toolCallId": "tc-outside",
+            "toolCallId": "tc-blocked",
             "kind": "read",
-            "title": "Read outside.txt",
-            "rawInput": {"path": str(outside)},
+            "title": "Read secret.txt",
+            "rawInput": {"path": str(blocked)},
         },
     )
 
     assert len(observed) == 1
     event = observed[0]
     assert event.denial_source == "factory-guardrails"
-    assert event.denial_category == "outside_workspace"
+    assert event.denial_category == "blocked_path"
     assert event.is_nudge is False
     text = format_permission_denial_diagnostic(
         event, agent="opencode", read_only=False, guardrails_enabled=True
     )
     assert "source: factory-guardrails" in text
-    assert "allowed_paths" in text
+    assert "blocked_paths" in text
 
 
 def test_guardrails_source_command_reason_is_redacted_in_diagnostic(
@@ -1040,17 +1042,13 @@ def test_guardrails_source_command_reason_is_redacted_in_diagnostic(
 @pytest.mark.parametrize(
     ("category", "fragment"),
     [
-        ("outside_workspace", "allowed_paths"),
         ("blocked_path", "blocked_paths"),
+        ("noisy_dir", "cache/vendor"),
+        ("dangerous_command", "built-in command seatbelts"),
         ("custom_denied", "denied_commands"),
-        ("deny_writes", "editing stage"),
-        ("runs_dir", "retro"),
         ("lockfile_redirect", "--strict-denials"),
         ("grep_redirect", "--strict-denials"),
         ("find_redirect", "--strict-denials"),
-        ("env_secret", "Review the [guardrails] DENIED reason"),
-        ("missing_path", "Review the [guardrails] DENIED reason"),
-        ("dangerous_command", "Review the [guardrails] DENIED reason"),
         (None, "Review the [guardrails] DENIED reason"),
     ],
 )

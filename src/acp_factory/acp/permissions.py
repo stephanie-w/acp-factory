@@ -769,38 +769,36 @@ def format_denial_fix_hint(
         return (
             "Set read_only = false (or --no-read-only) with [guardrails] enabled = true "
             "so factory-guardrails governs tool calls instead of acpterm's hard "
-            "read-only gate; keep the clean worktree / --deny-writes policy for "
-            "non-editing stages if writes must stay blocked."
+            "read-only gate; keep the clean worktree policy for non-editing stages "
+            "if writes must stay blocked."
         )
 
     if source == "factory-guardrails":
-        if category == "outside_workspace":
-            return (
-                "Add the path to [guardrails] allowed_paths (external directories) or "
-                "resource_dirs (read-only skills/prompts/instructions)."
-            )
         if category == "blocked_path":
             return (
                 "Remove or narrow the matching entry in [guardrails] blocked_paths "
                 "so the intended path is readable."
+            )
+        if category == "noisy_dir":
+            return (
+                "Avoid reading cache/vendor directories such as node_modules, "
+                "__pycache__, or .pytest_cache; inspect source or manifests instead."
+            )
+        if category == "dangerous_command":
+            return (
+                "Avoid destructive or remote-mutation commands; these are blocked "
+                "by built-in command seatbelts."
             )
         if category == "custom_denied":
             return (
                 "Remove or narrow the matching pattern in [guardrails] "
                 "denied_commands so the intended command is allowed."
             )
-        if category == "deny_writes":
-            stage_note = f" Stage '{stage}' is read-only." if stage else ""
-            return (
-                f"Run an editing stage (e.g. build) or disable clean-worktree write "
-                f"denial instead of mutating files in a read-only stage.{stage_note}"
-            )
-        if category == "runs_dir":
-            return (
-                "Avoid reading .factory/runs / runs_dir from isolated stages, or run "
-                "under a stage with run-artifact read access (e.g. retro)."
-            )
-        if category in {"lockfile_redirect", "grep_redirect", "find_redirect"}:
+        if event.is_nudge or category in {
+            "lockfile_redirect",
+            "grep_redirect",
+            "find_redirect",
+        }:
             return (
                 "Omit --strict-denials to let intentional redirect nudges "
                 "self-correct, or follow the redirect to the declared manifest, "
@@ -808,8 +806,7 @@ def format_denial_fix_hint(
             )
         return (
             "Review the [guardrails] DENIED reason above and adjust [guardrails] "
-            "settings (allowed_paths, blocked_paths, denied_commands) or the agent "
-            "prompt/command."
+            "settings (blocked_paths, denied_commands) or the agent prompt/command."
         )
 
     if source == "gh read-only shim":
