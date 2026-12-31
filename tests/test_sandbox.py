@@ -1200,3 +1200,51 @@ def test_live_bwrap_mounts_spill_uv_python_and_inline_copilot_home(
     r_copilot = subprocess.run(w_copilot.command, capture_output=True, text=True)
     assert r_copilot.returncode == 0
     assert (inline_copilot / "probe").read_text(encoding="utf-8") == "ok"
+
+
+def test_wrap_bwrap_mounts_symlinked_resolv_conf_target(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Symlinked /etc/resolv.conf targets (WSL2 / systemd-resolved) are mounted RO."""
+    import acp_factory.acp.sandbox as sandbox_mod
+
+    ws = tmp_path / "repo"
+    ws.mkdir()
+    wsl_resolv = tmp_path / "mnt" / "wsl" / "resolv.conf"
+    wsl_resolv.parent.mkdir(parents=True)
+    wsl_resolv.write_text("nameserver 10.255.255.254\n", encoding="utf-8")
+
+    fake_resolv = tmp_path / "etc" / "resolv.conf"
+    fake_resolv.parent.mkdir(parents=True)
+    fake_resolv.symlink_to(wsl_resolv)
+
+    monkeypatch.setattr(sandbox_mod, "_RESOLV_CONF_PATH", fake_resolv)
+
+    ctx = SandboxContext(
+        workspace=ws,
+        read_only_workspace=True,
+        home_dir=tmp_path / "home",
+        env={},
+    )
+    wrapped_host = wrap_command(
+        ["copilot", "--acp"], SandboxConfig(backend="bwrap", network="host"), ctx
+    )
+    target_str = str(wsl_resolv.resolve())
+    assert ["--ro-bind", target_str, target_str] in [
+        wrapped_host.command[i : i + 3] for i in range(len(wrapped_host.command) - 2)
+    ]
+
+    # network = "none" skips mounting resolv.conf target
+    wrapped_none = wrap_command(
+        ["copilot", "--acp"], SandboxConfig(backend="bwrap", network="none"), ctx
+    )
+    assert target_str not in wrapped_none.command
+
+    # Regular (non-symlink) /etc/resolv.conf produces no extra mount
+    regular_resolv = tmp_path / "etc" / "resolv-regular.conf"
+    regular_resolv.write_text("nameserver 1.1.1.1\n", encoding="utf-8")
+    monkeypatch.setattr(sandbox_mod, "_RESOLV_CONF_PATH", regular_resolv)
+    wrapped_regular = wrap_command(
+        ["copilot", "--acp"], SandboxConfig(backend="bwrap", network="host"), ctx
+    )
+    assert str(regular_resolv.resolve()) not in wrapped_regular.command

@@ -356,10 +356,18 @@ def _collect_tmp_shim_dirs(env: Mapping[str, str]) -> list[Path]:
     return candidates
 
 
+_RESOLV_CONF_PATH = Path("/etc/resolv.conf")
+
+
 def _collect_tls_cert_paths(env: Mapping[str, str], home: Path) -> list[Path]:
     """Return custom CA bundle files referenced by ``SSL_CERT_FILE`` / ``REQUESTS_CA_BUNDLE``."""
     paths: list[Path] = []
-    for var in ("SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "NODE_EXTRA_CA_CERTS"):
+    for var in (
+        "SSL_CERT_FILE",
+        "REQUESTS_CA_BUNDLE",
+        "NODE_EXTRA_CA_CERTS",
+        "CURL_CA_BUNDLE",
+    ):
         val = env.get(var) or os.environ.get(var)
         if not val:
             continue
@@ -367,6 +375,36 @@ def _collect_tls_cert_paths(env: Mapping[str, str], home: Path) -> list[Path]:
         if resolved is not None and resolved.exists():
             paths.append(resolved)
     return paths
+
+
+def _collect_resolv_conf_target(
+    resolv_path: Path | None = None,
+) -> Path | None:
+    """Return the resolved target of ``/etc/resolv.conf`` when it symlinks outside system RO dirs.
+
+    On WSL2 (``/mnt/wsl/resolv.conf``) and ``systemd-resolved`` hosts
+    (``/run/systemd/resolve/stub-resolv.conf``), ``--ro-bind /etc /etc`` alone
+    leaves ``/etc/resolv.conf`` as a dangling symlink inside ``bwrap``.
+    """
+    path = _RESOLV_CONF_PATH if resolv_path is None else resolv_path
+    if not path.is_symlink():
+        return None
+    try:
+        target = path.resolve(strict=True)
+    except OSError:
+        return None
+    system_roots = tuple(
+        sorted(
+            {
+                candidate
+                for raw in _BWRAP_SYSTEM_RO_DIRS
+                for candidate in (Path(raw), Path(raw).resolve())
+            }
+        )
+    )
+    if _is_under_any(target, system_roots):
+        return None
+    return target
 
 
 def _build_sandbox_env(
@@ -542,6 +580,15 @@ def _wrap_bwrap(
 
     argv.extend(["--tmpfs", "/tmp"])  # noqa: S108 - mount point inside sandbox
     argv.extend(["--tmpfs", str(home)])
+
+    if config.network != "none":
+        resolv_target = _collect_resolv_conf_target()
+        if (
+            resolv_target is not None
+            and resolv_target not in ro_mounts
+            and resolv_target not in rw_mounts
+        ):
+            argv.extend(["--ro-bind", str(resolv_target), str(resolv_target)])
 
     for path in ro_mounts:
         argv.extend(["--ro-bind", str(path), str(path)])
