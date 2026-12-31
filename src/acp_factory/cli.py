@@ -619,17 +619,19 @@ def issue_cmd(
         )
         raise typer.Exit(code=130) from exc
     except GitSyncError as exc:
-        console.print(f"[bold red]Git Sync Error:[/bold red] {exc}")
+        console.print(f"[bold red]Git Sync Error:[/bold red] {_safe_markup(str(exc))}")
         raise typer.Exit(code=1) from exc
     except Exception as exc:
-        console.print(f"[bold red]Issue Stage Error:[/bold red] {exc}")
+        console.print(
+            f"[bold red]Issue Stage Error:[/bold red] {_safe_markup(str(exc))}"
+        )
         raise typer.Exit(code=1) from exc
 
     if outcome.stage_verdict:
         v = outcome.stage_verdict
         console.print(
-            f"[bold green]✓ Issue #{issue_number}[/bold green] stage [cyan]{v.stage}[/cyan] "
-            f"-> label [bold yellow]{v.target_label}[/bold yellow] ({v.summary})"
+            f"[bold green]✓ Issue #{issue_number}[/bold green] stage [cyan]{_safe_markup(v.stage)}[/cyan] "
+            f"-> label [bold yellow]{_safe_markup(v.target_label)}[/bold yellow] ({_safe_markup(v.summary)})"
         )
     elif outcome.failure_reason:
         console.print(
@@ -753,20 +755,25 @@ def review_cmd(
         )
         raise typer.Exit(code=130) from exc
     except GitSyncError as exc:
-        console.print(f"[bold red]Git Sync Error:[/bold red] {exc}")
+        console.print(f"[bold red]Git Sync Error:[/bold red] {_safe_markup(str(exc))}")
         raise typer.Exit(code=1) from exc
     except Exception as exc:
-        console.print(f"[bold red]Branch Review Error:[/bold red] {exc}")
+        console.print(
+            f"[bold red]Branch Review Error:[/bold red] {_safe_markup(str(exc))}"
+        )
         raise typer.Exit(code=1) from exc
 
     if outcome.stage_verdict:
         v = outcome.stage_verdict
         color = "green" if v.status == "accepted" else "yellow"
         console.print(
-            f"[bold {color}]Review Verdict:[/bold {color}] [cyan]{v.status}[/cyan] ({v.summary})"
+            f"[bold {color}]Review Verdict:[/bold {color}] "
+            f"[cyan]{_safe_markup(v.status)}[/cyan] ({_safe_markup(v.summary)})"
         )
     elif outcome.failure_reason:
-        console.print(f"[bold red]Review failed:[/bold red] {outcome.failure_reason}")
+        console.print(
+            f"[bold red]Review failed:[/bold red] {_safe_markup(outcome.failure_reason)}"
+        )
     if outcome.report_path:
         console.print(f"[bold cyan]Review Report:[/bold cyan] {outcome.report_path}")
     raise typer.Exit(code=outcome.exit_code)
@@ -989,7 +996,7 @@ def next_cmd(
         for t in targets:
             console.print(
                 f"\n[bold cyan]→ Processing Issue #{t.issue_number}:[/bold cyan] "
-                f"{t.title} [dim](stage: {t.current_stage})[/dim]"
+                f"{_safe_markup(t.title)} [dim](stage: {_safe_markup(t.current_stage or '')})[/dim]"
             )
             outcome = await run_issue_stage(
                 resolved_workspace,
@@ -1009,7 +1016,7 @@ def next_cmd(
                 v = outcome.stage_verdict
                 console.print(
                     f"[bold green]✓ Issue #{t.issue_number}[/bold green] "
-                    f"-> [bold yellow]{v.target_label}[/bold yellow] ({v.summary})"
+                    f"-> [bold yellow]{_safe_markup(v.target_label)}[/bold yellow] ({_safe_markup(v.summary)})"
                 )
             if outcome.report_path:
                 console.print(
@@ -1057,10 +1064,10 @@ def next_cmd(
         )
         raise typer.Exit(code=130) from exc
     except GitSyncError as exc:
-        console.print(f"[bold red]Git Sync Error:[/bold red] {exc}")
+        console.print(f"[bold red]Git Sync Error:[/bold red] {_safe_markup(str(exc))}")
         raise typer.Exit(code=1) from exc
     except Exception as exc:
-        console.print(f"[bold red]Error:[/bold red] {exc}")
+        console.print(f"[bold red]Error:[/bold red] {_safe_markup(str(exc))}")
         raise typer.Exit(code=1) from exc
 
     raise typer.Exit(code=rc)
@@ -1614,13 +1621,13 @@ def _build_tool_calls_table(
         out_len = len(extract_tool_output(tc))
         table.add_row(
             str(idx),
-            str(tc.get("kind") or "-"),
-            str(tc.get("name") or "-"),
-            str(tc.get("status") or "-"),
+            Text(str(tc.get("kind") or "-")),
+            Text(str(tc.get("name") or "-")),
+            Text(str(tc.get("status") or "-")),
             str(ec) if ec is not None else "-",
             f"{dur:.2f}s" if dur is not None else "-",
             f"{out_len:,}" if out_len > 0 else "-",
-            str(tc.get("title") or "-"),
+            Text(str(tc.get("title") or "-")),
         )
     return table
 

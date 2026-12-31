@@ -407,3 +407,54 @@ def test_show_branch_summaries_renders_findings_first_for_review_and_security() 
     assert "refactor-reviewer — Summary" in output
     assert "Status: ACCEPTED | Risk: LOW" in output
     assert "Findings: None" in output
+
+
+def test_display_and_inspect_render_closing_bracket_markup_safely(
+    tmp_path: object,
+) -> None:
+    """Literal closing-tag text like '[/{rev}]' must not trigger Rich MarkupError."""
+    from pathlib import Path
+
+    from acp_factory.cli import _build_tool_calls_table
+    from acp_factory.config import FactoryConfig
+    from acp_factory.github import DryRunPlan
+
+    tricky = "Route /repos/{owner}/{repo}/commits[/{rev}] must validate refs"
+    display, buffer = _display(terminal=True)
+    cfg = FactoryConfig(task=f"Fix issue body containing {tricky}")
+    display.show_run_header(
+        cfg,
+        Path(str(tmp_path)),
+        repo_slug="acme/demo",
+        issue_number=42,
+        issue_title=f"Support {tricky}",
+    )
+    display.show_setup_step(f"echo {tricky}", passed=False, duration=0.1, output=tricky)
+    display.show_dry_run_plan(
+        DryRunPlan(
+            issue_number=42,
+            stage="spec",
+            target_label="factory:spec-ready",
+            updated_factory_block=f"Spec for {tricky}",
+            commands=[f"gh issue edit 42 --title '{tricky}'"],
+            issue_body_file=Path(str(tmp_path)) / "issue-42.md",
+        )
+    )
+    table = _build_tool_calls_table(
+        "Tool Calls (1/1)",
+        [
+            (
+                0,
+                {
+                    "kind": "execute",
+                    "name": "bash",
+                    "status": "completed",
+                    "title": tricky,
+                },
+            )
+        ],
+    )
+    display.console.print(table)
+
+    rendered = buffer.getvalue()
+    assert "[/{rev}]" in rendered

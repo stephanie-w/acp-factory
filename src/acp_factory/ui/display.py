@@ -154,9 +154,12 @@ class FactoryDisplay:
         grid.add_column()
 
         if repo_slug:
-            grid.add_row("Repository:", f"[bold magenta]{repo_slug}[/bold magenta]")
+            grid.add_row(
+                "Repository:",
+                f"[bold magenta]{_safe_markup(repo_slug)}[/bold magenta]",
+            )
         if issue_number is not None:
-            title_suffix = f" — {issue_title}" if issue_title else ""
+            title_suffix = f" — {_safe_markup(issue_title)}" if issue_title else ""
             grid.add_row(
                 "Issue:",
                 f"[bold yellow]#{issue_number}[/bold yellow][bold]{title_suffix}[/bold]",
@@ -168,7 +171,7 @@ class FactoryDisplay:
             ro_tag = " [yellow][read-only][/yellow]" if config.agent.read_only else ""
             grid.add_row(
                 "Stage:",
-                f"[{stage_style}]{config.active_stage}[/{stage_style}]{ro_tag}",
+                f"[{stage_style}]{_safe_markup(config.active_stage)}[/{stage_style}]{ro_tag}",
             )
         if config.dry_run:
             grid.add_row(
@@ -176,33 +179,37 @@ class FactoryDisplay:
                 "[bold yellow]YES (no automatic GitHub writes; commands printed for human)[/bold yellow]",
             )
         if worktree_branch:
-            grid.add_row("Worktree Branch:", f"[magenta]{worktree_branch}[/magenta]")
+            grid.add_row(
+                "Worktree Branch:",
+                f"[magenta]{_safe_markup(worktree_branch)}[/magenta]",
+            )
 
-        grid.add_row("Workspace:", str(workspace))
+        grid.add_row("Workspace:", Text(str(workspace)))
 
         agent_desc = (
-            " ".join(config.agent.command)
+            _safe_markup(" ".join(config.agent.command))
             if config.agent.command
-            else f"{config.agent.name} (via acpterm)"
+            else f"{_safe_markup(config.agent.name)} (via acpterm)"
         )
         if config.agent.model:
-            agent_desc += f" [dim](model: {config.agent.model})[/dim]"
+            agent_desc += f" [dim](model: {_safe_markup(config.agent.model)})[/dim]"
         if config.agent.mode:
-            agent_desc += f" [dim](mode: {config.agent.mode})[/dim]"
+            agent_desc += f" [dim](mode: {_safe_markup(config.agent.mode)})[/dim]"
         if config.agent.thought_level:
-            agent_desc += f" [dim](thought_level: {config.agent.thought_level})[/dim]"
+            agent_desc += f" [dim](thought_level: {_safe_markup(config.agent.thought_level)})[/dim]"
         if config.agent.read_only and not config.active_stage:
             agent_desc += " [yellow][read-only][/yellow]"
 
         grid.add_row("Agent:", agent_desc)
         if config.agent.persona:
-            grid.add_row("Persona:", config.agent.persona)
+            grid.add_row("Persona:", Text(config.agent.persona))
         if config.agent.skills:
-            grid.add_row("Skills:", ", ".join(config.agent.skills))
+            grid.add_row("Skills:", Text(", ".join(config.agent.skills)))
         grid.add_row("Max Attempts:", str(config.retry.max_attempts))
         grid.add_row("Setup Steps:", str(len(config.setup)))
         grid.add_row("Checks:", str(len(config.checks)))
-        grid.add_row("Task:", config.task.strip() or "[dim](none)[/dim]")
+        task_text = config.task.strip()
+        grid.add_row("Task:", Text(task_text) if task_text else "[dim](none)[/dim]")
 
         self.console.print(
             Panel(
@@ -242,12 +249,12 @@ class FactoryDisplay:
             "[bold green]✓[/bold green]" if passed else "[bold red]✗[/bold red]"
         )
         self.console.print(
-            f"  {status_icon} [bold]{cmd}[/bold] [dim]({duration:.2f}s)[/dim]"
+            f"  {status_icon} [bold]{_safe_markup(cmd)}[/bold] [dim]({duration:.2f}s)[/dim]"
         )
         if not passed and output.strip():
             self.console.print(
                 Panel(
-                    output.strip(),
+                    Text(output.strip()),
                     title="[bold red]Setup Command Failed[/bold red]",
                     border_style="red",
                 )
@@ -260,23 +267,24 @@ class FactoryDisplay:
             if result.check_type == "prompt"
             else "[dim blue][cmd][/dim blue]"
         )
+        safe_name = _safe_markup(result.name)
         if result.passed:
             self.console.print(
-                f"  [bold green]✓ PASS[/bold green] {kind_badge} [bold]{result.name}[/bold] "
+                f"  [bold green]✓ PASS[/bold green] {kind_badge} [bold]{safe_name}[/bold] "
                 f"[dim]({result.duration_seconds:.2f}s)[/dim]"
             )
             return
 
         self.console.print(
-            f"  [bold red]✗ FAIL[/bold red] {kind_badge} [bold]{result.name}[/bold] "
+            f"  [bold red]✗ FAIL[/bold red] {kind_badge} [bold]{safe_name}[/bold] "
             f"[dim](exit={result.exit_code}, {result.duration_seconds:.2f}s)[/dim]"
         )
         body = result.truncated_output.strip() or "(no output captured)"
         self.console.print(
             Panel(
                 Text(body),
-                title=f"[bold red]Check Failed: {result.name}[/bold red]",
-                subtitle=f"[dim]{result.command_or_prompt}[/dim]",
+                title=f"[bold red]Check Failed: {safe_name}[/bold red]",
+                subtitle=f"[dim]{_safe_markup(result.command_or_prompt)}[/dim]",
                 border_style="red",
             )
         )
@@ -454,7 +462,9 @@ class FactoryDisplay:
                     Text(plan.updated_factory_block),
                     title=panel_title,
                     subtitle=(
-                        f"[dim]Saved to {saved_file}[/dim]" if saved_file else None
+                        f"[dim]Saved to {_safe_markup(str(saved_file))}[/dim]"
+                        if saved_file
+                        else None
                     ),
                     border_style="cyan",
                 )
@@ -483,7 +493,7 @@ class FactoryDisplay:
         ]
         self.console.print(
             Panel(
-                "\n".join(cmd_lines),
+                Text("\n".join(cmd_lines)),
                 title="[bold yellow]Dry-Run: Manual GitHub Commands (Human Action)[/bold yellow]",
                 border_style="yellow",
             )
