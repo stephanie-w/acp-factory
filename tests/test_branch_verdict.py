@@ -561,6 +561,8 @@ async def test_standalone_branch_review_end_to_end(
     from acp_factory.config import AgentConfig
     from acp_factory.resources import get_bundled_resources_dir
 
+    workspace = tmp_path / "repo"
+    workspace.mkdir()
     monkeypatch.setenv("FACTORY_RUNS_DIR", str(tmp_path / "runs"))
     monkeypatch.setenv("FACTORY_SKILLS_DIR", str(get_bundled_resources_dir()))
 
@@ -627,7 +629,7 @@ async def test_standalone_branch_review_end_to_end(
     async def fake_git(cwd: Path, *args: str) -> tuple[int, str, str]:
         _ = cwd
         if args == ("rev-parse", "--show-toplevel"):
-            return (0, str(tmp_path), "")
+            return (0, str(workspace), "")
         if args == ("remote",):
             return (0, "", "")
         if args[:2] == ("rev-parse", "HEAD"):
@@ -651,7 +653,7 @@ async def test_standalone_branch_review_end_to_end(
         ) as mock_pr,
     ):
         res = await run_branch_review(
-            tmp_path,
+            workspace,
             description="Verify branched review pipeline",
             create_pr=True,
             dry_run=True,

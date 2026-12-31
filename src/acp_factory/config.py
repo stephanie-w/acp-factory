@@ -1818,11 +1818,34 @@ def discover_fleet_config(fleet_config_path: Path | None = None) -> FleetConfig 
 
 
 def _normalize_runs_dir(raw: str | Path, workspace: Path) -> Path:
-    """Expand and anchor an explicit runs directory at the main repository root."""
+    """Expand and anchor an explicit runs directory outside the repository workspace."""
+    main_root = resolve_main_repo_root(workspace).resolve()
     candidate = Path(str(raw).strip()).expanduser()
     if candidate.is_absolute():
-        return candidate.resolve()
-    return (resolve_main_repo_root(workspace) / candidate).resolve()
+        resolved = candidate.resolve()
+    else:
+        resolved = (main_root / candidate).resolve()
+
+    workspace_root = workspace.resolve()
+    if resolved == workspace_root or resolved.is_relative_to(workspace_root):
+        raise ValueError(
+            f"runs_dir/FACTORY_RUNS_DIR ({raw!r}) resolves inside the repository "
+            f"workspace ({workspace_root}). Run artifacts must live outside the "
+            "repository workspace to avoid dirtying git status and leaking transcripts; "
+            "leave unset for the default XDG data directory "
+            "(~/.local/share/acp-factory/runs/<slug>-<hash12>) or point to an external "
+            "directory such as $RUNNER_TEMP/factory-runs."
+        )
+    if resolved == main_root or resolved.is_relative_to(main_root):
+        raise ValueError(
+            f"runs_dir/FACTORY_RUNS_DIR ({raw!r}) resolves inside the main repository "
+            f"root ({main_root}). Run artifacts must live outside the repository "
+            "workspace to avoid dirtying git status and leaking transcripts; leave unset "
+            "for the default XDG data directory "
+            "(~/.local/share/acp-factory/runs/<slug>-<hash12>) or point to an external "
+            "directory such as $RUNNER_TEMP/factory-runs."
+        )
+    return resolved
 
 
 def _default_runs_dir(workspace: Path) -> Path:
@@ -1852,7 +1875,9 @@ def resolve_runs_dir(
     the explicit ``runs_dir`` argument, then a repo-scoped directory under the
     XDG data home. Blank values are treated as unset. Explicit relative paths
     anchor at the main repository root so linked worktrees share one bucket.
-    This function performs no filesystem writes.
+    Explicit paths resolving equal to or inside the workspace or main repository
+    root are rejected with ``ValueError``. This function performs no filesystem
+    writes.
     """
     env_runs_dir = os.environ.get("FACTORY_RUNS_DIR", "").strip()
     if env_runs_dir:

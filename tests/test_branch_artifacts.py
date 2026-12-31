@@ -144,6 +144,8 @@ def _persist(
     named_checks: dict[str, CheckConfig] | None = None,
     stage_branches: list[StageBranchConfig] | None = None,
 ) -> Path:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir(exist_ok=True)
     config = FactoryConfig(
         runs_dir=str(tmp_path / "runs"),
         active_stage=stage,
@@ -152,7 +154,7 @@ def _persist(
         named_checks=named_checks or {},
         branches=stage_branches or [],
     )
-    return RunArtifactStore(tmp_path, config).persist(
+    return RunArtifactStore(workspace, config).persist(
         RUN_ID,
         succeeded=True,
         attempts_used=1,
@@ -526,9 +528,11 @@ async def test_run_factory_export_transcript_redacts_secrets(
 
     config = FactoryConfig(task="Export the transcript.", active_stage="review")
     export_path = tmp_path / "export.md"
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
 
     outcome = await run_factory(
-        config, tmp_path, spawner=Spawner(), export_transcript=export_path
+        config, workspace, spawner=Spawner(), export_transcript=export_path
     )
 
     exported = export_path.read_text(encoding="utf-8")
@@ -611,7 +615,9 @@ async def test_run_factory_persists_branch_lineage_and_aggregated_usage(
         ],
     )
 
-    outcome = await run_factory(config, tmp_path, spawner=Spawner())
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    outcome = await run_factory(config, workspace, spawner=Spawner())
 
     assert outcome.succeeded is True
     assert outcome.run_dir is not None
@@ -1074,8 +1080,10 @@ async def test_prompt_check_usage_matches_orchestrator_outcome(
         checks=[CheckConfig(name="Review", prompt="Verify", agent="opencode")],
     )
 
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
     with patch("acp_factory.acp.client.FactoryACPClient", ReviewClient):
-        outcome = await run_factory(config, tmp_path, spawner=Spawner())
+        outcome = await run_factory(config, workspace, spawner=Spawner())
 
     assert outcome.succeeded is True
     assert outcome.run_dir is not None

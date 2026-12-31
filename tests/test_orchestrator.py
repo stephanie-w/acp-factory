@@ -1241,6 +1241,8 @@ async def test_run_factory_persists_partial_artifacts_on_interruption(
     """Interrupted runs persist run.json, usage, and partial transcripts before re-raising."""
     from acp_factory.acp.events import TurnEventTracker
 
+    workspace = tmp_path / "repo"
+    workspace.mkdir()
     runs_dir = tmp_path / "runs"
     cfg = FactoryConfig(task="Review code", runs_dir=str(runs_dir))
 
@@ -1275,7 +1277,7 @@ async def test_run_factory_persists_partial_artifacts_on_interruption(
     monkeypatch.setattr(orchestrator, "FactoryACPClient", _InterruptingClient)
 
     with pytest.raises(exc_cls):
-        await run_factory(cfg, tmp_path)
+        await run_factory(cfg, workspace)
 
     latest = runs_dir / "latest"
     assert latest.is_dir()
@@ -1297,6 +1299,8 @@ async def test_run_factory_branched_persists_partial_artifacts_on_cancel(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     """Cancelling a branched stage still persists prime and partial branch artifacts."""
+    workspace = tmp_path / "repo"
+    workspace.mkdir()
     runs_dir = tmp_path / "runs"
     cfg = _concurrent_branch_config(
         StageBranchConfig(name="branch-1", prompt="Review one."),
@@ -1328,7 +1332,7 @@ async def test_run_factory_branched_persists_partial_artifacts_on_cancel(
 
     monkeypatch.setattr(orchestrator, "_run_session_loop", fake_session_loop)
 
-    run_task = asyncio.create_task(run_factory(cfg, tmp_path))
+    run_task = asyncio.create_task(run_factory(cfg, workspace))
     await asyncio.wait_for(branch_started.wait(), timeout=2)
     run_task.cancel()
 
@@ -1891,12 +1895,14 @@ async def test_run_factory_unbranched_override_startup_fails_fast(
     exc_type: type[Exception],
     diagnostic: str,
 ) -> None:
+    workspace = tmp_path / "repo"
+    workspace.mkdir()
     runs_dir = tmp_path / "runs"
     cfg = FactoryConfig(task="do work").model_copy(update={"runs_dir": str(runs_dir)})
     fake_client, calls = _startup_failing_client(exc_type, diagnostic)
     monkeypatch.setattr(orchestrator, "FactoryACPClient", fake_client)
 
-    outcome = await run_factory(cfg, tmp_path, display=FactoryDisplay(quiet=True))
+    outcome = await run_factory(cfg, workspace, display=FactoryDisplay(quiet=True))
 
     assert outcome.succeeded is False
     assert outcome.exit_code == 1
@@ -1931,6 +1937,8 @@ async def test_run_factory_concurrent_branch_override_startup_fails_fast(
     exc_type: type[Exception],
     diagnostic: str,
 ) -> None:
+    workspace = tmp_path / "repo"
+    workspace.mkdir()
     runs_dir = tmp_path / "runs"
     cfg = _concurrent_branch_config(
         StageBranchConfig(name="branch-1", prompt="Review one."),
@@ -1940,7 +1948,7 @@ async def test_run_factory_concurrent_branch_override_startup_fails_fast(
     fake_client, calls = _startup_failing_client(exc_type, diagnostic, fail_after=1)
     monkeypatch.setattr(orchestrator, "FactoryACPClient", fake_client)
 
-    outcome = await run_factory(cfg, tmp_path, display=FactoryDisplay(quiet=True))
+    outcome = await run_factory(cfg, workspace, display=FactoryDisplay(quiet=True))
 
     assert outcome.succeeded is False
     assert outcome.exit_code == 1
@@ -1965,6 +1973,8 @@ async def test_run_factory_concurrent_branch_override_startup_fails_fast(
 async def test_run_factory_branched_prime_override_startup_fails_fast(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
+    workspace = tmp_path / "repo"
+    workspace.mkdir()
     runs_dir = tmp_path / "runs"
     diagnostic = (
         "Model 'gpt-5-tyop' is not recognized for agent 'copilot'. "
@@ -1977,7 +1987,7 @@ async def test_run_factory_branched_prime_override_startup_fails_fast(
     fake_client, calls = _startup_failing_client(ValueError, diagnostic)
     monkeypatch.setattr(orchestrator, "FactoryACPClient", fake_client)
 
-    outcome = await run_factory(cfg, tmp_path, display=FactoryDisplay(quiet=True))
+    outcome = await run_factory(cfg, workspace, display=FactoryDisplay(quiet=True))
 
     assert outcome.succeeded is False
     assert outcome.exit_code == 1
@@ -2025,6 +2035,8 @@ async def test_factory_prompt_check_override_startup_stops_without_retry(
         async def __aexit__(self, *_args: object) -> bool:
             return False
 
+    workspace = tmp_path / "repo"
+    workspace.mkdir()
     monkeypatch.setattr("acp_factory.acp.client.FactoryACPClient", FailingReviewClient)
     cfg = FactoryConfig(
         task="build the change",
@@ -2035,7 +2047,7 @@ async def test_factory_prompt_check_override_startup_stops_without_retry(
         ],
     ).model_copy(update={"runs_dir": str(tmp_path / "runs")})
 
-    outcome = await run_factory(cfg, tmp_path, display=FactoryDisplay(quiet=True))
+    outcome = await run_factory(cfg, workspace, display=FactoryDisplay(quiet=True))
 
     assert outcome.succeeded is False
     assert outcome.exit_code == 1
@@ -2085,6 +2097,8 @@ async def test_prompt_check_stop_detail_redacts_secrets(
             )
             return TurnResult(stop_reason=summary.stop_reason, summary=summary)
 
+    workspace = tmp_path / "repo"
+    workspace.mkdir()
     monkeypatch.setattr("acp_factory.acp.client.FactoryACPClient", StoppingReviewClient)
     cfg = FactoryConfig(
         task="build the change",
@@ -2095,7 +2109,7 @@ async def test_prompt_check_stop_detail_redacts_secrets(
         ],
     ).model_copy(update={"runs_dir": str(tmp_path / "runs")})
 
-    outcome = await run_factory(cfg, tmp_path, display=FactoryDisplay(quiet=True))
+    outcome = await run_factory(cfg, workspace, display=FactoryDisplay(quiet=True))
 
     assert outcome.succeeded is False
     assert outcome.failure_reason == (
@@ -2122,6 +2136,8 @@ async def test_factory_prompt_check_override_startup_redacts_diagnostic(
         async def __aexit__(self, *_args: object) -> bool:
             return False
 
+    workspace = tmp_path / "repo"
+    workspace.mkdir()
     monkeypatch.setattr("acp_factory.acp.client.FactoryACPClient", FailingReviewClient)
     cfg = FactoryConfig(
         task="build the change",
@@ -2132,7 +2148,7 @@ async def test_factory_prompt_check_override_startup_redacts_diagnostic(
         ],
     ).model_copy(update={"runs_dir": str(tmp_path / "runs")})
 
-    outcome = await run_factory(cfg, tmp_path, display=FactoryDisplay(quiet=True))
+    outcome = await run_factory(cfg, workspace, display=FactoryDisplay(quiet=True))
 
     assert outcome.succeeded is False
     assert outcome.failure_reason == (
