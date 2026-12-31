@@ -487,28 +487,32 @@ def test_list_run_history_reads_resolved_runs_dir(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """AC-5: the resolved runs_dir is read even without a legacy `.factory/runs/`."""
+    workspace = tmp_path / "repo"
+    workspace.mkdir()
     external = tmp_path / "external-runs"
     monkeypatch.setenv("FACTORY_RUNS_DIR", str(external))
     _write_run(external, "resolved", "2026-11-13T16:00:00+00:00", stage="review")
 
-    records = list_run_history(tmp_path)
+    records = list_run_history(workspace)
 
     assert [r["run_id"] for r in records] == ["resolved"]
-    assert not (tmp_path / ".factory" / "runs").exists()
+    assert not (workspace / ".factory" / "runs").exists()
 
 
 def test_list_run_history_merges_resolved_and_legacy_dedupes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """AC-5: legacy runs still surface, and the resolved copy wins run_id collisions."""
+    workspace = tmp_path / "repo"
+    workspace.mkdir()
     external = tmp_path / "external-runs"
     monkeypatch.setenv("FACTORY_RUNS_DIR", str(external))
-    legacy = tmp_path / ".factory" / "runs"
+    legacy = workspace / ".factory" / "runs"
     _write_run(external, "shared", "2026-11-13T10:00:00+00:00", stage="review")
     _write_run(legacy, "shared", "2026-11-13T10:00:00+00:00", stage="build")
     _write_run(legacy, "legacy-only", "2026-11-13T12:00:00+00:00", stage="triage")
 
-    records = list_run_history(tmp_path)
+    records = list_run_history(workspace)
 
     assert [r["run_id"] for r in records] == ["legacy-only", "shared"]
     by_id = {r["run_id"]: r for r in records}
@@ -541,6 +545,8 @@ def test_history_cmd_reads_resolved_runs_dir(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """AC-5: `history` reads the resolved runs_dir."""
+    workspace = tmp_path / "repo"
+    workspace.mkdir()
     external = tmp_path / "external-runs"
     monkeypatch.setenv("FACTORY_RUNS_DIR", str(external))
     _write_run(external, "external-run", "2026-11-13T16:00:00+00:00")
@@ -550,7 +556,7 @@ def test_history_cmd_reads_resolved_runs_dir(
         "acp_factory.cli.console",
         new=Console(file=out, force_terminal=False, width=200),
     ):
-        history_cmd(workspace=tmp_path, limit=10, json_output=True)
+        history_cmd(workspace=workspace, limit=10, json_output=True)
 
     data = json.loads(out.getvalue())
     assert [r["run_id"] for r in data] == ["external-run"]

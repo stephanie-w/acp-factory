@@ -1229,12 +1229,14 @@ def test_runs_dir_precedence_env_over_config(
     from acp_factory.config import resolve_runs_dir
 
     _isolate_runs_env(monkeypatch, tmp_path)
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
     env_dir = tmp_path / "env-runs"
     monkeypatch.setenv("FACTORY_RUNS_DIR", str(env_dir))
     config = FactoryConfig(runs_dir=str(tmp_path / "config-runs"))
 
-    assert resolve_runs_dir(tmp_path, runs_dir=config.runs_dir) == env_dir.resolve()
-    assert config.resolve_runs_dir(tmp_path) == env_dir.resolve()
+    assert resolve_runs_dir(workspace, runs_dir=config.runs_dir) == env_dir.resolve()
+    assert config.resolve_runs_dir(workspace) == env_dir.resolve()
 
 
 @pytest.mark.parametrize("blank_env", [None, "", "   "])
@@ -1249,9 +1251,11 @@ def test_runs_dir_blank_env_falls_back_to_config(
     _isolate_runs_env(monkeypatch, tmp_path)
     if blank_env is not None:
         monkeypatch.setenv("FACTORY_RUNS_DIR", blank_env)
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
     config_dir = tmp_path / "config-runs"
 
-    result = resolve_runs_dir(tmp_path, runs_dir=str(config_dir))
+    result = resolve_runs_dir(workspace, runs_dir=str(config_dir))
 
     assert result == config_dir.resolve()
 
@@ -1369,7 +1373,7 @@ def test_runs_dir_xdg_deterministic(
     assert resolve_runs_dir(workspace) == resolve_runs_dir(workspace)
 
 
-@pytest.mark.parametrize("relative", [".factory/runs", "../shared-runs", "runs"])
+@pytest.mark.parametrize("relative", ["../shared-runs", "../../external-runs"])
 def test_runs_dir_relative_worktree_consistency(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, relative: str
 ) -> None:
@@ -1388,7 +1392,7 @@ def test_runs_dir_relative_worktree_consistency(
     assert resolve_runs_dir(worktree, runs_dir=relative) == expected
 
 
-@pytest.mark.parametrize("env_value", ["{abs}", "relative-runs"])
+@pytest.mark.parametrize("env_value", ["{abs}", "../external-runs"])
 def test_runs_dir_env_worktree_consistency(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, env_value: str
 ) -> None:
@@ -1439,21 +1443,138 @@ def test_runs_dir_config_relative_path_from_config_file(
     worktree = _make_worktree(repo, tmp_path / "repo" / ".worktrees" / "issue-74")
     (repo / ".factory").mkdir()
     (repo / ".factory" / "config.toml").write_text(
-        'version = "1"\nruns_dir = ".factory/runs"\n', encoding="utf-8"
+        'version = "1"\nruns_dir = "../external-runs"\n', encoding="utf-8"
     )
 
     main_config = FactoryConfig.from_file(repo / ".factory" / "config.toml")
     (worktree / ".factory").mkdir()
     (worktree / ".factory" / "config.toml").write_text(
-        'version = "1"\nruns_dir = ".factory/runs"\n', encoding="utf-8"
+        'version = "1"\nruns_dir = "../external-runs"\n', encoding="utf-8"
     )
     worktree_config = FactoryConfig.from_file(worktree / ".factory" / "config.toml")
 
-    assert main_config.resolve_runs_dir(repo) == (repo / ".factory" / "runs").resolve()
-    assert (
-        worktree_config.resolve_runs_dir(worktree)
-        == (repo / ".factory" / "runs").resolve()
-    )
+    expected = (repo / "../external-runs").resolve()
+    assert main_config.resolve_runs_dir(repo) == expected
+    assert worktree_config.resolve_runs_dir(worktree) == expected
+
+
+@pytest.mark.parametrize(
+    "raw", [".factory/runs", "./factory-runs", ".", "src/nested-runs"]
+)
+def test_runs_dir_rejects_workspace_relative_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, raw: str
+) -> None:
+    """AC-1: relative runs_dir resolving inside the workspace is rejected."""
+    from acp_factory.config import resolve_runs_dir
+
+    _isolate_runs_env(monkeypatch, tmp_path)
+    repo = _make_repo(tmp_path / "repo")
+
+    with pytest.raises(ValueError, match="outside the repository workspace"):
+        resolve_runs_dir(repo, runs_dir=raw)
+
+
+@pytest.mark.parametrize("raw", [".factory/runs", "./factory-runs", "."])
+def test_runs_dir_rejects_env_inside_workspace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, raw: str
+) -> None:
+    """AC-1: FACTORY_RUNS_DIR resolving inside the workspace is rejected."""
+    from acp_factory.config import resolve_runs_dir
+
+    _isolate_runs_env(monkeypatch, tmp_path)
+    repo = _make_repo(tmp_path / "repo")
+    monkeypatch.setenv("FACTORY_RUNS_DIR", raw)
+
+    with pytest.raises(ValueError, match="FACTORY_RUNS_DIR"):
+        resolve_runs_dir(repo)
+
+
+def test_runs_dir_rejects_absolute_path_inside_workspace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """AC-1: an absolute path inside the workspace is rejected."""
+    from acp_factory.config import resolve_runs_dir
+
+    _isolate_runs_env(monkeypatch, tmp_path)
+    repo = _make_repo(tmp_path / "repo")
+    inside = repo / "artifacts" / "runs"
+
+    with pytest.raises(ValueError, match="outside the repository workspace"):
+        resolve_runs_dir(repo, runs_dir=str(inside))
+
+
+def test_runs_dir_rejects_main_repo_path_from_linked_worktree(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """AC-1: a path in the main repo is rejected even when called from a worktree."""
+    from acp_factory.config import resolve_runs_dir
+
+    _isolate_runs_env(monkeypatch, tmp_path)
+    repo = _make_repo(tmp_path / "repo")
+    worktree = _make_worktree(repo, tmp_path / "repo" / ".worktrees" / "issue-287")
+    inside_main = repo / ".factory" / "runs"
+
+    with pytest.raises(ValueError, match="main repository root"):
+        resolve_runs_dir(worktree, runs_dir=str(inside_main))
+
+    monkeypatch.setenv("FACTORY_RUNS_DIR", ".factory/runs")
+    with pytest.raises(ValueError, match="main repository root"):
+        resolve_runs_dir(worktree)
+
+
+def test_runs_dir_rejects_symlink_pointing_into_workspace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """AC-1: a symlink resolving into the workspace is rejected."""
+    from acp_factory.config import resolve_runs_dir
+
+    _isolate_runs_env(monkeypatch, tmp_path)
+    repo = _make_repo(tmp_path / "repo")
+    inside = repo / ".factory" / "runs"
+    inside.mkdir(parents=True)
+    link = tmp_path / "link-to-inside"
+    link.symlink_to(inside, target_is_directory=True)
+
+    with pytest.raises(ValueError, match="outside the repository workspace"):
+        resolve_runs_dir(repo, runs_dir=str(link))
+
+
+@pytest.mark.parametrize(
+    "raw",
+    ["{abs}", "../external-runs", "~/external-runs"],
+)
+def test_runs_dir_accepts_external_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, raw: str
+) -> None:
+    """AC-2: external absolute, parent-relative, and tilde paths remain valid."""
+    from acp_factory.config import resolve_runs_dir
+
+    home = _isolate_runs_env(monkeypatch, tmp_path)
+    repo = _make_repo(tmp_path / "repo")
+    absolute = tmp_path / "runs"
+    value = str(absolute) if raw == "{abs}" else raw
+    expected = {
+        "{abs}": absolute.resolve(),
+        "../external-runs": (repo / "../external-runs").resolve(),
+        "~/external-runs": (home / "external-runs").resolve(),
+    }[raw]
+
+    assert resolve_runs_dir(repo, runs_dir=value) == expected
+
+
+def test_runs_dir_default_xdg_remains_external(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """AC-2: the default unset XDG bucket continues to resolve outside the repo."""
+    from acp_factory.config import resolve_runs_dir
+
+    home = _isolate_runs_env(monkeypatch, tmp_path)
+    repo = _make_repo(tmp_path / "repo")
+
+    result = resolve_runs_dir(repo)
+
+    assert result.parent == (home / ".local" / "share" / "acp-factory" / "runs")
+    assert not result.is_relative_to(repo)
 
 
 def test_config_import_does_not_trigger_runner_cycle() -> None:

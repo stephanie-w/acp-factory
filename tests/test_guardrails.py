@@ -720,6 +720,8 @@ async def test_run_factory_client_wires_runs_dir(
     """AC-4: run_factory passes resolved runs_dir plus deny/allow flags."""
     from acp_factory.runner.orchestrator import run_factory
 
+    workspace = tmp_path / "repo"
+    workspace.mkdir()
     runs_dir = tmp_path / "external-runs"
     cfg = FactoryConfig(
         task="Summarize the run",
@@ -729,7 +731,7 @@ async def test_run_factory_client_wires_runs_dir(
     _RecordingClient.captured.clear()
 
     with patch("acp_factory.runner.orchestrator.FactoryACPClient", _RecordingClient):
-        await run_factory(cfg, tmp_path)
+        await run_factory(cfg, workspace)
 
     kwargs = _RecordingClient.captured[0]
     assert kwargs["runs_dir"] == runs_dir.resolve()

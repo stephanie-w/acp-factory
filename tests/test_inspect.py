@@ -503,50 +503,56 @@ def test_resolve_transcript_path_primary_and_legacy(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """AC-5: explicit/prefix lookups span resolved runs_dir and legacy `.factory/runs/`."""
+    workspace = tmp_path / "repo"
+    workspace.mkdir()
     external = tmp_path / "external-runs"
     monkeypatch.setenv("FACTORY_RUNS_DIR", str(external))
     primary = _write_sample_run(
-        tmp_path,
+        workspace,
         "20261115-120000-primary",
         timestamp="2026-11-15T12:00:00+00:00",
         runs_dir=external,
     )
     legacy = _write_sample_run(
-        tmp_path,
+        workspace,
         "20261115-110000-legacy",
         timestamp="2026-11-15T11:00:00+00:00",
     )
 
-    assert resolve_transcript_path("20261115-120000-p", workspace=tmp_path) == primary
-    assert resolve_transcript_path("20261115-110000-l", workspace=tmp_path) == legacy
-    assert resolve_transcript_path(None, workspace=tmp_path) == primary
+    assert resolve_transcript_path("20261115-120000-p", workspace=workspace) == primary
+    assert resolve_transcript_path("20261115-110000-l", workspace=workspace) == legacy
+    assert resolve_transcript_path(None, workspace=workspace) == primary
 
 
 def test_resolve_transcript_path_ambiguous_prefix_across_dirs(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """AC-5: a prefix matching runs in both directories is reported as ambiguous."""
+    workspace = tmp_path / "repo"
+    workspace.mkdir()
     external = tmp_path / "external-runs"
     monkeypatch.setenv("FACTORY_RUNS_DIR", str(external))
-    _write_sample_run(tmp_path, "20261115-120000-aaaa", runs_dir=external)
-    _write_sample_run(tmp_path, "20261115-120000-bbbb")
+    _write_sample_run(workspace, "20261115-120000-aaaa", runs_dir=external)
+    _write_sample_run(workspace, "20261115-120000-bbbb")
 
     with pytest.raises(FileNotFoundError, match="Ambiguous run ID prefix"):
-        resolve_transcript_path("20261115-120000", workspace=tmp_path)
+        resolve_transcript_path("20261115-120000", workspace=workspace)
 
 
 def test_compute_runs_stats_reads_primary_and_legacy(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """AC-5: aggregate stats locate transcripts in both resolved and legacy runs."""
+    workspace = tmp_path / "repo"
+    workspace.mkdir()
     external = tmp_path / "external-runs"
     monkeypatch.setenv("FACTORY_RUNS_DIR", str(external))
-    _write_sample_run(tmp_path, "20261115-110000-legacy")
-    legacy_only = compute_runs_stats(tmp_path)
+    _write_sample_run(workspace, "20261115-110000-legacy")
+    legacy_only = compute_runs_stats(workspace)
     assert legacy_only["total_runs"] == 1
 
-    _write_sample_run(tmp_path, "20261115-120000-primary", runs_dir=external)
-    combined = compute_runs_stats(tmp_path)
+    _write_sample_run(workspace, "20261115-120000-primary", runs_dir=external)
+    combined = compute_runs_stats(workspace)
 
     assert combined["total_runs"] == 2
     assert combined["total_estimated_tokens"] == (
@@ -558,14 +564,16 @@ def test_cli_inspect_and_stats_read_factory_runs_dir(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """AC-5: CLI `inspect` and `stats` honor the resolved runs_dir."""
+    workspace = tmp_path / "repo"
+    workspace.mkdir()
     external = tmp_path / "external-runs"
     monkeypatch.setenv("FACTORY_RUNS_DIR", str(external))
-    _write_sample_run(tmp_path, "20261115-120000-cli", runs_dir=external)
+    _write_sample_run(workspace, "20261115-120000-cli", runs_dir=external)
 
-    inspect_out = _invoke_inspect("20261115-120000-cli", "--workspace", str(tmp_path))
+    inspect_out = _invoke_inspect("20261115-120000-cli", "--workspace", str(workspace))
     assert "Fetch release notes" in inspect_out
 
-    res = CliRunner().invoke(app, ["stats", "--workspace", str(tmp_path), "--json"])
+    res = CliRunner().invoke(app, ["stats", "--workspace", str(workspace), "--json"])
     assert res.exit_code == 0
     agg = json.loads(res.stdout)
     assert agg["total_runs"] == 1

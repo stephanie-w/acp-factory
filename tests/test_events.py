@@ -2088,9 +2088,11 @@ def test_detect_used_skills_boundaries(
 
 def test_persist_records_discovered_and_used_skills(tmp_path: Path) -> None:
     """AC-1: run.json persists sorted, deduplicated skill lists and keeps `skills`."""
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
     config = FactoryConfig(task="Build", runs_dir=str(tmp_path / "runs"))
 
-    run_dir = RunArtifactStore(tmp_path, config).persist(
+    run_dir = RunArtifactStore(workspace, config).persist(
         "run-skills",
         succeeded=True,
         attempts_used=1,
@@ -2113,9 +2115,11 @@ def test_persist_records_discovered_and_used_skills(tmp_path: Path) -> None:
 
 def test_persist_early_exit_records_empty_skill_lists(tmp_path: Path) -> None:
     """AC-1: runs that fail before an ACP session still expose empty skill lists."""
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
     config = FactoryConfig(task="Build", runs_dir=str(tmp_path / "runs"))
 
-    run_dir = RunArtifactStore(tmp_path, config).persist(
+    run_dir = RunArtifactStore(workspace, config).persist(
         "run-early-exit",
         succeeded=False,
         attempts_used=0,

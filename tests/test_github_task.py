@@ -3192,6 +3192,8 @@ def test_build_dry_run_gh_plan_defaults_to_resolved_runs_dir(
     """AC-4: dry-run staging falls back to `<runs_dir>/dry-run`, not `.factory/runs/`."""
     from acp_factory.github import build_dry_run_gh_plan
 
+    workspace = tmp_path / "repo"
+    workspace.mkdir()
     external = tmp_path / "external-runs"
     monkeypatch.setenv("FACTORY_RUNS_DIR", str(external))
     task = TaskContext(
@@ -3207,12 +3209,12 @@ def test_build_dry_run_gh_plan_defaults_to_resolved_runs_dir(
         current_factory_block=task.factory_block,
     )
 
-    plan = build_dry_run_gh_plan(task, verdict, workspace=tmp_path)
+    plan = build_dry_run_gh_plan(task, verdict, workspace=workspace)
 
     assert plan.pr_body_file is not None
     assert plan.pr_body_file.parent == external / "dry-run"
     assert plan.pr_body_file.is_file()
-    assert not (tmp_path / ".factory" / "runs" / "dry-run").exists()
+    assert not (workspace / ".factory" / "runs" / "dry-run").exists()
 
 
 def test_build_dry_run_standalone_plan_defaults_to_resolved_runs_dir(
@@ -3221,6 +3223,8 @@ def test_build_dry_run_standalone_plan_defaults_to_resolved_runs_dir(
     """AC-4: standalone review dry-run staging uses the resolved runs_dir."""
     from acp_factory.github import build_dry_run_standalone_pr_plan
 
+    workspace = tmp_path / "repo"
+    workspace.mkdir()
     external = tmp_path / "external-runs"
     monkeypatch.setenv("FACTORY_RUNS_DIR", str(external))
     verdict = StageVerdict(
@@ -3236,12 +3240,12 @@ def test_build_dry_run_standalone_plan_defaults_to_resolved_runs_dir(
         pr_title="Review",
         pr_body="body",
         verdict=verdict,
-        workspace=tmp_path,
+        workspace=workspace,
     )
 
     assert plan.pr_body_file == external / "dry-run" / "pr-feature-x-body.md"
     assert plan.pr_body_file.is_file()
-    assert not (tmp_path / ".factory" / "runs" / "dry-run").exists()
+    assert not (workspace / ".factory" / "runs" / "dry-run").exists()
 
 
 @pytest.mark.parametrize(
