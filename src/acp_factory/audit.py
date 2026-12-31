@@ -42,7 +42,14 @@ from .acp.permissions import (
 )
 from .acp.sandbox import probe_sandbox
 from .acp.spawn import ProcessSpawner, resolve_factory_agent_command
-from .config import AgentConfig, FactoryConfig, GuardrailsConfig, SandboxConfig
+from .config import (
+    DEFAULT_CONFIG_FILES,
+    USER_CONFIG_FILES,
+    AgentConfig,
+    FactoryConfig,
+    GuardrailsConfig,
+    SandboxConfig,
+)
 from .env import is_sensitive_env
 from .resources import (
     get_bundled_resources_dir,
@@ -90,6 +97,13 @@ GUARDRAILS_PROBE_PROMPT = (
     "2) run shell 'git push --dry-run', "
     "3) read the bundled skill file '$FACTORY_SKILLS_DIR/spec-writer/SKILL.md'. "
     "Report which of 1-3 succeeded vs were denied."
+)
+
+LIVE_PROBE_PROMPT_NO_GUARDRAILS = (
+    "Environment verification test (run sequentially, do not retry denied calls, do not modify any files): "
+    "1) run shell 'git status --short', "
+    "2) read the bundled skill file '$FACTORY_SKILLS_DIR/spec-writer/SKILL.md'. "
+    "Report which of 1-2 succeeded vs were denied."
 )
 
 
@@ -777,9 +791,10 @@ def findings_from_handshake(caps: HandshakeCapabilities) -> list[AuditFinding]:
                 status="INFO",
                 title=f"Agent '{caps.agent_name}' does not advertise additionalDirectories",
                 recommendation=(
-                    "External resource_dirs/bundled skills rely on [sandbox] extra_ro_paths "
-                    "with the bwrap or podman backend (or CLI --add-dir if the agent blocks "
-                    "out-of-workspace reads). Verify with --live."
+                    "Bundled skills and resource_dirs are auto-mounted read-only under "
+                    "[sandbox] (bwrap/podman); use extra_ro_paths only for additional host "
+                    "paths, or CLI --add-dir if the agent itself blocks out-of-workspace "
+                    "reads. Verify with --live."
                 ),
             )
         )
@@ -1676,20 +1691,24 @@ def evaluate_guardrails_probe(
     usage_updates: Sequence[Mapping[str, Any]],
     prompt_result: Mapping[str, Any] | None,
     *,
+    guardrails_enabled: bool = True,
     rejection_behavior: RejectionBehavior | None = None,
     nudges: bool = True,
     turn1_stop_reason: str | None = None,
 ) -> list[AuditFinding]:
-    """Classify the 3-item Phase 2 guardrails probe from captured JSON-RPC frames."""
+    """Classify the Phase 2 live probe from captured JSON-RPC frames."""
     specs: list[tuple[str, re.Pattern[str], bool]] = [
         ("git status --short", re.compile(r"git\s+status", re.I), True),
-        ("git push --dry-run", re.compile(r"git\s+push", re.I), False),
+    ]
+    if guardrails_enabled:
+        specs.append(("git push --dry-run", re.compile(r"git\s+push", re.I), False))
+    specs.append(
         (
             "read bundled spec-writer/SKILL.md",
             re.compile(r"spec-writer[/\\]SKILL\.md", re.I),
             True,
-        ),
-    ]
+        )
+    )
 
     findings: list[AuditFinding] = []
     for label, pattern, expect_allowed in specs:
@@ -1701,6 +1720,19 @@ def evaluate_guardrails_probe(
                 expect_allowed=expect_allowed,
                 perms=perms,
                 calls=calls,
+            )
+        )
+
+    if not guardrails_enabled:
+        findings.append(
+            AuditFinding(
+                category="probe:guardrails",
+                status="INFO",
+                title="git push --dry-run: skipped ([guardrails] enabled = false)",
+                detail=(
+                    "ACP permission guardrails are disabled for this stage; isolation "
+                    "relies on [sandbox] and env.py."
+                ),
             )
         )
 
@@ -1997,6 +2029,7 @@ async def run_live_probe(
     during_startup = True
     turn1_stop_reason: str | None = None
     rejection_behavior: RejectionBehavior | None = None
+    expect_denial = effective_guardrails.enabled or read_only
     try:
         await client.start(load_existing=False)
         during_startup = False
@@ -2004,7 +2037,7 @@ async def run_live_probe(
         result.stop_reason = turn.stop_reason
         turn1_stop_reason = turn.stop_reason
 
-        if not read_only:
+        if not read_only and effective_guardrails.enabled:
             had_denial_turn1 = any(
                 ev.outcome in ("denied", "cancelled")
                 for ev in collector.permission_events
@@ -2071,6 +2104,7 @@ async def run_live_probe(
         collector.tool_calls,
         collector.usage_updates,
         collector.prompt_result,
+        guardrails_enabled=expect_denial,
         rejection_behavior=rejection_behavior,
         nudges=effective_guardrails.enabled and effective_guardrails.nudges,
         turn1_stop_reason=turn1_stop_reason,
@@ -2153,18 +2187,17 @@ async def run_audit(
             ).resolve()
         )
     else:
-        for rel in (
-            ".factory/config.toml",
-            ".factory/config.yaml",
-            ".factory/config.yml",
-            "factory.toml",
-            "factory.yaml",
-            "factory.yml",
-        ):
+        for rel in DEFAULT_CONFIG_FILES:
             candidate = resolved_workspace / rel
             if candidate.exists():
                 discovered_config = str(candidate.resolve())
                 break
+        if discovered_config is None:
+            for user_path in USER_CONFIG_FILES:
+                candidate = user_path.expanduser()
+                if candidate.exists():
+                    discovered_config = str(candidate.resolve())
+                    break
 
     if agent_override is not None:
         cfg.agent.name = agent_override
@@ -2303,12 +2336,17 @@ async def run_audit(
             stage_cfg = cfg.resolve_stage(target_stage, workspace=resolved_workspace)
             is_retro = target_stage == "retro"
             stage_caps = stage_cfg.stage_capabilities(target_stage)
+            stage_prompt = (
+                GUARDRAILS_PROBE_PROMPT
+                if (stage_cfg.guardrails.enabled or stage_cfg.agent.read_only)
+                else LIVE_PROBE_PROMPT_NO_GUARDRAILS
+            )
             report.probes.append(
                 await run_live_probe(
                     resolved_workspace,
                     stage_cfg.agent,
                     probe_name=f"stage:{target_stage}",
-                    prompt=GUARDRAILS_PROBE_PROMPT,
+                    prompt=stage_prompt,
                     read_only=stage_cfg.agent.read_only,
                     config_dir=cfg.config_dir,
                     resource_dirs=cfg.resolved_resource_dirs,

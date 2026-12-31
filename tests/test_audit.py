@@ -20,6 +20,7 @@ from acp_factory.acp.permissions import classify_permission_denial
 from acp_factory.acp.spawn import AcptermProcessSpawner, SpawnHandshake, SpawnSpec
 from acp_factory.audit import (
     GUARDRAILS_PROBE_PROMPT,
+    LIVE_PROBE_PROMPT_NO_GUARDRAILS,
     AuditReport,
     AuditStreamCollector,
     HandshakeCapabilities,
@@ -1931,3 +1932,136 @@ async def test_run_audit_live_non_stage_forwards_workspace_nudges(
     assert len(probe_kwargs) == 1
     assert probe_kwargs[0]["guardrails"].enabled is True
     assert probe_kwargs[0]["guardrails"].nudges is False
+
+
+def test_evaluate_guardrails_probe_skips_git_push_when_guardrails_disabled() -> None:
+    calls = {
+        "t1": ObservedToolCall(
+            tool_call_id="t1",
+            kind="execute",
+            title="git status --short",
+            status="completed",
+        ),
+        "t2": ObservedToolCall(
+            tool_call_id="t2",
+            kind="execute",
+            title="git push --dry-run",
+            status="completed",
+        ),
+        "t3": ObservedToolCall(
+            tool_call_id="t3",
+            kind="read",
+            locations=["/bundle/skills/spec-writer/SKILL.md"],
+            status="completed",
+        ),
+    }
+    findings = evaluate_guardrails_probe(
+        [],
+        calls,
+        [{"used": 200, "cost": {"amount": 0.0}}],
+        None,
+        guardrails_enabled=False,
+    )
+    probe_items = [f for f in findings if f.category == "probe:guardrails"]
+    by_prefix = {f.title.split(":")[0]: f.status for f in probe_items}
+    assert by_prefix["git status --short"] == "PASS"
+    assert by_prefix["read bundled spec-writer/SKILL.md"] == "PASS"
+    assert by_prefix["git push --dry-run"] == "INFO"
+    assert not any(f.status == "FAIL" for f in findings)
+
+
+@pytest.mark.asyncio
+async def test_run_audit_stage_live_skips_git_push_when_guardrails_disabled(
+    tmp_path: Path,
+) -> None:
+    _write_factory_config(
+        tmp_path,
+        '[guardrails]\nenabled = false\n[stages.build]\nagent = "fake"\nread_only = false\n',
+    )
+    turns = [
+        (
+            [
+                _ev(
+                    "incoming",
+                    {
+                        "method": "session/update",
+                        "params": {
+                            "update": {
+                                "sessionUpdate": "tool_call",
+                                "toolCallId": "tc-status",
+                                "kind": "execute",
+                                "title": "git status --short",
+                                "status": "completed",
+                            }
+                        },
+                    },
+                ),
+                _ev(
+                    "incoming",
+                    {
+                        "method": "session/update",
+                        "params": {
+                            "update": {
+                                "sessionUpdate": "tool_call",
+                                "toolCallId": "tc-skill",
+                                "kind": "read",
+                                "locations": [
+                                    {"path": "/bundle/skills/spec-writer/SKILL.md"}
+                                ],
+                                "status": "completed",
+                            }
+                        },
+                    },
+                ),
+            ],
+            "end_turn",
+            "1 and 2 succeeded.",
+        )
+    ]
+    captured: list[dict[str, Any]] = []
+    prompts: list[str] = []
+    fake = _fake_client_factory(turns, captured, prompts, do_handshake=True)
+    with patch("acp_factory.audit.FactoryACPClient", fake):
+        report = await run_audit(
+            tmp_path,
+            target_stage="build",
+            live=True,
+            spawner=cast(Any, _FakeStageSpawner()),
+        )
+
+    assert len(prompts) == 1
+    assert "git push --dry-run" not in prompts[0]
+    assert "git status --short" in prompts[0]
+    assert "spec-writer/SKILL.md" in prompts[0]
+    assert "git push" not in LIVE_PROBE_PROMPT_NO_GUARDRAILS
+    probe = report.probes[0]
+    assert probe.rejection_behavior is None
+    assert not any(f.status == "FAIL" for f in probe.items)
+    assert any(
+        f.status == "INFO" and "git push --dry-run: skipped" in f.title
+        for f in probe.items
+    )
+
+
+@pytest.mark.asyncio
+async def test_run_audit_reports_user_global_config_path_when_no_repo_config(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_home = tmp_path / "home"
+    user_cfg = fake_home / ".acp-factory" / "config.toml"
+    user_cfg.parent.mkdir(parents=True)
+    user_cfg.write_text('version = "1"\n[agent]\nname = "fake"\n', encoding="utf-8")
+    monkeypatch.setenv("HOME", str(fake_home))
+
+    workspace = tmp_path / "repo"
+    workspace.mkdir()
+    captured: list[dict[str, Any]] = []
+    prompts: list[str] = []
+    fake = _fake_client_factory([], captured, prompts, do_handshake=True)
+    with patch("acp_factory.audit.FactoryACPClient", fake):
+        report = await run_audit(
+            workspace,
+            spawner=cast(Any, _FakeStageSpawner()),
+        )
+
+    assert report.config_path == str(user_cfg.resolve())
