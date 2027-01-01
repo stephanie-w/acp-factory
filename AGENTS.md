@@ -121,7 +121,7 @@ Before signaling completion, verify:
 ### Codebase Map (`src/acp_factory/`)
 - `cli.py`: Typer CLI entrypoints (`run`, `issue`, `next`, `review`, `status`, `init`, `audit`, `history`, `inspect`, `stats`).
 - `audit.py`: Zero-token ACP capability, alias/env/config/stage audit engine, `--check-pre`, and opt-in `--live` guardrail/read-only probes.
-- `config.py`: `FactoryConfig`, `StageConfig`, `CheckConfig`, `FleetConfig`, and `resolve_resources_dir`.
+- `config/`: Modular configuration package. `flows.py` owns `TransitionConfig`, `FlowConfig`, and built-in flow presets (`pr`, `refactor`); `models.py` owns core Pydantic models (`AgentConfig`, `StageConfig`, `CheckConfig`, `SandboxConfig`, `FleetConfig`, etc.), path constants, and pure resolvers (`resolve_runs_dir`, `validate_base_branch`, `discover_fleet_config`); `profiles.py` owns named profile discovery, validation, and overlay rules; `factory.py` owns `FactoryConfig` discovery/stage resolution/CLI overrides; `__init__.py` re-exports the full `acp_factory.config` facade.
 - `env.py`: Workspace subprocess environment isolation (`build_workspace_env`), sensitive-env detection, bot identity, ripgrep config, and read-only `gh` shim.
 - `repo.py`: Stdlib-only repository-root detection (`resolve_main_repo_root`) with `.git` fast path, `git rev-parse` common-dir resolution, and linked-worktree `gitdir:` fallback.
 - `acp/client.py`: `FactoryACPClient` wrapping `acpterm.acp_agent.ACPAgent`, `resolve_persona_text`, and `resolve_skill_paths`.
