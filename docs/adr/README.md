@@ -10,6 +10,7 @@ This directory records significant architectural, protocol, and security-boundar
 | [0002](0002-no-userspace-read-only-shell-allowlist.md) | Drop Userspace Read-Only Shell Allowlist in `factory-guardrails` | Accepted | 2026-12-12 |
 | [0003](0003-test-quality-pbt-and-review-signals.md) | Property-Based Testing & Zero-Write Review Quality Signals | Accepted | 2026-12-27 |
 | [0004](0004-os-sandbox-backends.md) | Pluggable OS Sandbox Backends (`bwrap` & `podman`) Over Userspace Filesystem Guardrails | Accepted | 2026-12-30 |
+| [0005](0005-sandbox-boundary-acpterm-vs-factory.md) | Split OS Sandbox Responsibility Between `acpterm` (Mechanism) and `acp-factory` (Policy) | Accepted | 2027-01-01 |
 
 ## Adding an ADR
 
