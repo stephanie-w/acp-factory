@@ -15,7 +15,13 @@ from rich.table import Table
 from rich.text import Text
 
 from .audit import render_audit_report, run_audit
-from .config import FactoryConfig, SandboxBackend
+from .config import (
+    FactoryConfig,
+    SandboxBackend,
+    SchemaFormat,
+    SchemaTarget,
+    render_schema,
+)
 from .github import (
     RepoAdmission,
     build_repo_admission,
@@ -2658,6 +2664,44 @@ def audit_command(
 
     if report.has_failures:
         raise typer.Exit(code=1)
+
+
+@app.command("schema")
+def schema_cmd(
+    target: Annotated[
+        SchemaTarget,
+        typer.Option(
+            "--target",
+            help="Schema target: 'config' for FactoryConfig or 'profile' for ProfileConfig.",
+        ),
+    ] = "config",
+    fmt: Annotated[
+        SchemaFormat,
+        typer.Option(
+            "--format",
+            help="Output format: 'yaml' (default) or 'json'.",
+        ),
+    ] = "yaml",
+    output: Annotated[
+        Path | None,
+        typer.Option(
+            "--output",
+            "-o",
+            help="Write the schema to this file instead of stdout (creates parent directories).",
+        ),
+    ] = None,
+) -> None:
+    """Export the configuration or profile JSON Schema (YAML or JSON)."""
+    rendered = render_schema(target, fmt)
+    if output is None:
+        _echo_raw_text(rendered)
+        return
+    try:
+        output.parent.mkdir(parents=True, exist_ok=True)
+        output.write_text(rendered, encoding="utf-8")
+    except OSError as exc:
+        typer.echo(f"Schema Error: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
 
 
 def main() -> None:

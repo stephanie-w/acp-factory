@@ -93,6 +93,13 @@ from .registry import (
     resolve_factory_name,
     validate_factory_name,
 )
+from .schema import (
+    JSON_SCHEMA_DRAFT_2020_12,
+    SchemaFormat,
+    SchemaTarget,
+    build_json_schema,
+    render_schema,
+)
 
 __all__ = [
     "BUILTIN_FLOWS",
@@ -101,6 +108,7 @@ __all__ = [
     "DEFAULT_PR_FLOW",
     "DEFAULT_READ_ONLY_STAGES",
     "DEFAULT_REFACTOR_FLOW",
+    "JSON_SCHEMA_DRAFT_2020_12",
     "USER_CONFIG_FILES",
     "USER_FACTORY_DIRS",
     "USER_FLEET_FILES",
@@ -130,6 +138,8 @@ __all__ = [
     "SandboxConfig",
     "SandboxNetwork",
     "SandboxProfileConfig",
+    "SchemaFormat",
+    "SchemaTarget",
     "StageBranchConfig",
     "StageCapabilities",
     "StageConfig",
@@ -162,10 +172,12 @@ __all__ = [
     "_validate_branch_concurrency",
     "_validate_thought_level",
     "_validate_worker_and_sandbox_refs",
+    "build_json_schema",
     "discover_fleet_config",
     "find_factory_file",
     "find_profile_file",
     "load_config_data_with_extends",
+    "render_schema",
     "resolve_factory_name",
     "resolve_profile_name",
     "resolve_resource_dirs",
