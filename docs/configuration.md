@@ -32,11 +32,13 @@ Profile files are looked up in order (first existing wins):
 3. `~/.config/acp-factory/profiles/<name>.toml`
 4. `~/.acp-factory/profiles/<name>.toml`
 
-A profile may overlay any subset of `[agent]`, `[stage_defaults]` (applied to every
-existing stage), `[stages.<name>]`, `[budget]`, `[retry]`, `[guardrails]`, and `[sandbox]`. Omitted
-fields inherit the base config. Explicit clearing removes inherited values: `""` clears
-nullable strings (`model`, `mode`, `thought_level`, `persona`, `prompt`, `stage.agent`),
-and `[]` clears inherited lists (`branches`, `checks`, `pre`, etc.). Unknown profile
+A profile may overlay any subset of `[agent]`, `[workers.<name>]`, `[sandboxes.<name>]`,
+`[stage_defaults]` (applied to every existing stage), `[stages.<name>]`, `[budget]`,
+`[retry]`, `[guardrails]`, and `[sandbox]`. Omitted fields inherit the base config.
+Explicit clearing removes inherited values: `""` clears nullable strings (`model`,
+`mode`, `thought_level`, `persona`, `prompt`, `stage.agent`, `stage.worker`,
+`stage.sandbox`, `worker.sandbox`) and `[]` / `{}` clears inherited lists/maps
+(`branches`, `checks`, `pre`, `skills`, `env`, etc.). Unknown profile
 names fail fast while listing every searched path; unknown profile keys fail validation.
 Because repo-local profiles are searched before user-global ones, a tracked
 `.factory/profiles/<name>.toml` shadows a same-named user-global profile; use
@@ -172,6 +174,109 @@ Key stage fields:
 - `pre`: Deterministic shell commands executed **before** the agent starts. If any `pre` command fails, the run aborts immediately with zero LLM tokens spent. Keep formatter checks **read-only** (`ruff format --check`, `prettier --check`, `cargo fmt --check`)—mutating formatters in `pre` rewrite tracked files and leave the worktree dirty for subsequent builds.
 - `checks`: Ordered list of named checks (`[checks.<name>]`) run after each agent attempt. The first failure loops back into the retry prompt.
 - `thought_level`: Optional ACP reasoning level (e.g. `"medium"`, `"high"`) applied via ACP `set_config_option` when supported by the agent.
+
+### Reusable Workers & Named Sandboxes (`workers.<name>`, `sandboxes.<name>`)
+
+Multi-flow configs can factor duplicated stage execution blocks into reusable workers and
+reference named OS sandbox definitions without copying full `[sandbox]` tables. Both
+`workers.<name>` (`WorkerConfig`) and `sandboxes.<name>` (full `SandboxConfig`) are optional
+top-level maps and are first-class in both TOML and YAML.
+
+TOML example:
+
+```toml
+[sandboxes.python-ubi10]
+backend = "podman"
+image = "ubi10-python:latest"
+
+[workers.architect]
+agent = "agy"
+mode = "plan"
+model = "gemini-4-neon"
+thought_level = "medium"
+read_only = true
+persona = "agents/architect.agent.md"
+
+[workers.implementer]
+agent = "opencode"
+mode = "build"
+model = "deepseek/deepseek-flash"
+read_only = false
+persona = "agents/implementer.agent.md"
+sandbox = "python-ubi10"
+
+[stages.spec]
+worker = "architect"
+skills = ["spec-writer"]
+prompt = "prompts/spec.md"
+checks = ["validate-spec"]
+```
+
+YAML example:
+
+```yaml
+sandboxes:
+  python-ubi10:
+    backend: podman
+    image: ubi10-python:latest
+
+workers:
+  architect:
+    agent: agy
+    mode: plan
+    model: gemini-4-neon
+    thought_level: medium
+    read_only: true
+    persona: agents/architect.agent.md
+  implementer:
+    agent: opencode
+    mode: build
+    model: deepseek/deepseek-flash
+    read_only: false
+    persona: agents/implementer.agent.md
+    sandbox: python-ubi10
+
+stages:
+  spec:
+    worker: architect
+    skills: [spec-writer]
+    prompt: prompts/spec.md
+    checks: [validate-spec]
+```
+
+`WorkerConfig` supports the reusable execution-identity fields `agent`, `command`,
+`model`, `mode`, `thought_level`, `read_only`, `enable_fs`, `suppress_reads`,
+`discover_apm_resources`, `persona`, `skills`, `instructions`, `timeout`,
+`thought_max_chars`, `env`, `strip_env`, `keep_env`, and `sandbox`.
+
+- **Stage references**: `[stages.<name>]` (or a YAML stage mapping) may set `worker = "<name>"`
+  and `sandbox = "<name>"`.
+- **Branch references**: `[[stages.<name>.branches]]` may set `worker = "<name>"`. The worker
+  supplies agent-identity fields (`agent`, `command`, `model`, `mode`, `thought_level`,
+  `read_only`, `enable_fs`, `suppress_reads`, `discover_apm_resources`, `persona`, `skills`,
+  `instructions`, `timeout`); explicit branch fields override the worker, while sandbox,
+  environment, and `thought_max_chars` remain stage-scoped.
+- **Precedence**: `[agent]` / `[sandbox]` defaults -> `workers.<name>` (and its named
+  `sandboxes.<name>`) -> `stages.<name>` overrides (and its named `sandboxes.<name>`) ->
+  `--profile` overlays -> CLI flags (`--agent`, `--model`, `--sandbox*`, etc.). Non-empty
+  `skills` replace inherited skills; empty lists inherit. Instructions merge in order
+  top-level -> `[agent]` -> worker -> stage. `env` merges top-level -> worker -> stage, and
+  `strip_env`/`keep_env` deduplicate-append in the same order.
+- **Fail fast**: referencing an unknown `worker` or `sandbox` name on a worker, stage, or
+  branch (including via `--profile`) raises a validation error naming the source, the unknown
+  reference, and the sorted available names (or `none`).
+- **Profile overlays**: `[workers.<name>]` and `[sandboxes.<name>]` overlay or create entries.
+  `[stage_defaults]`/`[stages.<name>]` support `worker` and `sandbox` (use `""` to clear the
+  stage reference) and explicit clears (`model = ""`, `mode = ""`, `skills = []`, `env = {}`,
+  etc.) suppress inherited worker values so profile-wide overrides do not leak worker settings.
+  A profile-wide `[sandbox]` overlay also applies to every named `sandboxes.<name>` before
+  profile `[sandboxes.<name>]` overrides are applied, so machine-level sandbox settings (for
+  example `backend = "bwrap"` or `extra_ro_paths`) beat named sandboxes referenced by
+  workers/stages.
+- **Audit**: `acp-factory audit --stage <name> --json` resolves stage/branch workers, handshakes
+  branch-only worker agents, and probes referenced named sandboxes (findings include the
+  `sandboxes.<name>` label); without `--stage`, `audit` probes each referenced named sandbox
+  once and probes the default `[sandbox]` when any stage uses it or no stages are defined.
 
 ---
 

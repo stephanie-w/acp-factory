@@ -52,6 +52,7 @@ from acp_factory.config import (
     GuardrailsConfig,
     StageBranchConfig,
     StageConfig,
+    WorkerConfig,
 )
 from acp_factory.resources import resolve_skill_paths
 from acp_factory.runner.guardrails import evaluate_permission_request
@@ -2244,3 +2245,221 @@ async def test_run_audit_sandbox_override_podman_without_image_fails(
             sandbox_backend="podman",
             spawner=cast(Any, _FakeStageSpawner()),
         )
+
+
+@pytest.mark.asyncio
+async def test_run_audit_target_stage_resolves_worker_and_named_sandbox(
+    tmp_path: Path,
+) -> None:
+    """AC-5: target-stage audit resolves worker agent and probes its named sandbox."""
+    from acp_factory.acp.sandbox import SandboxProbeResult
+
+    _write_factory_config(
+        tmp_path,
+        """\
+[sandboxes.python-ubi10]
+backend = "bwrap"
+extra_ro_paths = ["/etc/pki"]
+
+[workers.architect]
+agent = "fake"
+mode = "plan"
+read_only = true
+sandbox = "python-ubi10"
+
+[stages.spec]
+worker = "architect"
+""",
+    )
+    probed = []
+
+    def fake_probe(config: Any) -> SandboxProbeResult:
+        probed.append(config)
+        return SandboxProbeResult(
+            ok=True,
+            backend=config.backend,
+            detail=f"probed {config.backend}",
+        )
+
+    with patch("acp_factory.audit.probe_sandbox", side_effect=fake_probe):
+        report = await run_audit(
+            tmp_path,
+            target_stage="spec",
+            spawner=cast(Any, _FakeStageSpawner()),
+        )
+
+    assert len(probed) == 1
+    assert probed[0].backend == "bwrap"
+    assert probed[0].extra_ro_paths == ["/etc/pki"]
+    sandbox_findings = [f for f in report.findings if f.category == "sandbox"]
+    assert len(sandbox_findings) == 1
+    assert sandbox_findings[0].status == "PASS"
+    assert "sandboxes.python-ubi10" in sandbox_findings[0].title
+    assert "bwrap" in sandbox_findings[0].title
+    assert "fake" in report.handshakes
+    assert not any(f.status == "FAIL" for f in report.findings)
+
+
+@pytest.mark.asyncio
+async def test_run_audit_all_stages_probes_named_and_default_sandboxes_once(
+    tmp_path: Path,
+) -> None:
+    """AC-5: all-stages audit probes each referenced named sandbox once by label."""
+    from acp_factory.acp.sandbox import SandboxProbeResult
+
+    _write_factory_config(
+        tmp_path,
+        """\
+[sandboxes.bwrap-sb]
+backend = "bwrap"
+
+[sandboxes.podman-sb]
+backend = "podman"
+image = "example/sandbox:latest"
+
+[workers.w]
+agent = "fake"
+sandbox = "bwrap-sb"
+
+[stages.spec]
+worker = "w"
+
+[stages.build]
+agent = "fake"
+sandbox = "podman-sb"
+
+[stages.review]
+agent = "fake"
+""",
+    )
+    probed = []
+
+    def fake_probe(config: Any) -> SandboxProbeResult:
+        probed.append(config)
+        return SandboxProbeResult(
+            ok=True,
+            backend=config.backend,
+            detail=f"probed {config.backend}",
+        )
+
+    with patch("acp_factory.audit.probe_sandbox", side_effect=fake_probe):
+        report = await run_audit(
+            tmp_path,
+            spawner=cast(Any, _FakeStageSpawner()),
+        )
+
+    assert [cfg.backend for cfg in probed] == ["bwrap", "podman"]
+    sandbox_findings = [f for f in report.findings if f.category == "sandbox"]
+    assert [f.status for f in sandbox_findings] == ["WARN", "PASS", "PASS"]
+    assert "[sandbox]" in sandbox_findings[0].title
+    titles = " | ".join(f.title for f in sandbox_findings[1:])
+    assert "sandboxes.bwrap-sb" in titles
+    assert "sandboxes.podman-sb" in titles
+    assert "fake" in report.handshakes
+
+
+@pytest.mark.asyncio
+async def test_run_audit_handshakes_branch_only_worker_agent(tmp_path: Path) -> None:
+    """AC-5: branch worker-only agents are handshaked and validated."""
+    from acp_factory.acp.sandbox import SandboxProbeResult
+
+    python_cmd = json.dumps([sys.executable, "--acp"])
+    _write_factory_config(
+        tmp_path,
+        f"""\
+[sandboxes.audit-sb]
+backend = "bwrap"
+
+[workers.security]
+agent = "branch-agent"
+command = {python_cmd}
+mode = "plan"
+model = "branch-model"
+thought_level = "high"
+read_only = true
+
+[stages.review]
+agent = "fake"
+read_only = true
+sandbox = "audit-sb"
+
+[[stages.review.branches]]
+name = "security"
+worker = "security"
+""",
+    )
+
+    with patch(
+        "acp_factory.audit.probe_sandbox",
+        side_effect=lambda config: SandboxProbeResult(
+            ok=True, backend=config.backend, detail="ok"
+        ),
+    ):
+        report = await run_audit(
+            tmp_path,
+            target_stage="review",
+            spawner=cast(Any, _FakeStageSpawner()),
+        )
+
+    assert "branch-agent" in report.handshakes
+    assert "fake" in report.handshakes
+    sandbox_findings = [f for f in report.findings if f.category == "sandbox"]
+    assert len(sandbox_findings) == 1
+    assert "sandboxes.audit-sb" in sandbox_findings[0].title
+    assert not any(f.status == "FAIL" for f in report.findings)
+
+
+def test_validate_config_and_stages_checks_branch_worker_resources_and_caps(
+    tmp_path: Path,
+) -> None:
+    """AC-5: branch resources and branch worker handshake capabilities are validated."""
+    cfg = FactoryConfig(
+        agent=AgentConfig(name="main-agent"),
+        workers={
+            "auditor": WorkerConfig(
+                agent="branch-agent",
+                mode="plan",
+                model="branch-model",
+                thought_level="high",
+                skills=["missing-branch-skill-xyz"],
+            )
+        },
+        stages={
+            "review": StageConfig(
+                agent="main-agent",
+                read_only=True,
+                branches=[StageBranchConfig(name="security", worker="auditor")],
+            )
+        },
+    )
+    caps = HandshakeCapabilities(
+        agent_name="branch-agent",
+        command=["branch-agent", "--acp"],
+        session_capabilities={"close": True},
+        modes=[{"id": "agent", "name": "Agent"}],
+        models=[{"id": "other-model"}],
+        thought_level_option={
+            "id": "effort",
+            "category": "thought_level",
+            "values": ["low", "medium"],
+        },
+        clean_close=True,
+    )
+
+    findings = validate_config_and_stages(cfg, tmp_path, {"branch-agent": caps})
+    titles = [f.title for f in findings]
+    assert any(
+        f.status == "FAIL" and "branch 'security' resource resolution failed" in f.title
+        for f in findings
+    )
+    assert any(
+        "branch 'security' mode 'plan' not advertised" in title for title in titles
+    )
+    assert any(
+        "branch 'security' thought_level='high' not in advertised values" in title
+        for title in titles
+    )
+    assert any(
+        "branch 'security' model 'branch-model' not in advertised models" in title
+        for title in titles
+    )

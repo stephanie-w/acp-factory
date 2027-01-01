@@ -32,6 +32,7 @@ from ..config import (
     ContextCommandConfig,
     FactoryConfig,
     StageBranchConfig,
+    _merge_agent_config,
     validate_base_branch,
 )
 from ..github import DryRunPlan
@@ -569,35 +570,54 @@ def _branch_task_resolver(
 def _branch_agent_config(
     config: FactoryConfig, branch: StageBranchConfig
 ) -> AgentConfig:
-    """Apply branch agent overrides without inheriting another binary's command."""
-    name = branch.agent or config.agent.name
-    return config.agent.model_copy(
+    """Apply branch and referenced worker agent overrides onto the stage agent."""
+    base_agent = config.agent
+    worker = config.workers.get(branch.worker) if branch.worker is not None else None
+    if worker is not None:
+        base_agent = _merge_agent_config(
+            base_agent,
+            name=worker.agent,
+            command=worker.command,
+            model=worker.model,
+            mode=worker.mode,
+            thought_level=worker.thought_level,
+            read_only=worker.read_only,
+            enable_fs=worker.enable_fs,
+            suppress_reads=worker.suppress_reads,
+            persona=worker.persona,
+            skills=worker.skills,
+            instructions=worker.instructions,
+            discover_apm_resources=worker.discover_apm_resources,
+            timeout=worker.timeout,
+        )
+    name = branch.agent or base_agent.name
+    return base_agent.model_copy(
         update={
             "name": name,
-            "command": None if name != config.agent.name else config.agent.command,
-            "model": (branch.model if branch.model is not None else config.agent.model),
+            "command": None if name != base_agent.name else base_agent.command,
+            "model": (branch.model if branch.model is not None else base_agent.model),
             "thought_level": (
                 branch.thought_level
                 if branch.thought_level is not None
-                else config.agent.thought_level
+                else base_agent.thought_level
             ),
             "timeout": (
-                branch.timeout if branch.timeout is not None else config.agent.timeout
+                branch.timeout if branch.timeout is not None else base_agent.timeout
             ),
             "suppress_reads": (
                 branch.suppress_reads
                 if branch.suppress_reads is not None
-                else config.agent.suppress_reads
+                else base_agent.suppress_reads
             ),
             "persona": (
-                branch.persona if branch.persona is not None else config.agent.persona
+                branch.persona if branch.persona is not None else base_agent.persona
             ),
-            "skills": list(branch.skills) or list(config.agent.skills),
+            "skills": list(branch.skills) or list(base_agent.skills),
             "instructions": list(
                 dict.fromkeys(
                     [
                         *config.instructions,
-                        *config.agent.instructions,
+                        *base_agent.instructions,
                         *branch.instructions,
                     ]
                 )

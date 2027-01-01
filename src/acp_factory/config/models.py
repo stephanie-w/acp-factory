@@ -8,6 +8,7 @@ import re
 import shlex
 import sys
 import tomllib
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Annotated, Any, Literal, cast
@@ -17,6 +18,7 @@ from pydantic import (
     BaseModel,
     BeforeValidator,
     Field,
+    PrivateAttr,
     field_validator,
     model_validator,
 )
@@ -150,6 +152,96 @@ class AgentConfig(BaseModel):
                 data = dict(data)
                 data["name"] = Path(data["command"][0]).name
         return data
+
+
+def _validate_non_empty_reference(value: str | None, field_name: str) -> str | None:
+    """Trim a nullable reference name and reject blank strings."""
+    if value is None:
+        return None
+    stripped = value.strip()
+    if not stripped:
+        raise ValueError(f"{field_name} must be a non-empty string")
+    return stripped
+
+
+class WorkerConfig(BaseModel):
+    """Reusable execution-identity fields referenced by stages and branches."""
+
+    agent: str | None = Field(
+        default=None, description="Optional acpterm agent alias or binary name"
+    )
+    command: list[str] | None = Field(
+        default=None,
+        description="Optional explicit command list to spawn the ACP server",
+    )
+    model: str | None = Field(default=None, description="Optional LLM model override")
+    mode: str | None = Field(
+        default=None, description="Optional agent mode override (e.g. 'plan', 'build')"
+    )
+    thought_level: ThoughtLevel = Field(
+        default=None, description="Optional ACP reasoning/thinking level"
+    )
+    read_only: bool | None = Field(
+        default=None, description="Whether the worker runs in read-only mode"
+    )
+    enable_fs: bool | None = Field(
+        default=None, description="Client filesystem capability override"
+    )
+    suppress_reads: bool | None = Field(
+        default=None, description="Live terminal read-suppression override"
+    )
+    discover_apm_resources: bool | None = Field(
+        default=None, description="Override workspace/APM auto-discovery"
+    )
+    persona: str | None = Field(
+        default=None,
+        description="Path to a persona Markdown file or inline persona text",
+    )
+    skills: list[str] = Field(
+        default_factory=list, description="Skill paths or APM skill names"
+    )
+    instructions: list[str] = Field(
+        default_factory=list, description="Instruction Markdown paths"
+    )
+    timeout: int | None = Field(
+        default=None, ge=1, description="Per-turn timeout in seconds"
+    )
+    thought_max_chars: int | None = Field(
+        default=None,
+        ge=0,
+        strict=True,
+        description="Maximum agent thought characters in transcripts",
+    )
+    env: dict[str, str] = Field(
+        default_factory=dict, description="Environment variables for the worker"
+    )
+    strip_env: list[str] = Field(
+        default_factory=list, description="Environment variable names to strip"
+    )
+    keep_env: list[str] = Field(
+        default_factory=list,
+        description="Environment variable names to preserve even if sensitive",
+    )
+    sandbox: str | None = Field(
+        default=None, description="Optional named sandbox reference"
+    )
+
+    @model_validator(mode="before")
+    @classmethod
+    def _normalize_worker(
+        cls, data: dict[str, Any] | WorkerConfig
+    ) -> dict[str, Any] | WorkerConfig:
+        if isinstance(data, dict):
+            cmd = data.get("command")
+            if isinstance(cmd, str):
+                data = dict(data)
+                data["command"] = shlex.split(cmd)
+        return data
+
+    @field_validator("sandbox")
+    @classmethod
+    def _normalize_sandbox_ref(cls, value: str | None) -> str | None:
+        return _validate_non_empty_reference(value, "worker sandbox")
 
 
 def _merge_agent_config(
@@ -386,6 +478,9 @@ class StageBranchConfig(BaseModel):
     """
 
     name: str = Field(description="Unique branch name within the declaring stage")
+    worker: str | None = Field(
+        default=None, description="Optional reusable worker reference"
+    )
     title: str | None = Field(
         default=None,
         description="Optional report heading override (defaults to a humanized name)",
@@ -427,6 +522,11 @@ class StageBranchConfig(BaseModel):
             "the resolved stage agent suppress_reads"
         ),
     )
+
+    @field_validator("worker")
+    @classmethod
+    def _normalize_worker_ref(cls, value: str | None) -> str | None:
+        return _validate_non_empty_reference(value, "branch worker")
 
     @field_validator("title")
     @classmethod
@@ -484,30 +584,52 @@ def _resolve_branch(
     workspace: Path | None,
     resource_dirs: list[Path],
     named_checks: dict[str, CheckConfig],
+    workers: Mapping[str, WorkerConfig] | None = None,
 ) -> StageBranchConfig:
     """Return a copy of ``branch`` with stage defaults inherited and files loaded."""
+    branch_base = base_agent
+    worker = (
+        workers.get(branch.worker) if workers is not None and branch.worker else None
+    )
+    if worker is not None:
+        branch_base = _merge_agent_config(
+            base_agent,
+            name=worker.agent,
+            command=worker.command,
+            model=worker.model,
+            mode=worker.mode,
+            thought_level=worker.thought_level,
+            read_only=worker.read_only,
+            enable_fs=worker.enable_fs,
+            suppress_reads=worker.suppress_reads,
+            persona=worker.persona,
+            skills=worker.skills,
+            instructions=worker.instructions,
+            discover_apm_resources=worker.discover_apm_resources,
+            timeout=worker.timeout,
+        )
     updates: dict[str, Any] = {
-        "agent": branch.agent if branch.agent is not None else base_agent.name,
-        "model": branch.model if branch.model is not None else base_agent.model,
+        "agent": branch.agent if branch.agent is not None else branch_base.name,
+        "model": branch.model if branch.model is not None else branch_base.model,
         "thought_level": (
             branch.thought_level
             if branch.thought_level is not None
-            else base_agent.thought_level
+            else branch_base.thought_level
         ),
         "timeout": (
-            branch.timeout if branch.timeout is not None else base_agent.timeout
+            branch.timeout if branch.timeout is not None else branch_base.timeout
         ),
         "suppress_reads": (
             branch.suppress_reads
             if branch.suppress_reads is not None
-            else base_agent.suppress_reads
+            else branch_base.suppress_reads
         ),
         "persona": (
-            branch.persona if branch.persona is not None else base_agent.persona
+            branch.persona if branch.persona is not None else branch_base.persona
         ),
-        "skills": list(branch.skills) or list(base_agent.skills),
+        "skills": list(branch.skills) or list(branch_base.skills),
         "instructions": list(
-            dict.fromkeys([*base_agent.instructions, *branch.instructions])
+            dict.fromkeys([*branch_base.instructions, *branch.instructions])
         ),
         "prompt": (
             _load_markdown_or_inline(
@@ -533,6 +655,13 @@ def _resolve_branch(
 class StageConfig(BaseModel):
     """Configuration for a named workflow stage (e.g. triage, spec, build, review, done)."""
 
+    worker: str | None = Field(
+        default=None, description="Optional reusable worker reference"
+    )
+    sandbox: str | None = Field(
+        default=None, description="Optional named sandbox reference"
+    )
+    _cleared_fields: set[str] = PrivateAttr(default_factory=set)
     agent: str | None = Field(
         default=None, description="Stage-specific acpterm agent alias"
     )
@@ -698,6 +827,16 @@ class StageConfig(BaseModel):
                 data = dict(data)
                 data["command"] = shlex.split(cmd)
         return data
+
+    @field_validator("worker")
+    @classmethod
+    def _normalize_worker_ref(cls, value: str | None) -> str | None:
+        return _validate_non_empty_reference(value, "stage worker")
+
+    @field_validator("sandbox")
+    @classmethod
+    def _normalize_sandbox_ref(cls, value: str | None) -> str | None:
+        return _validate_non_empty_reference(value, "stage sandbox")
 
     @model_validator(mode="after")
     def _validate_branch_names(self) -> StageConfig:
