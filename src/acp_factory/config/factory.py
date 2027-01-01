@@ -30,6 +30,7 @@ from .models import (
     StageBranchConfig,
     StageCapabilities,
     StageConfig,
+    WorkerConfig,
     _config_const,
     _load_markdown_or_inline,
     _merge_agent_config,
@@ -48,11 +49,42 @@ from .profiles import (
     _apply_retry_profile,
     _apply_sandbox_profile,
     _apply_stage_profile,
+    _apply_worker_profile,
     _read_user_default_profile,
     find_profile_file,
     resolve_profile_name,
     validate_profile_name,
 )
+
+
+def _validate_worker_and_sandbox_refs(config: FactoryConfig) -> None:
+    """Reject references to unknown or blank worker/sandbox names."""
+    available_workers = ", ".join(sorted(config.workers)) or "none"
+    available_sandboxes = ", ".join(sorted(config.sandboxes)) or "none"
+    for worker_name, worker in config.workers.items():
+        if worker.sandbox is not None and worker.sandbox not in config.sandboxes:
+            raise ValueError(
+                f"Worker '{worker_name}' references unknown sandbox "
+                f"'{worker.sandbox}'. Available sandboxes: {available_sandboxes}"
+            )
+    for stage_name, stage in config.stages.items():
+        if stage.worker is not None and stage.worker not in config.workers:
+            raise ValueError(
+                f"Stage '{stage_name}' references unknown worker "
+                f"'{stage.worker}'. Available workers: {available_workers}"
+            )
+        if stage.sandbox is not None and stage.sandbox not in config.sandboxes:
+            raise ValueError(
+                f"Stage '{stage_name}' references unknown sandbox "
+                f"'{stage.sandbox}'. Available sandboxes: {available_sandboxes}"
+            )
+        for branch in stage.branches:
+            if branch.worker is not None and branch.worker not in config.workers:
+                raise ValueError(
+                    f"Stage '{stage_name}' branch '{branch.name}' references "
+                    f"unknown worker '{branch.worker}'. Available workers: "
+                    f"{available_workers}"
+                )
 
 
 def _validate_branch_concurrency(config: FactoryConfig) -> None:
@@ -77,15 +109,28 @@ def _validate_branch_concurrency(config: FactoryConfig) -> None:
     clean_worktree = config.stage_capabilities(
         config.active_stage
     ).require_clean_worktree
-    if concurrency > 1 and not config.agent.read_only and not clean_worktree:
-        stage_hint = (
-            f" for stage '{config.active_stage}'" if config.active_stage else ""
-        )
-        raise ValueError(
-            f"branch_concurrency > 1{stage_hint} requires read_only=True or "
-            "require_clean_worktree=True; the resolved agent is writable "
-            "(read_only=False) without clean-worktree enforcement."
-        )
+    if concurrency > 1 and not clean_worktree:
+        writable_branch_workers = [
+            branch.name
+            for branch in config.branches
+            if branch.worker is not None
+            and (worker := config.workers.get(branch.worker)) is not None
+            and worker.read_only is False
+        ]
+        if not config.agent.read_only or writable_branch_workers:
+            stage_hint = (
+                f" for stage '{config.active_stage}'" if config.active_stage else ""
+            )
+            branch_hint = (
+                f" Writable branch worker(s): {', '.join(writable_branch_workers)}."
+                if writable_branch_workers
+                else ""
+            )
+            raise ValueError(
+                f"branch_concurrency > 1{stage_hint} requires read_only=True or "
+                "require_clean_worktree=True; the resolved agent is writable "
+                "(read_only=False) without clean-worktree enforcement." + branch_hint
+            )
 
 
 class FactoryConfig(BaseModel):
@@ -153,6 +198,14 @@ class FactoryConfig(BaseModel):
             "Resolved maximum number of concurrently executing stage branches; "
             "values > 1 require a read-only resolved agent."
         ),
+    )
+    workers: dict[str, WorkerConfig] = Field(
+        default_factory=dict,
+        description="Reusable worker execution identities referenced by stages and branches.",
+    )
+    sandboxes: dict[str, SandboxConfig] = Field(
+        default_factory=dict,
+        description="Named sandbox definitions referenced by workers and stages.",
     )
     stages: dict[str, StageConfig] = Field(default_factory=dict)
     flows: dict[str, FlowConfig] = Field(
@@ -292,6 +345,12 @@ class FactoryConfig(BaseModel):
                 raise ValueError(
                     f"Custom flow '{flow_name}' must specify a non-empty 'entry' stage."
                 )
+        return self
+
+    @model_validator(mode="after")
+    def _validate_worker_and_sandbox_references(self) -> FactoryConfig:
+        """Fail fast when a worker, stage, or branch references an unknown name."""
+        _validate_worker_and_sandbox_refs(self)
         return self
 
     @model_validator(mode="after")
@@ -447,6 +506,22 @@ class FactoryConfig(BaseModel):
 
         if profile.agent is not None:
             updated.agent = _apply_agent_profile(updated.agent, profile.agent)
+        for worker_name, worker_overlay in profile.workers.items():
+            base_worker = updated.workers.get(worker_name, WorkerConfig())
+            updated.workers[worker_name] = _apply_worker_profile(
+                base_worker, worker_overlay
+            )
+        if profile.sandbox is not None:
+            updated.sandbox = _apply_sandbox_profile(updated.sandbox, profile.sandbox)
+            for sandbox_name, sandbox_cfg in list(updated.sandboxes.items()):
+                updated.sandboxes[sandbox_name] = _apply_sandbox_profile(
+                    sandbox_cfg, profile.sandbox
+                )
+        for sandbox_name, sandbox_overlay in profile.sandboxes.items():
+            base_sandbox = updated.sandboxes.get(sandbox_name, SandboxConfig())
+            updated.sandboxes[sandbox_name] = _apply_sandbox_profile(
+                base_sandbox, sandbox_overlay
+            )
         if profile.stage_defaults is not None:
             for stage_name, stage_cfg in list(updated.stages.items()):
                 updated.stages[stage_name] = _apply_stage_profile(
@@ -463,10 +538,9 @@ class FactoryConfig(BaseModel):
             updated.guardrails = _apply_guardrails_profile(
                 updated.guardrails, profile.guardrails
             )
-        if profile.sandbox is not None:
-            updated.sandbox = _apply_sandbox_profile(updated.sandbox, profile.sandbox)
 
         updated.active_profile = active_name
+        _validate_worker_and_sandbox_refs(updated)
         _validate_branch_concurrency(updated)
         return updated
 
@@ -617,7 +691,39 @@ class FactoryConfig(BaseModel):
         resolved._config_dir = self._config_dir
         resolved.active_stage = stage_name
 
-        # 1. Merge Agent customization
+        worker = self.workers.get(stage.worker) if stage.worker is not None else None
+        cleared = stage._cleared_fields
+
+        def worker_value[T](field_name: str, value: T | None) -> T | None:
+            return None if field_name in cleared else value
+
+        # 1. Merge Agent customization: worker identity before stage overrides.
+        if worker is not None:
+            if worker.discover_apm_resources is not None:
+                resolved.discover_apm_resources = worker.discover_apm_resources
+            resolved.agent = _merge_agent_config(
+                resolved.agent,
+                name=worker_value("agent", worker.agent),
+                command=worker_value("command", worker.command),
+                model=worker_value("model", worker.model),
+                mode=worker_value("mode", worker.mode),
+                thought_level=worker_value("thought_level", worker.thought_level),
+                read_only=worker_value("read_only", worker.read_only),
+                enable_fs=worker_value("enable_fs", worker.enable_fs),
+                suppress_reads=worker_value("suppress_reads", worker.suppress_reads),
+                persona=worker_value("persona", worker.persona),
+                skills=(None if "skills" in cleared else (worker.skills or None)),
+                instructions=(
+                    None if "instructions" in cleared else (worker.instructions or None)
+                ),
+                discover_apm_resources=worker.discover_apm_resources,
+                inherit_discover_apm_resources=True,
+                fallback_discover_apm_resources=resolved.discover_apm_resources,
+                timeout=worker.timeout,
+            )
+            if worker.thought_max_chars is not None:
+                resolved.thought_max_chars = worker.thought_max_chars
+
         if stage.discover_apm_resources is not None:
             resolved.discover_apm_resources = stage.discover_apm_resources
         resolved.agent = _merge_agent_config(
@@ -641,6 +747,15 @@ class FactoryConfig(BaseModel):
         )
         if stage.thought_max_chars is not None:
             resolved.thought_max_chars = stage.thought_max_chars
+
+        sandbox_name: str | None = None
+        if stage.sandbox is not None:
+            sandbox_name = stage.sandbox
+        elif worker is not None and "sandbox" not in cleared:
+            sandbox_name = worker.sandbox
+        if sandbox_name is not None:
+            resolved.sandbox = self.sandboxes[sandbox_name].model_copy(deep=True)
+
         resolved.max_changed_files = stage.max_changed_files
         resolved.max_diff_lines = stage.max_diff_lines
         resolved.diff_ignore_patterns = list(stage.diff_ignore_patterns)
@@ -686,10 +801,24 @@ class FactoryConfig(BaseModel):
                 workspace=workspace,
                 resource_dirs=res_dirs,
                 named_checks=self.named_checks,
+                workers=self.workers,
             )
             for branch in stage.branches
         ]
 
+        if worker is not None:
+            if "env" not in cleared and worker.env:
+                merged_env = dict(resolved.env)
+                merged_env.update(worker.env)
+                resolved.env = merged_env
+            if "strip_env" not in cleared and worker.strip_env:
+                resolved.strip_env = list(
+                    dict.fromkeys(resolved.strip_env + worker.strip_env)
+                )
+            if "keep_env" not in cleared and worker.keep_env:
+                resolved.keep_env = list(
+                    dict.fromkeys(resolved.keep_env + worker.keep_env)
+                )
         if stage.env:
             merged_env = dict(resolved.env)
             merged_env.update(stage.env)
@@ -860,6 +989,7 @@ class FactoryConfig(BaseModel):
                     workspace=repo_checkout,
                     resource_dirs=merged_res_dirs,
                     named_checks=merged_named_checks,
+                    workers=repo_cfg.workers,
                 )
                 new_branch = new_branch.model_copy(
                     update={

@@ -6,7 +6,12 @@ Every public and test-imported symbol previously defined in or re-exported by
 
 from __future__ import annotations
 
-from .factory import FactoryConfig, _validate_branch_concurrency, resolve_resource_dirs
+from .factory import (
+    FactoryConfig,
+    _validate_branch_concurrency,
+    _validate_worker_and_sandbox_refs,
+    resolve_resource_dirs,
+)
 from .flows import (
     BUILTIN_FLOWS,
     DEFAULT_PR_FLOW,
@@ -43,6 +48,7 @@ from .models import (
     StageCapabilities,
     StageConfig,
     ThoughtLevel,
+    WorkerConfig,
     _default_runs_dir,
     _load_markdown_or_inline,
     _merge_agent_config,
@@ -64,12 +70,14 @@ from .profiles import (
     RetryProfileConfig,
     SandboxProfileConfig,
     StageProfileConfig,
+    WorkerProfileConfig,
     _apply_agent_profile,
     _apply_budget_profile,
     _apply_guardrails_profile,
     _apply_retry_profile,
     _apply_sandbox_profile,
     _apply_stage_profile,
+    _apply_worker_profile,
     _profile_command_parts,
     _profile_validation_error,
     _read_user_default_profile,
@@ -118,12 +126,15 @@ __all__ = [
     "ThoughtLevel",
     "TransitionAction",
     "TransitionConfig",
+    "WorkerConfig",
+    "WorkerProfileConfig",
     "_apply_agent_profile",
     "_apply_budget_profile",
     "_apply_guardrails_profile",
     "_apply_retry_profile",
     "_apply_sandbox_profile",
     "_apply_stage_profile",
+    "_apply_worker_profile",
     "_build_default_pr_flow",
     "_build_default_refactor_flow",
     "_default_runs_dir",
@@ -139,6 +150,7 @@ __all__ = [
     "_resolve_checks",
     "_validate_branch_concurrency",
     "_validate_thought_level",
+    "_validate_worker_and_sandbox_refs",
     "discover_fleet_config",
     "find_profile_file",
     "resolve_profile_name",

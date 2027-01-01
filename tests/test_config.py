@@ -26,9 +26,12 @@ from acp_factory.config import (
     FactoryConfig,
     GuardrailsConfig,
     ProfileConfig,
+    SandboxConfig,
     StageBranchConfig,
     StageConfig,
     StageProfileConfig,
+    WorkerConfig,
+    WorkerProfileConfig,
     _merge_agent_config,
     find_profile_file,
     resolve_profile_name,
@@ -4160,3 +4163,713 @@ async def test_sandbox_override_branch_review_applies_before_factory(
     # Discovered base config is never mutated in place.
     assert base_cfg.sandbox.backend == "none"
     assert base_cfg.sandbox.extra_ro_paths == ["/base/ro"]
+
+
+def test_load_workers_and_named_sandboxes_yaml_and_toml(tmp_path: Path) -> None:
+    """AC-1: workers and named sandboxes load identically from YAML and TOML."""
+    toml_text = """\
+version = "1"
+
+[agent]
+name = "base"
+
+[sandboxes.python-ubi10]
+backend = "podman"
+image = "ubi10-python:latest"
+network = "none"
+extra_ro_paths = ["/etc/pki"]
+
+[workers.architect]
+agent = "agy"
+command = "agy acp --flag"
+mode = "plan"
+model = "gemini-4-neon"
+thought_level = "medium"
+read_only = true
+enable_fs = false
+suppress_reads = true
+discover_apm_resources = false
+persona = "agents/architect.agent.md"
+skills = ["spec-writer"]
+instructions = ["docs/arch.md"]
+timeout = 120
+thought_max_chars = 500
+env = { A = "1" }
+strip_env = ["SECRET"]
+keep_env = ["HTTPS_PROXY"]
+sandbox = "python-ubi10"
+
+[stages.spec]
+worker = "architect"
+"""
+    yaml_text = """\
+version: "1"
+agent:
+  name: base
+sandboxes:
+  python-ubi10:
+    backend: podman
+    image: ubi10-python:latest
+    network: none
+    extra_ro_paths:
+      - /etc/pki
+workers:
+  architect:
+    agent: agy
+    command: agy acp --flag
+    mode: plan
+    model: gemini-4-neon
+    thought_level: medium
+    read_only: true
+    enable_fs: false
+    suppress_reads: true
+    discover_apm_resources: false
+    persona: agents/architect.agent.md
+    skills:
+      - spec-writer
+    instructions:
+      - docs/arch.md
+    timeout: 120
+    thought_max_chars: 500
+    env:
+      A: "1"
+    strip_env:
+      - SECRET
+    keep_env:
+      - HTTPS_PROXY
+    sandbox: python-ubi10
+stages:
+  spec:
+    worker: architect
+"""
+    toml_path = tmp_path / "config.toml"
+    yaml_path = tmp_path / "config.yaml"
+    toml_path.write_text(toml_text, encoding="utf-8")
+    yaml_path.write_text(yaml_text, encoding="utf-8")
+
+    toml_cfg = FactoryConfig.from_file(toml_path)
+    yaml_cfg = FactoryConfig.from_file(yaml_path)
+
+    assert toml_cfg.workers == yaml_cfg.workers
+    assert toml_cfg.sandboxes == yaml_cfg.sandboxes
+    worker = toml_cfg.workers["architect"]
+    assert worker.agent == "agy"
+    assert worker.command == ["agy", "acp", "--flag"]
+    assert worker.model == "gemini-4-neon"
+    assert worker.mode == "plan"
+    assert worker.thought_level == "medium"
+    assert worker.read_only is True
+    assert worker.enable_fs is False
+    assert worker.suppress_reads is True
+    assert worker.discover_apm_resources is False
+    assert worker.persona == "agents/architect.agent.md"
+    assert worker.skills == ["spec-writer"]
+    assert worker.instructions == ["docs/arch.md"]
+    assert worker.timeout == 120
+    assert worker.thought_max_chars == 500
+    assert worker.env == {"A": "1"}
+    assert worker.strip_env == ["SECRET"]
+    assert worker.keep_env == ["HTTPS_PROXY"]
+    assert worker.sandbox == "python-ubi10"
+    assert toml_cfg.sandboxes["python-ubi10"].backend == "podman"
+    assert toml_cfg.sandboxes["python-ubi10"].image == "ubi10-python:latest"
+    assert toml_cfg.sandboxes["python-ubi10"].network == "none"
+    assert toml_cfg.sandboxes["python-ubi10"].extra_ro_paths == ["/etc/pki"]
+    assert toml_cfg.stages["spec"].worker == "architect"
+
+    # Backwards compatibility: configs without the new maps default to empty.
+    default_cfg = FactoryConfig()
+    assert default_cfg.workers == {}
+    assert default_cfg.sandboxes == {}
+
+
+def test_named_sandbox_validates_backend_requirements(tmp_path: Path) -> None:
+    """AC-1: named sandboxes retain full SandboxConfig validation."""
+    path = tmp_path / "config.toml"
+    path.write_text(
+        'version = "1"\n[sandboxes.broken]\nbackend = "podman"\n', encoding="utf-8"
+    )
+    with pytest.raises(ValidationError, match=r"sandbox\.image"):
+        FactoryConfig.from_file(path)
+
+
+def test_unknown_worker_and_unknown_sandbox_references_fail_fast() -> None:
+    """AC-2: unknown references fail with source, invalid name, and available names."""
+    with pytest.raises(
+        ValueError,
+        match=(
+            r"Stage 'spec' references unknown worker 'missing'\. "
+            r"Available workers: architect"
+        ),
+    ):
+        FactoryConfig(
+            workers={"architect": WorkerConfig(agent="agy")},
+            stages={"spec": StageConfig(worker="missing")},
+        )
+
+    with pytest.raises(
+        ValueError,
+        match=(
+            r"Worker 'architect' references unknown sandbox 'missing'\. "
+            r"Available sandboxes: none"
+        ),
+    ):
+        FactoryConfig(workers={"architect": WorkerConfig(sandbox="missing")})
+
+    with pytest.raises(
+        ValueError,
+        match=(
+            r"Stage 'build' references unknown sandbox 'nope'\. "
+            r"Available sandboxes: base"
+        ),
+    ):
+        FactoryConfig(
+            sandboxes={"base": SandboxConfig(backend="bwrap")},
+            stages={"build": StageConfig(sandbox="nope")},
+        )
+
+    with pytest.raises(
+        ValueError,
+        match=(
+            r"Stage 'review' branch 'security' references unknown worker 'ghost'\. "
+            r"Available workers: none"
+        ),
+    ):
+        FactoryConfig(
+            stages={
+                "review": StageConfig(
+                    branches=[
+                        StageBranchConfig(name="security", worker="ghost"),
+                    ]
+                )
+            }
+        )
+
+
+def test_unknown_worker_and_unknown_sandbox_via_profile_fail_fast() -> None:
+    """AC-2: profile overlays cannot introduce dangling references."""
+    base = FactoryConfig(
+        workers={"architect": WorkerConfig(agent="agy")},
+        stages={"spec": StageConfig(worker="architect")},
+    )
+    bad_worker_profile = ProfileConfig.model_validate(
+        {"stages": {"spec": {"worker": "missing"}}}
+    )
+    with pytest.raises(ValueError, match="Available workers: architect"):
+        base.with_profile(bad_worker_profile, name="bad-worker")
+
+    bad_sandbox_profile = ProfileConfig.model_validate(
+        {"workers": {"architect": {"sandbox": "missing"}}}
+    )
+    with pytest.raises(ValueError, match="Available sandboxes: none"):
+        base.with_profile(bad_sandbox_profile, name="bad-sandbox")
+
+
+def test_blank_worker_and_sandbox_references_rejected_and_trimmed() -> None:
+    """AC-2: blank references are rejected; valid references are trimmed."""
+    with pytest.raises(ValidationError):
+        WorkerConfig(sandbox="   ")
+    with pytest.raises(ValidationError):
+        StageConfig(worker="")
+    with pytest.raises(ValidationError):
+        StageConfig(sandbox="\t")
+    with pytest.raises(ValidationError):
+        StageBranchConfig(name="sec", worker=" ")
+
+    assert WorkerConfig(sandbox=" python-ubi10 ").sandbox == "python-ubi10"
+    assert StageConfig(worker=" architect ").worker == "architect"
+    assert StageConfig(sandbox=" base ").sandbox == "base"
+    assert StageBranchConfig(name="sec", worker=" reviewer ").worker == "reviewer"
+
+
+def test_worker_precedence_resolution_and_cli_overrides() -> None:
+    """AC-3: defaults -> worker (and sandbox) -> stage -> CLI overrides."""
+    base = FactoryConfig(
+        instructions=["top-inst.md"],
+        discover_apm_resources=True,
+        thought_max_chars=100,
+        env={"TOP": "1", "SHARED": "top"},
+        strip_env=["TOP_STRIP", "DUP"],
+        keep_env=["TOP_KEEP"],
+        agent=AgentConfig(
+            name="base-agent",
+            model="base-model",
+            mode="base-mode",
+            thought_level="low",
+            read_only=True,
+            enable_fs=True,
+            suppress_reads=False,
+            persona="base-persona.md",
+            skills=["base-skill"],
+            instructions=["base-inst.md"],
+            timeout=300,
+        ),
+        sandboxes={
+            "python-ubi10": SandboxConfig(backend="bwrap", extra_ro_paths=["/ro-base"]),
+            "other-sb": SandboxConfig(backend="podman", image="other:latest"),
+        },
+        workers={
+            "architect": WorkerConfig(
+                agent="worker-agent",
+                model="worker-model",
+                mode="plan",
+                thought_level="high",
+                read_only=True,
+                enable_fs=False,
+                suppress_reads=True,
+                discover_apm_resources=False,
+                persona="worker-persona.md",
+                skills=["worker-skill"],
+                instructions=["worker-inst.md"],
+                timeout=120,
+                thought_max_chars=50,
+                env={"WORKER": "1", "SHARED": "worker"},
+                strip_env=["WORKER_STRIP", "DUP"],
+                keep_env=["WORKER_KEEP"],
+                sandbox="python-ubi10",
+            )
+        },
+        stages={
+            "spec": StageConfig(
+                worker="architect",
+                model="stage-model",
+                persona="stage-persona.md",
+                skills=["stage-skill"],
+                instructions=["stage-inst.md"],
+                env={"STAGE": "1", "SHARED": "stage"},
+                strip_env=["STAGE_STRIP", "DUP"],
+                keep_env=["STAGE_KEEP"],
+                thought_max_chars=25,
+            ),
+            "build": StageConfig(
+                worker="architect",
+                mode="build",
+                sandbox="other-sb",
+                discover_apm_resources=True,
+            ),
+        },
+    )
+
+    spec = base.resolve_stage("spec")
+    assert spec.agent.name == "worker-agent"
+    assert spec.agent.model == "stage-model"
+    assert spec.agent.mode == "plan"
+    assert spec.agent.thought_level == "high"
+    assert spec.agent.read_only is True
+    assert spec.agent.enable_fs is False
+    assert spec.agent.suppress_reads is True
+    assert spec.agent.persona == "stage-persona.md"
+    assert spec.agent.skills == ["stage-skill"]
+    assert spec.agent.instructions == [
+        "top-inst.md",
+        "base-inst.md",
+        "worker-inst.md",
+        "stage-inst.md",
+    ]
+    assert spec.agent.timeout == 120
+    assert spec.discover_apm_resources is False
+    assert spec.agent.discover_apm_resources is False
+    assert spec.thought_max_chars == 25
+    assert spec.env == {
+        "TOP": "1",
+        "SHARED": "stage",
+        "WORKER": "1",
+        "STAGE": "1",
+    }
+    assert spec.strip_env == [
+        "TOP_STRIP",
+        "DUP",
+        "WORKER_STRIP",
+        "STAGE_STRIP",
+    ]
+    assert spec.keep_env == ["TOP_KEEP", "WORKER_KEEP", "STAGE_KEEP"]
+    assert spec.sandbox.backend == "bwrap"
+    assert spec.sandbox.extra_ro_paths == ["/ro-base"]
+
+    build = base.resolve_stage("build")
+    assert build.agent.mode == "build"
+    assert build.agent.model == "worker-model"
+    assert build.discover_apm_resources is True
+    assert build.agent.discover_apm_resources is True
+    assert build.sandbox.backend == "podman"
+    assert build.sandbox.image == "other:latest"
+
+    # Resolution never mutates the base config.
+    assert base.workers["architect"].model == "worker-model"
+    assert base.stages["spec"].model == "stage-model"
+
+    cli = base.with_overrides(
+        stage="spec",
+        agent_name="cli-agent",
+        model="cli-model",
+        read_only=False,
+        sandbox_backend="podman",
+        sandbox_image="cli:latest",
+    )
+    assert cli.agent.name == "cli-agent"
+    assert cli.agent.model == "cli-model"
+    assert cli.agent.read_only is False
+    assert cli.sandbox.backend == "podman"
+    assert cli.sandbox.image == "cli:latest"
+
+
+def test_worker_precedence_inherits_sandbox_and_empty_skills() -> None:
+    """AC-3: workers inherit top-level sandbox/skills when unset or empty."""
+    cfg = FactoryConfig(
+        sandbox=SandboxConfig(backend="bwrap"),
+        agent=AgentConfig(skills=["agent-skill"]),
+        workers={
+            "empty": WorkerConfig(skills=[], sandbox=None),
+        },
+        stages={"spec": StageConfig(worker="empty")},
+    )
+    resolved = cfg.resolve_stage("spec")
+    assert resolved.agent.skills == ["agent-skill"]
+    assert resolved.sandbox.backend == "bwrap"
+
+    # No worker configured behaves like the legacy resolve_stage path.
+    legacy = FactoryConfig(
+        agent=AgentConfig(name="legacy"),
+        stages={"spec": StageConfig(model="stage-model")},
+    ).resolve_stage("spec")
+    assert legacy.agent.name == "legacy"
+    assert legacy.agent.model == "stage-model"
+
+
+def test_worker_profile_overlays_and_clears_inherited_values(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """AC-3: profile workers/sandboxes overlay and stage clears suppress workers."""
+    monkeypatch.delenv("FACTORY_PROFILE", raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    workspace = tmp_path / "repo"
+    (workspace / ".factory" / "profiles").mkdir(parents=True)
+    (workspace / ".factory" / "config.toml").write_text(
+        """\
+version = "1"
+
+[sandbox]
+backend = "bwrap"
+
+[sandboxes.python-ubi10]
+backend = "bwrap"
+extra_ro_paths = ["/base-ro"]
+
+[workers.architect]
+agent = "worker-agent"
+command = ["base-agent", "acp"]
+model = "worker-model"
+mode = "plan"
+thought_level = "high"
+persona = "worker-persona.md"
+skills = ["worker-skill"]
+instructions = ["worker-inst.md"]
+env = { W = "1" }
+strip_env = ["W_STRIP"]
+keep_env = ["W_KEEP"]
+sandbox = "python-ubi10"
+
+[workers.reviewer]
+agent = "review-agent"
+model = "review-model"
+
+[stages.spec]
+worker = "architect"
+model = "stage-model"
+""",
+        encoding="utf-8",
+    )
+    _write_repo_profile(
+        workspace,
+        "work-copilot",
+        """\
+[workers.architect]
+model = "profile-worker-model"
+mode = ""
+
+[sandbox]
+backend = "podman"
+image = "shared-image:1"
+
+[sandboxes.python-ubi10]
+network = "none"
+
+[stage_defaults]
+model = ""
+mode = ""
+thought_level = ""
+persona = ""
+skills = []
+instructions = []
+env = {}
+strip_env = []
+keep_env = []
+sandbox = ""
+""",
+    )
+    _write_repo_profile(
+        workspace,
+        "switch-worker",
+        """\
+[stages.spec]
+worker = "reviewer"
+""",
+    )
+    _write_repo_profile(
+        workspace,
+        "clear-worker",
+        """\
+[stages.spec]
+worker = ""
+""",
+    )
+    _write_repo_profile(
+        workspace,
+        "command-worker",
+        """\
+[workers.architect]
+command = "custom-acp --stdio"
+""",
+    )
+
+    cfg = FactoryConfig.discover(workspace, profile="work-copilot")
+    assert cfg.sandboxes["python-ubi10"].backend == "podman"
+    assert cfg.sandboxes["python-ubi10"].image == "shared-image:1"
+    assert cfg.sandboxes["python-ubi10"].network == "none"
+    assert cfg.sandboxes["python-ubi10"].extra_ro_paths == ["/base-ro"]
+    assert cfg.workers["architect"].model == "profile-worker-model"
+    assert cfg.workers["architect"].mode is None
+    assert cfg.workers["architect"].command == ["base-agent", "acp"]
+
+    resolved = cfg.resolve_stage("spec")
+    assert resolved.agent.name == "worker-agent"
+    assert resolved.agent.model is None
+    assert resolved.agent.mode is None
+    assert resolved.agent.thought_level is None
+    assert resolved.agent.persona is None
+    assert resolved.agent.skills == []
+    assert resolved.agent.instructions == []
+    assert resolved.env == {}
+    assert resolved.strip_env == []
+    assert resolved.keep_env == []
+    assert resolved.sandbox.backend == "podman"
+    assert resolved.sandbox.image == "shared-image:1"
+    assert resolved.sandbox.extra_ro_paths == []
+
+    switched = FactoryConfig.discover(workspace, profile="switch-worker")
+    switched_resolved = switched.resolve_stage("spec")
+    assert switched_resolved.agent.name == "review-agent"
+    assert switched_resolved.agent.model == "stage-model"
+
+    cleared = FactoryConfig.discover(workspace, profile="clear-worker")
+    cleared_resolved = cleared.resolve_stage("spec")
+    assert cleared_resolved.agent.name == "opencode"
+    assert cleared_resolved.agent.model == "stage-model"
+
+    commanded = FactoryConfig.discover(workspace, profile="command-worker")
+    assert commanded.workers["architect"].command == ["custom-acp", "--stdio"]
+    assert commanded.workers["architect"].agent is None
+    commanded_resolved = commanded.resolve_stage("spec")
+    assert commanded_resolved.agent.name == "custom-acp"
+    assert commanded_resolved.agent.command == ["custom-acp", "--stdio"]
+
+
+def test_worker_profile_can_create_and_clear_worker_and_sandbox_entries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """AC-3: profiles can introduce workers/sandboxes and clear sandbox refs."""
+    monkeypatch.delenv("FACTORY_PROFILE", raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    workspace = tmp_path / "repo"
+    (workspace / ".factory" / "profiles").mkdir(parents=True)
+    (workspace / ".factory" / "config.toml").write_text(
+        """\
+version = "1"
+[agent]
+name = "base-default"
+[sandbox]
+backend = "bwrap"
+[sandboxes.base-sb]
+backend = "bwrap"
+[workers.w]
+agent = "worker-agent"
+sandbox = "base-sb"
+[stages.spec]
+worker = "w"
+""",
+        encoding="utf-8",
+    )
+    _write_repo_profile(
+        workspace,
+        "new-worker",
+        """\
+[sandboxes.new-sb]
+backend = "bwrap"
+
+[workers.new-worker]
+agent = "new-agent"
+sandbox = "new-sb"
+
+[stages.spec]
+worker = "new-worker"
+""",
+    )
+    _write_repo_profile(
+        workspace,
+        "clear-sandbox",
+        """\
+[workers.w]
+sandbox = ""
+""",
+    )
+
+    profile = ProfileConfig.from_file(
+        workspace / ".factory" / "profiles" / "new-worker.toml"
+    )
+    assert "new-sb" in profile.sandboxes
+    assert isinstance(profile.workers["new-worker"], WorkerProfileConfig)
+    assert profile.workers["new-worker"].sandbox == "new-sb"
+
+    created = FactoryConfig.discover(workspace, profile="new-worker")
+    created_resolved = created.resolve_stage("spec")
+    assert created_resolved.agent.name == "new-agent"
+    assert created_resolved.sandbox.backend == "bwrap"
+
+    cleared = FactoryConfig.discover(workspace, profile="clear-sandbox")
+    cleared_resolved = cleared.resolve_stage("spec")
+    assert cleared.workers["w"].sandbox is None
+    assert cleared_resolved.agent.name == "worker-agent"
+    assert cleared_resolved.sandbox.backend == "bwrap"
+
+
+def test_branch_worker_resolution_and_concurrency() -> None:
+    """AC-4: branch workers resolve agent fields, overrides win, concurrency checked."""
+    cfg = FactoryConfig(
+        workers={
+            "reviewer": WorkerConfig(
+                agent="worker-agent",
+                command=["custom-agent", "acp"],
+                mode="plan",
+                model="worker-model",
+                thought_level="high",
+                read_only=True,
+                enable_fs=False,
+                suppress_reads=True,
+                discover_apm_resources=False,
+                persona="worker-persona.md",
+                skills=["worker-skill"],
+                instructions=["worker-inst.md"],
+                timeout=111,
+            )
+        },
+        stages={
+            "review": StageConfig(
+                agent="stage-agent",
+                model="stage-model",
+                thought_level="low",
+                suppress_reads=False,
+                persona="stage-persona.md",
+                skills=["stage-skill"],
+                instructions=["stage-inst.md"],
+                timeout=300,
+                branches=[
+                    StageBranchConfig(name="inherit", worker="reviewer"),
+                    StageBranchConfig(
+                        name="override",
+                        worker="reviewer",
+                        agent="explicit-agent",
+                        model="explicit-model",
+                        thought_level="low",
+                        timeout=45,
+                        suppress_reads=False,
+                        persona="explicit-persona.md",
+                        skills=["explicit-skill"],
+                        instructions=["explicit-inst.md"],
+                    ),
+                ],
+            )
+        },
+    )
+    resolved = cfg.resolve_stage("review")
+    branches = {branch.name: branch for branch in resolved.branches}
+
+    inherit = branches["inherit"]
+    assert inherit.agent == "worker-agent"
+    assert inherit.model == "worker-model"
+    assert inherit.thought_level == "high"
+    assert inherit.timeout == 111
+    assert inherit.suppress_reads is True
+    assert inherit.persona == "worker-persona.md"
+    assert inherit.skills == ["worker-skill"]
+    assert inherit.instructions == [
+        "stage-inst.md",
+        "worker-inst.md",
+    ]
+
+    override = branches["override"]
+    assert override.agent == "explicit-agent"
+    assert override.model == "explicit-model"
+    assert override.thought_level == "low"
+    assert override.timeout == 45
+    assert override.suppress_reads is False
+    assert override.persona == "explicit-persona.md"
+    assert override.skills == ["explicit-skill"]
+    assert override.instructions[-1] == "explicit-inst.md"
+
+    inherit_agent = _branch_agent_config(resolved, inherit)
+    assert inherit_agent.name == "worker-agent"
+    assert inherit_agent.command == ["custom-agent", "acp"]
+    assert inherit_agent.mode == "plan"
+    assert inherit_agent.read_only is True
+    assert inherit_agent.enable_fs is False
+    assert inherit_agent.discover_apm_resources is False
+    assert inherit_agent.model == "worker-model"
+    assert inherit_agent.persona == "worker-persona.md"
+    assert inherit_agent.skills == ["worker-skill"]
+
+    override_agent = _branch_agent_config(resolved, override)
+    assert override_agent.name == "explicit-agent"
+    assert override_agent.command is None
+    assert override_agent.mode == "plan"
+    assert override_agent.read_only is True
+    assert override_agent.model == "explicit-model"
+
+    writable_worker = FactoryConfig(
+        workers={"writable": WorkerConfig(read_only=False)},
+        stages={
+            "review": StageConfig(
+                read_only=True,
+                require_clean_worktree=False,
+                branch_concurrency=2,
+                branches=[StageBranchConfig(name="w", worker="writable")],
+            )
+        },
+    )
+    with pytest.raises(ValueError, match="branch_concurrency > 1"):
+        writable_worker.resolve_stage("review")
+
+    clean_worktree_ok = FactoryConfig(
+        workers={"writable": WorkerConfig(read_only=False)},
+        stages={
+            "review": StageConfig(
+                read_only=True,
+                require_clean_worktree=True,
+                branch_concurrency=2,
+                branches=[StageBranchConfig(name="w", worker="writable")],
+            )
+        },
+    )
+    assert clean_worktree_ok.resolve_stage("review").branch_concurrency == 2
+
+    read_only_ok = FactoryConfig(
+        workers={"reader": WorkerConfig(read_only=True)},
+        stages={
+            "review": StageConfig(
+                read_only=True,
+                require_clean_worktree=False,
+                branch_concurrency=2,
+                branches=[StageBranchConfig(name="r", worker="reader")],
+            )
+        },
+    )
+    assert read_only_ok.resolve_stage("review").branch_concurrency == 2

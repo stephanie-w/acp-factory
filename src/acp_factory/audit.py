@@ -57,6 +57,7 @@ from .resources import (
     resolve_resources,
 )
 from .runner.checks import run_shell_command
+from .runner.orchestrator import _branch_agent_config
 from .runner.redact import redact_secrets
 from .runner.worktree import resolve_base_branch, resolve_base_ref
 
@@ -1003,6 +1004,108 @@ def validate_config_and_stages(
                     ),
                 )
             )
+
+        for branch in resolved_cfg.branches:
+            branch_agent = _branch_agent_config(resolved_cfg, branch)
+            try:
+                resolve_resources(
+                    persona=branch.persona,
+                    instructions=branch.instructions,
+                    skills=branch.skills,
+                    workspace=workspace,
+                    config_dir=cfg.config_dir,
+                    resource_dirs=cfg.resolved_resource_dirs,
+                    discover_apm=False,
+                )
+            except Exception as exc:
+                findings.append(
+                    AuditFinding(
+                        category=cat,
+                        status="FAIL",
+                        title=(
+                            f"Stage '{stage_name}' branch '{branch.name}' "
+                            "resource resolution failed"
+                        ),
+                        detail=str(exc),
+                    )
+                )
+
+            branch_caps = handshakes.get(branch_agent.name)
+            if branch_caps is None or branch_caps.error:
+                continue
+
+            if branch_agent.mode and branch_caps.modes:
+                mode_ids = [m["id"] for m in branch_caps.modes]
+                if branch_agent.mode not in mode_ids:
+                    findings.append(
+                        AuditFinding(
+                            category=cat,
+                            status="WARN",
+                            title=(
+                                f"Stage '{stage_name}' branch '{branch.name}' "
+                                f"mode '{branch_agent.mode}' not advertised by "
+                                f"'{branch_caps.agent_name}'"
+                            ),
+                            detail=f"Advertised modes: {', '.join(mode_ids)}",
+                            recommendation=(
+                                "Omit `mode` or choose one of the advertised mode IDs."
+                            ),
+                        )
+                    )
+
+            if branch_agent.thought_level:
+                if branch_caps.thought_level_option is None:
+                    findings.append(
+                        AuditFinding(
+                            category=cat,
+                            status="WARN",
+                            title=(
+                                f"Stage '{stage_name}' branch '{branch.name}' sets "
+                                f"thought_level='{branch_agent.thought_level}' "
+                                f"but '{branch_caps.agent_name}' advertises no "
+                                "thought_level configOption"
+                            ),
+                            recommendation=(
+                                "Omit `thought_level` for this agent or upgrade the "
+                                "agent CLI."
+                            ),
+                        )
+                    )
+                else:
+                    allowed = branch_caps.thought_level_option.get("values") or []
+                    if allowed and branch_agent.thought_level not in allowed:
+                        findings.append(
+                            AuditFinding(
+                                category=cat,
+                                status="WARN",
+                                title=(
+                                    f"Stage '{stage_name}' branch '{branch.name}' "
+                                    f"thought_level='{branch_agent.thought_level}' "
+                                    f"not in advertised values for "
+                                    f"'{branch_caps.agent_name}'"
+                                ),
+                                detail=f"Advertised values: {', '.join(allowed)}",
+                            )
+                        )
+
+            advertised_models = _advertised_model_ids(branch_caps)
+            if branch_agent.model and advertised_models:
+                if branch_agent.model not in advertised_models:
+                    findings.append(
+                        AuditFinding(
+                            category=cat,
+                            status="WARN",
+                            title=(
+                                f"Stage '{stage_name}' branch '{branch.name}' model "
+                                f"'{branch_agent.model}' not in advertised models "
+                                f"for '{branch_caps.agent_name}'"
+                            ),
+                            detail=(
+                                "Sample advertised models: "
+                                f"{', '.join(advertised_models[:8])}"
+                            ),
+                        )
+                    )
 
         caps = handshakes.get(resolved_cfg.agent.name)
         if caps is None or caps.error:
@@ -2118,14 +2221,17 @@ async def run_live_probe(
 # ---------------------------------------------------------------------------
 
 
-def check_sandbox_readiness(sandbox: SandboxConfig) -> list[AuditFinding]:
+def check_sandbox_readiness(
+    sandbox: SandboxConfig, *, label: str | None = None
+) -> list[AuditFinding]:
     """Run a zero-token preflight check for the configured ``[sandbox]`` backend."""
+    source = label or "[sandbox]"
     if sandbox.backend == "none":
         return [
             AuditFinding(
                 category="sandbox",
                 status="WARN",
-                title="OS sandboxing disabled ([sandbox] backend = 'none')",
+                title=f"OS sandboxing disabled ({source} backend = 'none')",
                 detail=(
                     "acp-factory is not enforcing host filesystem containment for "
                     "agent subprocesses."
@@ -2137,12 +2243,13 @@ def check_sandbox_readiness(sandbox: SandboxConfig) -> list[AuditFinding]:
             )
         ]
     result = probe_sandbox(sandbox)
+    label_suffix = f" ({label})" if label else ""
     if result.ok:
         return [
             AuditFinding(
                 category="sandbox",
                 status="PASS",
-                title=f"OS sandbox backend '{result.backend}' is ready",
+                title=(f"OS sandbox backend '{result.backend}' is ready{label_suffix}"),
                 detail=result.detail,
             )
         ]
@@ -2150,11 +2257,27 @@ def check_sandbox_readiness(sandbox: SandboxConfig) -> list[AuditFinding]:
         AuditFinding(
             category="sandbox",
             status="FAIL",
-            title=f"OS sandbox backend '{result.backend}' preflight failed",
+            title=(
+                f"OS sandbox backend '{result.backend}' preflight failed{label_suffix}"
+            ),
             detail=result.detail,
             recommendation=result.recommendation or "",
         )
     ]
+
+
+def _stage_named_sandbox(config: FactoryConfig, stage_name: str) -> str | None:
+    """Return the named sandbox referenced by ``stage_name`` via stage or worker."""
+    stage = config.stages.get(stage_name)
+    if stage is None:
+        return None
+    if stage.sandbox is not None:
+        return stage.sandbox
+    if stage.worker is not None and "sandbox" not in stage._cleared_fields:
+        worker = config.workers.get(stage.worker)
+        if worker is not None and worker.sandbox is not None:
+            return worker.sandbox
+    return None
 
 
 async def run_audit(
@@ -2253,27 +2376,78 @@ async def run_audit(
     report.findings.extend(
         check_env_isolation(keep_env=cfg.keep_env, strip_env=cfg.strip_env)
     )
-    report.findings.extend(check_sandbox_readiness(cfg.sandbox))
 
-    # Collect unique agents to audit (from --agent override, target_stage, or all stages)
-    agents_to_audit: dict[str, AgentConfig] = {}
-    if agent_override is not None or agent_cmd_override is not None or not cfg.stages:
-        agents_to_audit[cfg.agent.name] = cfg.agent
-    elif target_stage is not None:
-        if target_stage in cfg.stages:
-            with contextlib.suppress(Exception):
-                stage_cfg = cfg.resolve_stage(
-                    target_stage, workspace=resolved_workspace
-                )
-                agents_to_audit[stage_cfg.agent.name] = stage_cfg.agent
-        if not agents_to_audit:
-            agents_to_audit[cfg.agent.name] = cfg.agent
+    if target_stage is not None:
+        audited_stage_names = [target_stage] if target_stage in cfg.stages else []
     else:
-        agents_to_audit[cfg.agent.name] = cfg.agent
+        audited_stage_names = list(cfg.stages.keys())
+    resolved_stages: dict[str, FactoryConfig] = {}
+    for stage_name in audited_stage_names:
+        with contextlib.suppress(Exception):
+            resolved_stages[stage_name] = cfg.resolve_stage(
+                stage_name, workspace=resolved_workspace
+            )
+
+    # Collect unique agents to audit (from --agent override, target_stage, or all
+    # stages), including agents referenced only by stage or branch workers.
+    agents_to_audit: dict[str, AgentConfig] = {}
+    agent_sandboxes: dict[str, SandboxConfig] = {}
+
+    def add_agent(agent_cfg: AgentConfig, sandbox: SandboxConfig) -> None:
+        if agent_cfg.name not in agents_to_audit:
+            agents_to_audit[agent_cfg.name] = agent_cfg
+            agent_sandboxes[agent_cfg.name] = sandbox
+
+    if agent_override is not None or agent_cmd_override is not None or not cfg.stages:
+        add_agent(cfg.agent, cfg.sandbox)
+    elif target_stage is not None:
+        if target_stage in resolved_stages:
+            stage_cfg = resolved_stages[target_stage]
+            add_agent(stage_cfg.agent, stage_cfg.sandbox)
+            for branch in stage_cfg.branches:
+                add_agent(_branch_agent_config(stage_cfg, branch), stage_cfg.sandbox)
+        if not agents_to_audit:
+            add_agent(cfg.agent, cfg.sandbox)
+    else:
+        add_agent(cfg.agent, cfg.sandbox)
+        for stage_cfg in resolved_stages.values():
+            add_agent(stage_cfg.agent, stage_cfg.sandbox)
+            for branch in stage_cfg.branches:
+                add_agent(_branch_agent_config(stage_cfg, branch), stage_cfg.sandbox)
+
+    sandbox_findings: list[AuditFinding] = []
+    if agent_override is not None or agent_cmd_override is not None or not cfg.stages:
+        sandbox_findings.extend(check_sandbox_readiness(cfg.sandbox))
+    elif target_stage is not None:
+        if target_stage in resolved_stages:
+            stage_cfg = resolved_stages[target_stage]
+            named_sandbox = _stage_named_sandbox(cfg, target_stage)
+            label = f"sandboxes.{named_sandbox}" if named_sandbox else None
+            sandbox_findings.extend(
+                check_sandbox_readiness(stage_cfg.sandbox, label=label)
+            )
+        else:
+            sandbox_findings.extend(check_sandbox_readiness(cfg.sandbox))
+    else:
+        named_sandboxes: dict[str, SandboxConfig] = {}
+        uses_default_sandbox = not cfg.stages
         for stage_name in cfg.stages:
-            with contextlib.suppress(Exception):
-                stage_cfg = cfg.resolve_stage(stage_name, workspace=resolved_workspace)
-                agents_to_audit.setdefault(stage_cfg.agent.name, stage_cfg.agent)
+            stage_cfg = resolved_stages.get(stage_name)
+            if stage_cfg is None:
+                uses_default_sandbox = True
+                continue
+            named_sandbox = _stage_named_sandbox(cfg, stage_name)
+            if named_sandbox is not None:
+                named_sandboxes.setdefault(named_sandbox, stage_cfg.sandbox)
+            else:
+                uses_default_sandbox = True
+        if uses_default_sandbox:
+            sandbox_findings.extend(check_sandbox_readiness(cfg.sandbox))
+        for sandbox_name, sandbox_cfg in named_sandboxes.items():
+            sandbox_findings.extend(
+                check_sandbox_readiness(sandbox_cfg, label=f"sandboxes.{sandbox_name}")
+            )
+    report.findings.extend(sandbox_findings)
 
     # Phase 0 static checks + Phase 1 zero-token handshake per unique agent
     for agent_name, agent_cfg in agents_to_audit.items():
@@ -2309,7 +2483,7 @@ async def run_audit(
             resource_dirs=cfg.resolved_resource_dirs,
             keep_env=cfg.keep_env,
             strip_env=cfg.strip_env,
-            sandbox=cfg.sandbox,
+            sandbox=agent_sandboxes.get(agent_name, cfg.sandbox),
             timeout=timeout,
             verbose=verbose,
             spawner=spawner,

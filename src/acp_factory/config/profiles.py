@@ -25,6 +25,7 @@ from .models import (
     SandboxNetwork,
     StageBranchConfig,
     StageConfig,
+    WorkerConfig,
     _config_const,
 )
 
@@ -163,11 +164,38 @@ class AgentProfileConfig(BaseModel):
     timeout: int | None = Field(default=None, ge=1)
 
 
+class WorkerProfileConfig(BaseModel):
+    """Partial ``[workers.<name>]`` overlay declared in a named profile TOML file."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    agent: str | None = None
+    command: list[str] | str | None = None
+    model: str | None = None
+    mode: str | None = None
+    thought_level: str | None = None
+    read_only: bool | None = None
+    enable_fs: bool | None = None
+    suppress_reads: bool | None = None
+    discover_apm_resources: bool | None = None
+    persona: str | None = None
+    skills: list[str] | None = None
+    instructions: list[str] | None = None
+    timeout: int | None = Field(default=None, ge=1)
+    thought_max_chars: int | None = Field(default=None, ge=0, strict=True)
+    env: dict[str, str] | None = None
+    strip_env: list[str] | None = None
+    keep_env: list[str] | None = None
+    sandbox: str | None = None
+
+
 class StageProfileConfig(BaseModel):
     """Partial ``[stage_defaults]`` / ``[stages.<name>]`` overlay for a profile."""
 
     model_config = ConfigDict(extra="forbid")
 
+    worker: str | None = None
+    sandbox: str | None = None
     agent: str | None = None
     command: list[str] | str | None = None
     model: str | None = None
@@ -265,6 +293,8 @@ class ProfileConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     agent: AgentProfileConfig | None = None
+    workers: dict[str, WorkerProfileConfig] = Field(default_factory=dict)
+    sandboxes: dict[str, SandboxProfileConfig] = Field(default_factory=dict)
     stage_defaults: StageProfileConfig | None = None
     stages: dict[str, StageProfileConfig] = Field(default_factory=dict)
     budget: BudgetProfileConfig | None = None
@@ -381,18 +411,27 @@ def _apply_stage_profile(base: StageConfig, overlay: StageProfileConfig) -> Stag
     """Overlay a profile stage section onto ``base`` with clearing support."""
     data = base.model_dump()
     fields = overlay.model_fields_set
+    cleared = set(base._cleared_fields)
+
+    def mark_cleared(field_name: str, is_cleared: bool) -> None:
+        if is_cleared:
+            cleared.add(field_name)
+        else:
+            cleared.discard(field_name)
 
     # Apply command before agent so an explicit agent in the same overlay wins
     # and clears the command; a command-only overlay clears an inherited agent.
     if "command" in fields:
         parts = _profile_command_parts(overlay.command)
         data["command"] = parts
+        mark_cleared("command", parts is None)
         if parts is not None and "agent" not in fields:
             data["agent"] = None
     if "agent" in fields:
         agent = overlay.agent
         if agent is None or agent == "":
             data["agent"] = None
+            mark_cleared("agent", True)
         else:
             if not agent.strip():
                 raise ValueError(
@@ -400,6 +439,23 @@ def _apply_stage_profile(base: StageConfig, overlay: StageProfileConfig) -> Stag
                 )
             data["agent"] = agent
             data["command"] = None
+            mark_cleared("agent", False)
+
+    for ref_field, label in (("worker", "worker"), ("sandbox", "sandbox")):
+        if ref_field not in fields:
+            continue
+        value = getattr(overlay, ref_field)
+        if value is None or value == "":
+            data[ref_field] = None
+            mark_cleared(ref_field, True)
+        else:
+            stripped = value.strip()
+            if not stripped:
+                raise ValueError(
+                    f"profile stage {label} must be non-empty or empty to clear"
+                )
+            data[ref_field] = stripped
+            mark_cleared(ref_field, False)
 
     for field_name in (
         "model",
@@ -411,7 +467,9 @@ def _apply_stage_profile(base: StageConfig, overlay: StageProfileConfig) -> Stag
     ):
         if field_name in fields:
             value = getattr(overlay, field_name)
-            data[field_name] = None if value in (None, "") else value
+            is_clear = value in (None, "")
+            data[field_name] = None if is_clear else value
+            mark_cleared(field_name, is_clear)
     for field_name in (
         "skills",
         "instructions",
@@ -425,15 +483,19 @@ def _apply_stage_profile(base: StageConfig, overlay: StageProfileConfig) -> Stag
     ):
         if field_name in fields:
             value = getattr(overlay, field_name)
+            is_clear = not value
             data[field_name] = list(value) if value else []
+            mark_cleared(field_name, is_clear)
     if "env" in fields:
         env_value = overlay.env
         if env_value:
             merged_env = dict(data.get("env") or {})
             merged_env.update(env_value)
             data["env"] = merged_env
+            mark_cleared("env", False)
         else:
             data["env"] = {}
+            mark_cleared("env", True)
     for field_name in (
         "read_only",
         "enable_fs",
@@ -454,7 +516,75 @@ def _apply_stage_profile(base: StageConfig, overlay: StageProfileConfig) -> Stag
             value = getattr(overlay, field_name)
             if value is not None:
                 data[field_name] = value
-    return StageConfig.model_validate(data)
+    result = StageConfig.model_validate(data)
+    result._cleared_fields = cleared
+    return result
+
+
+def _apply_worker_profile(
+    base: WorkerConfig, overlay: WorkerProfileConfig
+) -> WorkerConfig:
+    """Overlay a profile worker section onto ``base`` with clearing support."""
+    data = base.model_dump()
+    fields = overlay.model_fields_set
+
+    if "command" in fields:
+        parts = _profile_command_parts(overlay.command)
+        data["command"] = parts
+        if parts is not None and "agent" not in fields:
+            data["agent"] = None
+    if "agent" in fields:
+        agent = overlay.agent
+        if agent is None or agent == "":
+            data["agent"] = None
+        else:
+            stripped = agent.strip()
+            if not stripped:
+                raise ValueError(
+                    "profile worker agent must be non-empty or empty to clear"
+                )
+            data["agent"] = stripped
+            data["command"] = None
+    if "sandbox" in fields:
+        sandbox = overlay.sandbox
+        if sandbox is None or sandbox == "":
+            data["sandbox"] = None
+        else:
+            stripped = sandbox.strip()
+            if not stripped:
+                raise ValueError(
+                    "profile worker sandbox must be non-empty or empty to clear"
+                )
+            data["sandbox"] = stripped
+    for field_name in ("model", "mode", "thought_level", "persona"):
+        if field_name in fields:
+            value = getattr(overlay, field_name)
+            data[field_name] = None if value in (None, "") else value
+    for field_name in ("skills", "instructions", "strip_env", "keep_env"):
+        if field_name in fields:
+            value = getattr(overlay, field_name)
+            data[field_name] = list(value) if value else []
+    if "env" in fields:
+        env_value = overlay.env
+        if env_value:
+            merged_env = dict(data.get("env") or {})
+            merged_env.update(env_value)
+            data["env"] = merged_env
+        else:
+            data["env"] = {}
+    for field_name in (
+        "read_only",
+        "enable_fs",
+        "suppress_reads",
+        "discover_apm_resources",
+        "timeout",
+        "thought_max_chars",
+    ):
+        if field_name in fields:
+            value = getattr(overlay, field_name)
+            if value is not None:
+                data[field_name] = value
+    return WorkerConfig.model_validate(data)
 
 
 def _apply_budget_profile(
