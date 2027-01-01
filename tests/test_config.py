@@ -3991,3 +3991,67 @@ async def test_sandbox_override_issue_stage_applies_before_fetch(
     assert called_cfg.sandbox.image == "localhost/dev:ubi10"
     assert called_cfg.sandbox.extra_ro_paths == ["~/.rustup"]
     assert called_cfg.sandbox.extra_rw_paths == ["/var/tmp/work"]
+
+
+@pytest.mark.asyncio
+async def test_sandbox_override_branch_review_applies_before_factory(
+    tmp_path: Path,
+) -> None:
+    """AC-3: run_branch_review applies sandbox overrides onto the discovered base cfg."""
+    from unittest.mock import AsyncMock, patch
+
+    from acp_factory.config import SandboxConfig
+    from acp_factory.runner.loop import run_branch_review
+    from acp_factory.runner.orchestrator import FactoryRunOutcome
+
+    base_cfg = FactoryConfig(
+        task="base",
+        sandbox=SandboxConfig(backend="none", extra_ro_paths=["/base/ro"]),
+    )
+    outcome = FactoryRunOutcome(
+        succeeded=False,
+        exit_code=1,
+        attempts_used=0,
+        total_duration_seconds=0.0,
+    )
+    with (
+        patch(
+            "acp_factory.runner.loop.FactoryConfig.discover",
+            return_value=base_cfg,
+        ),
+        patch(
+            "acp_factory.runner.loop.run_factory",
+            new=AsyncMock(return_value=outcome),
+        ) as mock_run_factory,
+        patch(
+            "acp_factory.runner.integrity.get_head_sha",
+            new=AsyncMock(return_value="abc1234"),
+        ),
+        patch(
+            "acp_factory.runner.integrity.is_worktree_clean",
+            new=AsyncMock(return_value=True),
+        ),
+        patch(
+            "acp_factory.runner.worktree._run_git",
+            new=AsyncMock(return_value=(0, "subject", "")),
+        ),
+    ):
+        await run_branch_review(
+            tmp_path,
+            branch="feature",
+            description="fix",
+            offline=True,
+            sandbox_backend="bwrap",
+            sandbox_image="localhost/dev:ubi10",
+            sandbox_ro_paths=["~/.rustup"],
+            sandbox_rw_paths=["/var/tmp/work"],
+        )
+
+    called_cfg = mock_run_factory.call_args.args[0]
+    assert called_cfg.sandbox.backend == "bwrap"
+    assert called_cfg.sandbox.image == "localhost/dev:ubi10"
+    assert called_cfg.sandbox.extra_ro_paths == ["/base/ro", "~/.rustup"]
+    assert called_cfg.sandbox.extra_rw_paths == ["/var/tmp/work"]
+    # Discovered base config is never mutated in place.
+    assert base_cfg.sandbox.backend == "none"
+    assert base_cfg.sandbox.extra_ro_paths == ["/base/ro"]
