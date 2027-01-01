@@ -1,0 +1,266 @@
+# .factory/config.yaml — Multi-stage acp-factory configuration
+version: "1"
+
+agent:
+  name: opencode
+  suppress_reads: true
+  timeout: 600
+
+retry:
+  max_attempts: 3
+  keep_worktree_on_failure: true
+
+workers:
+  triage:
+    agent: opencode
+    mode: plan
+    model: deepseek/deepseek-flash
+    read_only: false
+    persona: agents/triage.agent.md
+    thought_max_chars: 100
+
+  architect:
+    agent: agy
+    mode: plan
+    model: gemini-4-neon
+    thought_level: medium
+    read_only: true
+    persona: agents/architect.agent.md
+
+  implementer:
+    agent: opencode
+    mode: build
+    model: deepseek/deepseek-flash
+    read_only: false
+    persona: agents/implementer.agent.md
+    thought_max_chars: 100
+    env:
+      GIT_CONFIG_COUNT: "1"
+      GIT_CONFIG_KEY_0: core.hooksPath
+      GIT_CONFIG_VALUE_0: /dev/null
+
+  reviewer:
+    agent: opencode
+    mode: plan
+    model: deepseek/deepseek-v4-pro
+    read_only: false
+    persona: agents/reviewer.agent.md
+    thought_max_chars: 100
+
+stages:
+  triage:
+    worker: triage
+    skills:
+      - issue-triage
+    prompt: prompts/triage.md
+    checks:
+      - validate-triage
+    context_commands:
+      - name: Recent GitHub issues
+        description: Open and recently closed issues for duplicate/related-work detection.
+        cmd: >-
+          gh issue list --state all --limit 100 --json number,title,state
+          --jq '.[] | "#\(.number) [\(.state)] \(.title)"'
+        max_chars: 6000
+      - name: Recent GitHub pull requests
+        description: Open and recently closed PRs for duplicate/already-merged detection.
+        cmd: >-
+          gh pr list --state all --limit 50 --json number,title,state
+          --jq '.[] | "#\(.number) [\(.state)] \(.title)"'
+        max_chars: 4000
+
+  spec:
+    worker: architect
+    pre:
+      - if [ -f apm.yml ]; then apm install --frozen; fi
+      - if [ -f apm.yml ]; then apm audit --ci; fi
+    skills:
+      - spec-writer
+    prompt: prompts/spec.md
+    checks:
+      - validate-spec
+
+  build:
+    worker: implementer
+    pre:
+      - uv sync --frozen
+      - uv run --frozen pytest -n auto -x -q -m 'not slow'
+      - uv run --frozen ruff format --check
+      - uv run --frozen ruff check
+      - uv run --frozen ty check
+      - if [ -f apm.yml ]; then apm install --frozen; fi
+      - if [ -f apm.yml ]; then apm audit --ci; fi
+    skills:
+      - tdd-builder
+    instructions:
+      - .factory/instructions/python-testing.md
+    prompt: prompts/build.md
+    checks:
+      - lint
+      - typecheck
+      - test
+
+  review:
+    worker: reviewer
+    require_clean_worktree: true
+    branch_concurrency: 2
+    prompt: prompts/review-prime.md
+    checks: []
+    context_commands:
+      - name: Diff line and branch coverage
+        description: >-
+          Targeted coverage report intersected with changed lines in src/. Use uncovered
+          lines and branches as concrete evidence for Axis 1 (Test Effectiveness).
+        cmd: uv run --frozen python .factory/scripts/diff_coverage.py
+        max_chars: 4000
+      - name: Diff-scoped surviving mutants
+        description: >-
+          Zero-write AST mutation check on changed lines in src/. Surviving mutants
+          indicate branches or assertions not killed by targeted tests; dismiss
+          equivalent/logging mutants and flag real test gaps as [major].
+        cmd: uv run --frozen python .factory/scripts/diff_mutate.py
+        max_chars: 4000
+      - name: Changed Python file outlines
+        description: >-
+          Compact AST signatures and exact line ranges for every Python file modified in
+          this branch. Use these line ranges for targeted reads instead of scanning whole
+          files.
+        cmd: >-
+          command -v code-indexer >/dev/null 2>&1 && code-indexer outline --diff
+          "${FACTORY_BASE_REF:-main}" --max-sig-chars 120 || true
+        max_chars: 8000
+    branches:
+      - name: code-reviewer
+        persona: agents/reviewer.agent.md
+        skills:
+          - code-reviewer
+        prompt: prompts/review.md
+        checks:
+          - validate-review
+      - name: security-auditor
+        persona: agents/security.agent.md
+        skills:
+          - security-auditor
+        prompt: prompts/security.md
+        checks:
+          - validate-security
+
+  retro:
+    agent: opencode
+    mode: plan
+    model: deepseek/deepseek-v4-pro
+    read_only: false
+    persona: agents/architect.agent.md
+    skills:
+      - retro
+    prompt: prompts/retro.md
+    checks: []
+
+  # Built-in Refactoring Flow (`flow:refactor`) stages
+  refactor-plan:
+    worker: architect
+    revision_brief: true
+    pre:
+      - if [ -f apm.yml ]; then apm install --frozen; fi
+      - if [ -f apm.yml ]; then apm audit --ci; fi
+    skills:
+      - refactor-planner
+    prompt: prompts/refactor-plan.md
+    checks:
+      - validate-refactor-plan
+
+  refactor-apply:
+    worker: implementer
+    worktree: true
+    pre:
+      - uv sync --frozen
+      - uv run --frozen pytest -n auto -x -q -m 'not slow'
+      - uv run --frozen ruff format --check
+      - uv run --frozen ruff check
+      - uv run --frozen ty check
+      - if [ -f apm.yml ]; then apm install --frozen; fi
+      - if [ -f apm.yml ]; then apm audit --ci; fi
+    skills:
+      - refactor-builder
+    instructions:
+      - .factory/instructions/python-testing.md
+    prompt: prompts/refactor-apply.md
+    checks:
+      - lint
+      - typecheck
+      - test
+
+  refactor-review:
+    worker: reviewer
+    worktree: true
+    require_clean_worktree: true
+    delta_review: true
+    inject_prior_notes_from: refactor-apply
+    skills:
+      - refactor-reviewer
+    prompt: prompts/refactor-review.md
+    checks:
+      - validate-review
+    context_commands:
+      - name: Changed Python file outlines
+        description: >-
+          Compact AST signatures and exact line ranges for every Python file modified in
+          this branch. Use these line ranges for targeted reads instead of scanning whole
+          files.
+        cmd: >-
+          command -v code-indexer >/dev/null 2>&1 && code-indexer outline --diff
+          "${FACTORY_BASE_REF:-main}" --max-sig-chars 120 || true
+        max_chars: 8000
+
+checks:
+  validate-triage:
+    command: >-
+      uv run --frozen python
+      "$FACTORY_SKILLS_DIR/issue-triage/scripts/validate_triage.py"
+      "$FACTORY_RESPONSE_FILE"
+  validate-spec:
+    command: >-
+      uv run --frozen python
+      "$FACTORY_SKILLS_DIR/spec-writer/scripts/validate_spec.py"
+      "$FACTORY_RESPONSE_FILE"
+  validate-refactor-plan:
+    command: >-
+      uv run --frozen python
+      "$FACTORY_SKILLS_DIR/refactor-planner/scripts/validate_refactor_plan.py"
+      "$FACTORY_RESPONSE_FILE"
+  validate-review:
+    command: >-
+      uv run --frozen python
+      "$FACTORY_SKILLS_DIR/code-reviewer/scripts/validate_review.py"
+      "$FACTORY_RESPONSE_FILE"
+  validate-security:
+    command: >-
+      uv run --frozen python
+      "$FACTORY_SKILLS_DIR/security-auditor/scripts/validate_security.py"
+      "$FACTORY_RESPONSE_FILE"
+  lint:
+    command: >-
+      base="${FACTORY_BASE_BRANCH:-main}"; ref=$(git rev-parse --verify --quiet "$base"
+      >/dev/null && printf '%s' "$base" || printf 'origin/%s' "$base"); git diff
+      --name-only --diff-filter=ACMR "$ref" -- '*.py' | xargs -r uv run --frozen ruff
+      check && git diff --name-only --diff-filter=ACMR "$ref" -- '*.py' | xargs -r uv run
+      --frozen ruff format --check
+  typecheck:
+    command: uv run --frozen ty check
+  test:
+    command: uv run --frozen pytest -n auto -m 'not slow'
+  review:
+    persona: agents/reviewer.agent.md
+    skills:
+      - code-reviewer
+    prompt: prompts/review.md
+  security:
+    persona: agents/security.agent.md
+    skills:
+      - security-auditor
+    prompt: prompts/security.md
+
+budget:
+  max_tokens_per_run: 300000
+  max_cost_usd: 2.0
+  max_turns: 7
