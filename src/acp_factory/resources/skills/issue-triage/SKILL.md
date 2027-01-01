@@ -25,7 +25,7 @@ Use this skill during the `triage` stage to ensure the builder never starts from
      - **Guardrail / invariant conflict**: The proposed solution weakens, bypasses, or contradicts an existing guardrail, security boundary, or documented architectural invariant (e.g., stage isolation, restricted artifact directories, statelessness, read-only boundaries). Flag the tension explicitly before `spec` spends effort designing it.
 
 3. **Check for Duplicates & Related Work**:
-   - Inspect existing open and recently closed issues and pull requests (`gh issue list --state all --limit 100`, `gh pr list --state all --limit 50`).
+   - Inspect existing open and recently closed issues and pull requests — use the pre-injected issue/PR lists in this prompt when present (do not re-run `gh`), and only fall back to `gh issue list --state all --limit 100` / `gh pr list --state all --limit 50` if they were not pre-injected.
    - Two tickets are duplicates when a single change fixes both:
      - **`DUPLICATE`**: If this ticket is a copy of an earlier open issue or the work is already merged, stop and report `STATUS: DUPLICATE` citing the canonical issue/PR number.
      - **`ALSO_FIXES`**: If this ticket is the primary one and a newer open issue duplicates it, continue and list the related issue under `ALSO_FIXES`.
