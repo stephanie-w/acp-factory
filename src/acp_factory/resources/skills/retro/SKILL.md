@@ -30,7 +30,7 @@ Use the deterministic `acp-factory` CLI telemetry commands instead of reading ra
   - `acp-factory stats <run-id> --json [--branch <slug>] [--attempt <n>]` — per-run `by_kind`, `slowest_calls`, `largest_calls`, `failed_count`, and `check_transcripts`.
   - `acp-factory inspect <run-id> --failed [--attempt <n>] [--branch <slug>]` — list failed, denied, or non-zero-exit tool calls.
   - `acp-factory inspect <run-id> --call <index> --json` — drill into a single call's `raw_input`, `raw_output`, and `status` without dumping the whole transcript.
-  - `acp-factory inspect <run-id> --kind read --json` (or `--kind search --json`, `--kind execute --json`) — spot redundant reads of the same file/range, repeated searches, or noisy shell commands (pipe to `jq` to group by path/title).
+  - `acp-factory inspect <run-id> --kind read --json` (or `--kind search --json`, `--kind execute --json`) — spot genuinely overlapping re-reads (check `StartLine`/`EndLine` ranges—non-overlapping slices of a large file are good tool economy, not redundant), repeated searches, or noisy shell commands.
   - `acp-factory inspect <run-id> --grep <regex> --raw` — search thoughts, calls, and outputs for guardrail denials, policy blocks, or recurring error patterns.
   - Use `--attempt 1` vs `--attempt 2` for retry loops, `--branch <slug>` for branched reviews, and `--check <slug>` for prompt-check transcripts.
 
@@ -59,7 +59,7 @@ Look for evidence-backed improvement candidates in these categories:
    - *Use when*: `AGENTS.md` is growing large or contains task-specific instructions that do not apply to every turn.
 
 5. **Tool Economy**:
-   - Did the agent run expensive, un-truncated, or redundant tool calls (e.g., raw `curl` instead of `html2md --stdout`, `grep` over vendor dirs instead of `rg`, running the full slow test suite instead of targeted tests)?
+   - Did the agent run expensive, un-truncated, or redundant tool calls (e.g., raw `curl` instead of `html2md --stdout`, `grep` over vendor dirs instead of `rg`, running the full slow test suite instead of targeted tests, or re-reading overlapping line ranges of the same file)? Note: multiple non-overlapping sliced reads of a large file are **good** economy—do not flag them as redundant.
    - *Action*: Recommend helper scripts, CLI flags, or check scoping to save tokens and wall-clock time.
 
 6. **No-ops**:
