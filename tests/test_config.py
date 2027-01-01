@@ -4557,6 +4557,7 @@ extra_ro_paths = ["/base-ro"]
 
 [workers.architect]
 agent = "worker-agent"
+command = ["base-agent", "acp"]
 model = "worker-model"
 mode = "plan"
 thought_level = "high"
@@ -4622,6 +4623,14 @@ worker = "reviewer"
 worker = ""
 """,
     )
+    _write_repo_profile(
+        workspace,
+        "command-worker",
+        """\
+[workers.architect]
+command = "custom-acp --stdio"
+""",
+    )
 
     cfg = FactoryConfig.discover(workspace, profile="work-copilot")
     assert cfg.sandboxes["python-ubi10"].backend == "podman"
@@ -4630,6 +4639,7 @@ worker = ""
     assert cfg.sandboxes["python-ubi10"].extra_ro_paths == ["/base-ro"]
     assert cfg.workers["architect"].model == "profile-worker-model"
     assert cfg.workers["architect"].mode is None
+    assert cfg.workers["architect"].command == ["base-agent", "acp"]
 
     resolved = cfg.resolve_stage("spec")
     assert resolved.agent.name == "worker-agent"
@@ -4655,6 +4665,13 @@ worker = ""
     cleared_resolved = cleared.resolve_stage("spec")
     assert cleared_resolved.agent.name == "opencode"
     assert cleared_resolved.agent.model == "stage-model"
+
+    commanded = FactoryConfig.discover(workspace, profile="command-worker")
+    assert commanded.workers["architect"].command == ["custom-acp", "--stdio"]
+    assert commanded.workers["architect"].agent is None
+    commanded_resolved = commanded.resolve_stage("spec")
+    assert commanded_resolved.agent.name == "custom-acp"
+    assert commanded_resolved.agent.command == ["custom-acp", "--stdio"]
 
 
 def test_worker_profile_can_create_and_clear_worker_and_sandbox_entries(
