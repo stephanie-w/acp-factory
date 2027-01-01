@@ -1595,6 +1595,111 @@ def test_config_import_does_not_trigger_runner_cycle() -> None:
     assert result.returncode == 0, result.stderr
 
 
+@pytest.mark.parametrize(
+    "module_name",
+    [
+        "acp_factory.config.flows",
+        "acp_factory.config.models",
+        "acp_factory.config.profiles",
+        "acp_factory.config.factory",
+    ],
+)
+def test_config_submodules_import_in_fresh_interpreter(module_name: str) -> None:
+    """Each config submodule imports cleanly without circular imports or runner."""
+    code = (
+        f"import importlib, sys; importlib.import_module({module_name!r}); "
+        "assert 'acp_factory.runner' not in sys.modules, "
+        "sorted(m for m in sys.modules if m.startswith('acp_factory.runner'))"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", code],
+        cwd=Path(__file__).resolve().parents[1],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_patched_default_config_files_affect_discover(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Monkeypatching acp_factory.config.DEFAULT_CONFIG_FILES affects discover()."""
+    import acp_factory.config as config_module
+
+    monkeypatch.delenv("FACTORY_PROFILE", raising=False)
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (workspace / "custom.toml").write_text(
+        'task = "from-patched-default-files"\n', encoding="utf-8"
+    )
+    monkeypatch.setattr(config_module, "DEFAULT_CONFIG_FILES", ("custom.toml",))
+
+    cfg = FactoryConfig.discover(workspace, allow_user_defaults=False)
+
+    assert cfg.task == "from-patched-default-files"
+
+
+def test_patched_user_config_files_affect_discover_and_default_profile(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Monkeypatching acp_factory.config.USER_CONFIG_FILES affects discovery."""
+    import acp_factory.config as config_module
+    from acp_factory.config import _read_user_default_profile
+
+    monkeypatch.delenv("FACTORY_PROFILE", raising=False)
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    user_config = tmp_path / "user.toml"
+    user_config.write_text('task = "from-patched-user-files"\n', encoding="utf-8")
+    monkeypatch.setattr(config_module, "USER_CONFIG_FILES", (user_config,))
+
+    cfg = FactoryConfig.discover(workspace, allow_user_defaults=True)
+    assert cfg.task == "from-patched-user-files"
+
+    profile_config = tmp_path / "profile.toml"
+    profile_config.write_text('default_profile = "team"\n', encoding="utf-8")
+    monkeypatch.setattr(config_module, "USER_CONFIG_FILES", (profile_config,))
+    assert _read_user_default_profile() == "team"
+
+
+def test_patched_user_fleet_files_affect_discover_fleet_config(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Monkeypatching acp_factory.config.USER_FLEET_FILES affects fleet discovery."""
+    import acp_factory.config as config_module
+    from acp_factory.config import discover_fleet_config
+
+    fleet_file = tmp_path / "fleet.toml"
+    fleet_file.write_text(
+        '[fleet]\nrepositories = { "owner/repo" = "/tmp/checkout" }\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(config_module, "USER_FLEET_FILES", (fleet_file,))
+
+    fleet = discover_fleet_config()
+
+    assert fleet is not None
+    assert fleet.repositories == {"owner/repo": "/tmp/checkout"}
+
+
+def test_patched_user_profile_dirs_affect_find_profile_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Monkeypatching acp_factory.config.USER_PROFILE_DIRS affects profile lookup."""
+    import acp_factory.config as config_module
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    profile_dir = tmp_path / "profiles"
+    profile_dir.mkdir()
+    profile_file = profile_dir / "team.toml"
+    profile_file.write_text("", encoding="utf-8")
+    monkeypatch.setattr(config_module, "USER_PROFILE_DIRS", (profile_dir,))
+
+    assert find_profile_file("team", workspace) == profile_file
+
+
 def _resolved_branch_checks(branch: Any) -> list[CheckConfig]:
     """Narrow resolved branch checks to CheckConfig, asserting none remain raw strings."""
     checks = [check for check in branch.checks if isinstance(check, CheckConfig)]
