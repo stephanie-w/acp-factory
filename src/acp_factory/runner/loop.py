@@ -6,7 +6,7 @@ import logging
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from ..config import BlockedByMode, FactoryConfig
+from ..config import BlockedByMode, FactoryConfig, SandboxBackend
 from ..github import (
     RepoAdmission,
     build_dry_run_standalone_pr_plan,
@@ -178,6 +178,10 @@ async def run_issue_stage(
     stop_on_denial: bool = False,
     strict_denials: bool = False,
     suppress_reads: bool | None = None,
+    sandbox_backend: SandboxBackend | None = None,
+    sandbox_image: str | None = None,
+    sandbox_ro_paths: list[str] | None = None,
+    sandbox_rw_paths: list[str] | None = None,
 ) -> FactoryRunOutcome:
     """Execute the active GitHub label stage for a specific issue and transition its label.
 
@@ -193,6 +197,21 @@ async def run_issue_stage(
     base_cfg = base_config or FactoryConfig.discover(
         resolved_workspace, config_file, profile=profile
     )
+    if any(
+        value is not None
+        for value in (
+            sandbox_backend,
+            sandbox_image,
+            sandbox_ro_paths,
+            sandbox_rw_paths,
+        )
+    ):
+        base_cfg = base_cfg.with_overrides(
+            sandbox_backend=sandbox_backend,
+            sandbox_image=sandbox_image,
+            sandbox_ro_paths=sandbox_ro_paths,
+            sandbox_rw_paths=sandbox_rw_paths,
+        )
     effective_dry_run = base_cfg.dry_run if dry_run is None else dry_run
     gh = github or _LoopGitHubAdapter(blocked_by_mode=base_cfg.github.blocked_by)
 
@@ -478,6 +497,10 @@ async def run_branch_review(
     verbose: bool = False,
     offline: bool = False,
     suppress_reads: bool | None = None,
+    sandbox_backend: SandboxBackend | None = None,
+    sandbox_image: str | None = None,
+    sandbox_ro_paths: list[str] | None = None,
+    sandbox_rw_paths: list[str] | None = None,
 ) -> FactoryRunOutcome:
     """Review a local working branch against a base branch and optionally open a standalone PR."""
     from ..config import validate_base_branch
@@ -488,6 +511,21 @@ async def run_branch_review(
     resolved_workspace = workspace.resolve()
     await ensure_workspace_git_sync(resolved_workspace, offline=offline, display=ui)
     base_cfg = FactoryConfig.discover(resolved_workspace, config_file, profile=profile)
+    if any(
+        value is not None
+        for value in (
+            sandbox_backend,
+            sandbox_image,
+            sandbox_ro_paths,
+            sandbox_rw_paths,
+        )
+    ):
+        base_cfg = base_cfg.with_overrides(
+            sandbox_backend=sandbox_backend,
+            sandbox_image=sandbox_image,
+            sandbox_ro_paths=sandbox_ro_paths,
+            sandbox_rw_paths=sandbox_rw_paths,
+        )
     effective_dry_run = base_cfg.dry_run if dry_run is None else dry_run
     explicit_base = validate_base_branch(base)
     effective_base = (

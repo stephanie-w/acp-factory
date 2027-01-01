@@ -48,6 +48,7 @@ from .config import (
     AgentConfig,
     FactoryConfig,
     GuardrailsConfig,
+    SandboxBackend,
     SandboxConfig,
 )
 from .env import is_sensitive_env
@@ -2170,12 +2171,31 @@ async def run_audit(
     timeout: int = 60,
     verbose: bool = False,
     spawner: ProcessSpawner | None = None,
+    sandbox_backend: SandboxBackend | None = None,
+    sandbox_image: str | None = None,
+    sandbox_ro_paths: list[str] | None = None,
+    sandbox_rw_paths: list[str] | None = None,
 ) -> AuditReport:
     """Run the full ``acp-factory audit`` workflow and return a structured ``AuditReport``."""
     resolved_workspace = workspace.resolve()
     cfg = FactoryConfig.discover(
         resolved_workspace, config_path=config_path, profile=profile
     )
+    if any(
+        value is not None
+        for value in (
+            sandbox_backend,
+            sandbox_image,
+            sandbox_ro_paths,
+            sandbox_rw_paths,
+        )
+    ):
+        cfg = cfg.with_overrides(
+            sandbox_backend=sandbox_backend,
+            sandbox_image=sandbox_image,
+            sandbox_ro_paths=sandbox_ro_paths,
+            sandbox_rw_paths=sandbox_rw_paths,
+        )
 
     discovered_config: str | None = None
     if config_path is not None:

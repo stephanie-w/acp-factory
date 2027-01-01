@@ -15,7 +15,7 @@ from rich.table import Table
 from rich.text import Text
 
 from .audit import render_audit_report, run_audit
-from .config import FactoryConfig
+from .config import FactoryConfig, SandboxBackend
 from .github import (
     RepoAdmission,
     build_repo_admission,
@@ -68,6 +68,35 @@ app = typer.Typer(
     add_completion=False,
     no_args_is_help=False,
 )
+
+_SandboxBackendOption = Annotated[
+    SandboxBackend | None,
+    typer.Option(
+        "--sandbox",
+        help="Override the OS sandbox backend for this run: 'none', 'bwrap', or 'podman'.",
+    ),
+]
+_SandboxImageOption = Annotated[
+    str | None,
+    typer.Option(
+        "--sandbox-image",
+        help="Override [sandbox].image (e.g. 'localhost/rust-sandbox:arch').",
+    ),
+]
+_SandboxRoOption = Annotated[
+    list[str] | None,
+    typer.Option(
+        "--sandbox-ro",
+        help="Append a read-only host mount path to [sandbox].extra_ro_paths (repeatable; supports ~ and $ENV_VAR).",
+    ),
+]
+_SandboxRwOption = Annotated[
+    list[str] | None,
+    typer.Option(
+        "--sandbox-rw",
+        help="Append a read-write host mount path to [sandbox].extra_rw_paths (repeatable; supports ~ and $ENV_VAR).",
+    ),
+]
 
 
 @app.callback()
@@ -389,6 +418,10 @@ def run_cmd(
             ),
         ),
     ] = False,
+    sandbox_backend: _SandboxBackendOption = None,
+    sandbox_image: _SandboxImageOption = None,
+    sandbox_ro_paths: _SandboxRoOption = None,
+    sandbox_rw_paths: _SandboxRwOption = None,
 ) -> None:
     """Execute the [Setup -> Worker Agent -> Checks -> Feedback Loop] workflow."""
     resolved_workspace = workspace.resolve()
@@ -432,6 +465,10 @@ def run_cmd(
             worktree=worktree,
             keep_worktree=keep_worktree,
             dry_run=dry_run,
+            sandbox_backend=sandbox_backend,
+            sandbox_image=sandbox_image,
+            sandbox_ro_paths=sandbox_ro_paths,
+            sandbox_rw_paths=sandbox_rw_paths,
         )
     except Exception as exc:
         console.print(f"[bold red]Configuration Error:[/bold red] {exc}")
@@ -583,6 +620,10 @@ def issue_cmd(
             ),
         ),
     ] = False,
+    sandbox_backend: _SandboxBackendOption = None,
+    sandbox_image: _SandboxImageOption = None,
+    sandbox_ro_paths: _SandboxRoOption = None,
+    sandbox_rw_paths: _SandboxRwOption = None,
 ) -> None:
     """Inspect a GitHub Issue's `factory:*` label, run its stage, update its body in-place, and transition its label."""
     try:
@@ -611,6 +652,10 @@ def issue_cmd(
                 stop_on_denial=stop_on_denial or strict_denials,
                 strict_denials=strict_denials,
                 suppress_reads=suppress_reads,
+                sandbox_backend=sandbox_backend,
+                sandbox_image=sandbox_image,
+                sandbox_ro_paths=sandbox_ro_paths,
+                sandbox_rw_paths=sandbox_rw_paths,
             )
         )
     except KeyboardInterrupt as exc:
@@ -729,6 +774,10 @@ def review_cmd(
             help="Skip pre-flight git fetch and upstream branch sync.",
         ),
     ] = False,
+    sandbox_backend: _SandboxBackendOption = None,
+    sandbox_image: _SandboxImageOption = None,
+    sandbox_ro_paths: _SandboxRoOption = None,
+    sandbox_rw_paths: _SandboxRwOption = None,
 ) -> None:
     """Review a working branch without a GitHub Issue and optionally open a standalone Pull Request."""
     try:
@@ -747,6 +796,10 @@ def review_cmd(
                 verbose=verbose,
                 offline=offline,
                 suppress_reads=suppress_reads,
+                sandbox_backend=sandbox_backend,
+                sandbox_image=sandbox_image,
+                sandbox_ro_paths=sandbox_ro_paths,
+                sandbox_rw_paths=sandbox_rw_paths,
             )
         )
     except KeyboardInterrupt as exc:
@@ -888,6 +941,10 @@ def next_cmd(
             help="Skip pre-flight git fetch and upstream branch sync.",
         ),
     ] = False,
+    sandbox_backend: _SandboxBackendOption = None,
+    sandbox_image: _SandboxImageOption = None,
+    sandbox_ro_paths: _SandboxRoOption = None,
+    sandbox_rw_paths: _SandboxRwOption = None,
 ) -> None:
     """Find open GitHub Issues with actionable `factory:*` labels and run their current stage."""
     resolved_workspace = workspace.resolve()
@@ -911,6 +968,10 @@ def next_cmd(
                 max_tokens=eff_max_tokens,
                 max_cost=eff_max_cost,
                 max_turns=eff_max_turns,
+                sandbox_backend=sandbox_backend,
+                sandbox_image=sandbox_image,
+                sandbox_ro_paths=sandbox_ro_paths,
+                sandbox_rw_paths=sandbox_rw_paths,
             )
             effective_limit = (
                 limit if limit is not None else (None if all_issues else 1)
@@ -1011,6 +1072,10 @@ def next_cmd(
                 max_turns=eff_max_turns,
                 offline=offline,
                 suppress_reads=suppress_reads,
+                sandbox_backend=sandbox_backend,
+                sandbox_image=sandbox_image,
+                sandbox_ro_paths=sandbox_ro_paths,
+                sandbox_rw_paths=sandbox_rw_paths,
             )
             if outcome.stage_verdict:
                 v = outcome.stage_verdict
@@ -2439,6 +2504,10 @@ def audit_command(
             help="Stream raw ACP JSON-RPC frames to the terminal.",
         ),
     ] = False,
+    sandbox_backend: _SandboxBackendOption = None,
+    sandbox_image: _SandboxImageOption = None,
+    sandbox_ro_paths: _SandboxRoOption = None,
+    sandbox_rw_paths: _SandboxRwOption = None,
 ) -> None:
     """Audit ACP agent capabilities, config/stage wiring, env isolation, and guardrails."""
     try:
@@ -2461,6 +2530,10 @@ def audit_command(
                     live=live,
                     timeout=timeout,
                     verbose=verbose,
+                    sandbox_backend=sandbox_backend,
+                    sandbox_image=sandbox_image,
+                    sandbox_ro_paths=sandbox_ro_paths,
+                    sandbox_rw_paths=sandbox_rw_paths,
                 )
             )
     except Exception as exc:
