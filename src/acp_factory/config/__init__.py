@@ -24,6 +24,7 @@ from .flows import (
     _build_default_refactor_flow,
     _merge_flow_override,
 )
+from .inheritance import ConfigInheritanceError, load_config_data_with_extends
 from .models import (
     _BUILTIN_STAGE_CAPABILITIES,
     _SAFE_BASE_REF_RE,
@@ -105,6 +106,7 @@ __all__ = [
     "BudgetConfig",
     "BudgetProfileConfig",
     "CheckConfig",
+    "ConfigInheritanceError",
     "ContextCommandConfig",
     "FactoryConfig",
     "FleetConfig",
@@ -153,6 +155,7 @@ __all__ = [
     "_validate_worker_and_sandbox_refs",
     "discover_fleet_config",
     "find_profile_file",
+    "load_config_data_with_extends",
     "resolve_profile_name",
     "resolve_resource_dirs",
     "resolve_runs_dir",
