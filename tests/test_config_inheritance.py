@@ -14,6 +14,7 @@ from acp_factory.config import (
     load_config_data_with_extends,
 )
 from acp_factory.config.inheritance import (
+    MAX_EXTENDS_DEPTH,
     merge_config_dicts,
     normalize_extends_entries,
     resolve_extends_entry,
@@ -277,6 +278,10 @@ def test_extends_rejects_unsupported_extension(tmp_path: Path) -> None:
 
     with pytest.raises(ValueError, match="Unsupported config file extension"):
         resolve_extends_entry("base.json", leaf)
+
+    leaf_json = _write(tmp_path / "config.json", "{}")
+    with pytest.raises(ValueError, match="Unsupported config file extension"):
+        FactoryConfig.from_file(leaf_json)
 
 
 def test_extends_recursive_chain_multi_level(tmp_path: Path) -> None:
@@ -937,6 +942,135 @@ checks:
     assert rev_check.instructions == [style]
     assert "Multi-line inline" in (cfg.named_checks["inline_text"].prompt or "")
     assert cfg.config_chain == (base.resolve(), leaf.resolve())
+
+
+def test_extends_absolute_and_tilde_path_provenance_unchanged(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    catalog_dir = tmp_path / "catalog"
+    literal_tilde_style = _write(
+        catalog_dir / "~literal-style.md", "Literal tilde style."
+    )
+    _write(
+        catalog_dir / "base.yaml",
+        """\
+resources_dir: /opt/catalog/resources
+resource_dirs:
+  - /opt/catalog/extra
+  - ~/extra-resources
+instructions:
+  - /opt/catalog/style.md
+  - ~/style.md
+  - ~literal-style.md
+agent:
+  persona: /opt/catalog/agent.md
+  skills: [/opt/catalog/skill, ~/skill]
+  instructions: [/opt/catalog/agent-inst.md]
+workers:
+  w:
+    persona: ~/worker.md
+    skills: [/opt/catalog/skill]
+    instructions: [~/worker-inst.md]
+stages:
+  build:
+    persona: /opt/catalog/stage.md
+    prompt: ~/prompt.md
+    skills: [~/skill]
+    instructions: [/opt/catalog/stage-inst.md]
+    branches:
+      - name: security
+        persona: ~/branch.md
+        prompt: /opt/catalog/branch.md
+        skills: [/opt/catalog/skill]
+        instructions: [~/branch-inst.md]
+    checks:
+      - name: inline
+        prompt: /opt/catalog/inline.md
+        persona: ~/inline.md
+        skills: [~/skill]
+        instructions: [/opt/catalog/inline-inst.md]
+checks:
+  rev:
+    prompt: ~/check.md
+    persona: /opt/catalog/check.md
+    skills: [/opt/catalog/skill]
+    instructions: [~/check-inst.md]
+""",
+    )
+    leaf = _write(tmp_path / "leaf.yaml", "extends: catalog/base.yaml\n")
+
+    cfg = FactoryConfig.from_file(leaf)
+
+    assert cfg.resources_dir == "/opt/catalog/resources"
+    assert cfg.resource_dirs == ["/opt/catalog/extra", "~/extra-resources"]
+    assert cfg.instructions == [
+        "/opt/catalog/style.md",
+        "~/style.md",
+        str(literal_tilde_style.resolve()),
+    ]
+
+    assert cfg.agent.persona == "/opt/catalog/agent.md"
+    assert cfg.agent.skills == ["/opt/catalog/skill", "~/skill"]
+    assert cfg.agent.instructions == ["/opt/catalog/agent-inst.md"]
+
+    worker = cfg.workers["w"]
+    assert worker.persona == "~/worker.md"
+    assert worker.skills == ["/opt/catalog/skill"]
+    assert worker.instructions == ["~/worker-inst.md"]
+
+    stage = cfg.stages["build"]
+    assert stage.persona == "/opt/catalog/stage.md"
+    assert stage.prompt == "~/prompt.md"
+    assert stage.skills == ["~/skill"]
+    assert stage.instructions == ["/opt/catalog/stage-inst.md"]
+    branch = stage.branches[0]
+    assert branch.persona == "~/branch.md"
+    assert branch.prompt == "/opt/catalog/branch.md"
+    assert branch.skills == ["/opt/catalog/skill"]
+    assert branch.instructions == ["~/branch-inst.md"]
+    inline_check = stage.checks[0]
+    assert isinstance(inline_check, CheckConfig)
+    assert inline_check.prompt == "/opt/catalog/inline.md"
+    assert inline_check.persona == "~/inline.md"
+    assert inline_check.skills == ["~/skill"]
+    assert inline_check.instructions == ["/opt/catalog/inline-inst.md"]
+
+    rev_check = cfg.named_checks["rev"]
+    assert rev_check.prompt == "~/check.md"
+    assert rev_check.persona == "/opt/catalog/check.md"
+    assert rev_check.skills == ["/opt/catalog/skill"]
+    assert rev_check.instructions == ["~/check-inst.md"]
+    assert str(home) not in str(cfg.config_chain)
+
+
+def test_extends_recursive_depth_limit_rejected(tmp_path: Path) -> None:
+    count = MAX_EXTENDS_DEPTH + 2
+    for index in range(count):
+        if index + 1 < count:
+            content = f"extends: config-{index + 1}.yaml\n"
+        else:
+            content = "agent:\n  name: leaf\n"
+        _write(tmp_path / f"config-{index}.yaml", content)
+
+    with pytest.raises(ConfigInheritanceError, match="maximum depth"):
+        FactoryConfig.from_file(tmp_path / "config-0.yaml")
+
+
+def test_extends_file_count_limit_rejected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from acp_factory.config import inheritance
+
+    monkeypatch.setattr(inheritance, "MAX_EXTENDS_FILES", 2)
+    _write(tmp_path / "base.yaml", "agent:\n  name: base\n")
+    _write(tmp_path / "other.yaml", "agent:\n  model: sonnet\n")
+    leaf = _write(tmp_path / "leaf.yaml", "extends: [base.yaml, other.yaml]\n")
+
+    with pytest.raises(ConfigInheritanceError, match="maximum of 2 files"):
+        FactoryConfig.from_file(leaf)
 
 
 def test_extends_inline_prompt_and_bundled_skill_unchanged(tmp_path: Path) -> None:

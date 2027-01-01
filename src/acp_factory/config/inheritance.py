@@ -16,6 +16,8 @@ from ..resources.resolver import _parse_env_resource_dirs
 
 _SUPPORTED_SUFFIXES = frozenset({".toml", ".yaml", ".yml"})
 _REMOTE_SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://")
+MAX_EXTENDS_DEPTH = 32
+MAX_EXTENDS_FILES = 256
 _TOP_LEVEL_NULLABLE_STRINGS = frozenset(
     {"resources_dir", "runs_dir", "base_branch", "default_profile"}
 )
@@ -103,16 +105,10 @@ def parse_config_file(path: Path) -> dict[str, Any]:
 
     Raises:
         FileNotFoundError: If ``path`` does not exist.
-        ValueError: If the extension is unsupported or the file is not a mapping.
+        ValueError: If the file cannot be parsed or is not a mapping.
     """
     resolved = path.expanduser().resolve()
-    if not resolved.exists():
-        raise FileNotFoundError(f"Configuration file not found: {resolved}")
     suffix = resolved.suffix.lower()
-    if suffix not in _SUPPORTED_SUFFIXES:
-        raise ValueError(
-            f"Unsupported config file extension '{suffix}'. Use .yaml, .yml, or .toml."
-        )
     raw_text = resolved.read_text(encoding="utf-8")
     data: Any
     if suffix == ".toml":
@@ -135,7 +131,13 @@ def _validate_extends_suffix(path: Path) -> None:
 
 
 def _is_absolute_or_home(value: str) -> bool:
-    return value.startswith("~") or Path(value).expanduser().is_absolute()
+    if not value.startswith("~"):
+        return Path(value).is_absolute()
+    try:
+        return Path(value).expanduser().is_absolute()
+    except RuntimeError:
+        # Unknown ``~user`` names are not home paths; leave them for relative lookup.
+        return False
 
 
 def resolve_extends_entry(
@@ -434,6 +436,16 @@ def _traverse_config(
         raise ConfigInheritanceError(f"Circular config extends detected: {cycle_text}")
     if resolved in visited:
         return
+    if len(active_stack) >= MAX_EXTENDS_DEPTH:
+        raise ConfigInheritanceError(
+            f"Config extends chain exceeds maximum depth of {MAX_EXTENDS_DEPTH} "
+            f"while loading {resolved}"
+        )
+    if len(ordered) + len(active_stack) + 1 > MAX_EXTENDS_FILES:
+        raise ConfigInheritanceError(
+            f"Config extends graph exceeds maximum of {MAX_EXTENDS_FILES} files "
+            f"while loading {resolved}"
+        )
 
     raw = parse_config_file(resolved)
     extends = normalize_extends_entries(raw.get("extends"))
@@ -475,6 +487,7 @@ def load_config_data_with_extends(path: Path) -> tuple[dict[str, Any], list[Path
     resolved_leaf = path.expanduser().resolve()
     if not resolved_leaf.exists():
         raise FileNotFoundError(f"Configuration file not found: {resolved_leaf}")
+    _validate_extends_suffix(resolved_leaf)
 
     active_stack: list[tuple[Path, dict[str, Any]]] = []
     visited: set[Path] = set()
@@ -720,8 +733,6 @@ def _merge_check_entry(base: object, child: dict[str, Any]) -> object:
     base_normalized = _normalize_check_entry(base)
     result = deepcopy(base_normalized) if isinstance(base_normalized, dict) else {}
     for key, value in child.items():
-        if key == "command":
-            continue
         if key in ("skills", "instructions") and value is None:
             result[key] = []
         else:
