@@ -2065,3 +2065,182 @@ async def test_run_audit_reports_user_global_config_path_when_no_repo_config(
         )
 
     assert report.config_path == str(user_cfg.resolve())
+
+
+# ---------------------------------------------------------------------------
+# Sandbox CLI overrides in audit
+# ---------------------------------------------------------------------------
+
+
+def test_cli_audit_forwards_sandbox_flags(tmp_path: Path) -> None:
+    """AC-4: `audit` forwards sandbox override flags into run_audit."""
+    runner = CliRunner()
+    ok_report = AuditReport(workspace=str(tmp_path))
+    with patch("acp_factory.cli.run_audit", return_value=ok_report) as mock_audit:
+        res = runner.invoke(
+            app,
+            [
+                "audit",
+                "--workspace",
+                str(tmp_path),
+                "--json",
+                "--sandbox",
+                "podman",
+                "--sandbox-image",
+                "localhost/rust-sandbox:arch",
+                "--sandbox-ro",
+                "~/.rustup",
+                "--sandbox-ro",
+                "~/.cargo/bin",
+                "--sandbox-rw",
+                "/var/tmp/work",
+            ],
+        )
+    assert res.exit_code == 0, res.output
+    kwargs = mock_audit.call_args.kwargs
+    assert kwargs["sandbox_backend"] == "podman"
+    assert kwargs["sandbox_image"] == "localhost/rust-sandbox:arch"
+    assert kwargs["sandbox_ro_paths"] == ["~/.rustup", "~/.cargo/bin"]
+    assert kwargs["sandbox_rw_paths"] == ["/var/tmp/work"]
+
+
+@pytest.mark.asyncio
+async def test_run_audit_sandbox_override_applies_before_readiness_and_probes(
+    tmp_path: Path,
+) -> None:
+    """AC-4: run_audit applies overrides before check_sandbox_readiness and live probes."""
+    from io import StringIO
+
+    from rich.console import Console
+
+    from acp_factory.acp.sandbox import SandboxProbeResult
+    from acp_factory.config import SandboxConfig
+
+    workspace = tmp_path / "repo"
+    (workspace / ".factory").mkdir(parents=True)
+    (workspace / ".factory" / "config.toml").write_text(
+        f"""\
+version = "1"
+
+[agent]
+name = "fake"
+command = {json.dumps([sys.executable, "--acp"])}
+
+[sandbox]
+backend = "none"
+extra_ro_paths = ["/etc/pki/tls/certs"]
+extra_rw_paths = ["/base/rw"]
+""",
+        encoding="utf-8",
+    )
+
+    probed: list[SandboxConfig] = []
+
+    def fake_probe(config: SandboxConfig) -> SandboxProbeResult:
+        probed.append(config)
+        return SandboxProbeResult(
+            ok=True,
+            backend=config.backend,
+            detail=f"probed {config.backend} image={config.image}",
+        )
+
+    with patch("acp_factory.audit.probe_sandbox", side_effect=fake_probe):
+        report = await run_audit(
+            workspace,
+            sandbox_backend="podman",
+            sandbox_image="  localhost/rust-sandbox:arch  ",
+            sandbox_ro_paths=["~/.rustup", "/etc/pki/tls/certs"],
+            sandbox_rw_paths=["/var/tmp/work"],
+            spawner=cast(Any, _FakeStageSpawner()),
+        )
+
+    assert len(probed) == 1
+    assert probed[0].backend == "podman"
+    assert probed[0].image == "localhost/rust-sandbox:arch"
+    assert probed[0].extra_ro_paths == [
+        "/etc/pki/tls/certs",
+        "~/.rustup",
+    ]
+    assert probed[0].extra_rw_paths == ["/base/rw", "/var/tmp/work"]
+    sandbox_findings = [f for f in report.findings if f.category == "sandbox"]
+    assert [f.status for f in sandbox_findings] == ["PASS"]
+    assert "podman" in sandbox_findings[0].title
+
+    payload = report.to_dict()
+    assert any(
+        f["category"] == "sandbox" and f["status"] == "PASS"
+        for f in payload["findings"]
+    )
+    rendered = StringIO()
+    render_audit_report(
+        report, out=Console(file=rendered, force_terminal=False, width=220)
+    )
+    assert "OS sandbox backend 'podman' is ready" in rendered.getvalue()
+
+
+@pytest.mark.asyncio
+async def test_run_audit_sandbox_override_none_reflected_in_report(
+    tmp_path: Path,
+) -> None:
+    """AC-4: `--sandbox none` over a bwrap config surfaces the disabled WARN report."""
+    from io import StringIO
+
+    from rich.console import Console
+
+    workspace = tmp_path / "repo"
+    (workspace / ".factory").mkdir(parents=True)
+    (workspace / ".factory" / "config.toml").write_text(
+        f"""\
+version = "1"
+
+[agent]
+name = "fake"
+command = {json.dumps([sys.executable, "--acp"])}
+
+[sandbox]
+backend = "bwrap"
+""",
+        encoding="utf-8",
+    )
+
+    report = await run_audit(
+        workspace,
+        sandbox_backend="none",
+        spawner=cast(Any, _FakeStageSpawner()),
+    )
+
+    sandbox_findings = [f for f in report.findings if f.category == "sandbox"]
+    assert len(sandbox_findings) == 1
+    assert sandbox_findings[0].status == "WARN"
+    assert "backend = 'none'" in sandbox_findings[0].title
+    payload = report.to_dict()
+    assert any(
+        f["category"] == "sandbox"
+        and f["status"] == "WARN"
+        and "backend = 'none'" in f["title"]
+        for f in payload["findings"]
+    )
+    rendered = StringIO()
+    render_audit_report(
+        report, out=Console(file=rendered, force_terminal=False, width=220)
+    )
+    assert "OS sandboxing disabled" in rendered.getvalue()
+
+
+@pytest.mark.asyncio
+async def test_run_audit_sandbox_override_podman_without_image_fails(
+    tmp_path: Path,
+) -> None:
+    """AC-4: overriding to podman without an image fails before probing."""
+    workspace = tmp_path / "repo"
+    (workspace / ".factory").mkdir(parents=True)
+    (workspace / ".factory" / "config.toml").write_text(
+        'version = "1"\n[sandbox]\nbackend = "none"\n', encoding="utf-8"
+    )
+
+    with pytest.raises(ValueError, match=r"sandbox\.image"):
+        await run_audit(
+            workspace,
+            sandbox_backend="podman",
+            spawner=cast(Any, _FakeStageSpawner()),
+        )

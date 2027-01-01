@@ -187,6 +187,43 @@ acp-factory audit --profile podman --agent kiro
 acp-factory audit --profile podman --agent copilot
 ```
 
+### One-off CLI overrides (`run`, `issue`, `next`, `review`, `audit`)
+
+All five agent-spawning commands accept portable, backend-agnostic sandbox overrides
+that work identically for `bwrap` and `podman`:
+
+- `--sandbox <none|bwrap|podman>`: override `sandbox.backend` for this invocation
+  without editing `.factory/config.toml` or switching profiles.
+- `--sandbox-image <image>`: override `sandbox.image` (trimmed) without implicitly
+  changing `sandbox.backend`. Required when selecting `--sandbox podman` unless the
+  base config or active profile already supplies an image.
+- `--sandbox-ro <path>` *(repeatable)*: append read-only host mounts to
+  `sandbox.extra_ro_paths`. Supports `~` and `$ENV_VAR` (expanded by `sandbox.py`
+  uniformly for `bwrap` and `podman`).
+- `--sandbox-rw <path>` *(repeatable)*: append read-write host mounts to
+  `sandbox.extra_rw_paths`.
+
+CLI overrides have higher precedence than the active `--profile`, `FACTORY_PROFILE`,
+or `default_profile`, which in turn overlay `.factory/config.toml` and built-in
+defaults. `--sandbox-ro` and `--sandbox-rw` **append** to (never replace) configured
+mount paths while preserving order and deduplicating exact duplicates. Empty or
+whitespace-only image/path values fail fast, and selecting `--sandbox podman`
+without an image exits non-zero before spawning agents.
+
+```bash
+# Test a Rust toolchain with bwrap, appending mounts to existing config paths
+acp-factory audit --sandbox bwrap \
+  --sandbox-ro ~/.rustup --sandbox-ro ~/.cargo/bin
+
+# Override a podman profile with a new local image and extra writable cache
+acp-factory run --profile podman \
+  --sandbox-image localhost/rust-sandbox:arch \
+  --sandbox-rw /var/tmp/rust-cache "Run the Rust build"
+
+# Disable sandboxing for one diagnostic run
+acp-factory audit --sandbox none --json
+```
+
 ---
 
 ## 6. Relationship with `factory-guardrails`

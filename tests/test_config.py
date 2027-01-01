@@ -3650,3 +3650,408 @@ cmd = "echo plain"
     assert isinstance(second, ContextCommandConfig)
     assert second.max_chars is None
     assert second.timeout is None
+
+
+# ---------------------------------------------------------------------------
+# Sandbox CLI overrides
+# ---------------------------------------------------------------------------
+
+
+def test_sandbox_override_applies_and_appends_paths() -> None:
+    """AC-1: sandbox overrides replace backend/image and append/merge mount paths."""
+    from acp_factory.config import SandboxConfig
+
+    base = FactoryConfig(
+        sandbox=SandboxConfig(
+            backend="none",
+            image="base:img",
+            extra_ro_paths=["/base/ro", "~/.shared"],
+            extra_rw_paths=["/base/rw"],
+        )
+    )
+
+    updated = base.with_overrides(
+        sandbox_backend="podman",
+        sandbox_image="  localhost/rust-sandbox:arch  ",
+        sandbox_ro_paths=[
+            "~/.rustup",
+            "$HOME/.cargo/bin",
+            "/base/ro",
+            "~/.rustup",
+            "  /opt/go  ",
+        ],
+        sandbox_rw_paths=["/var/tmp/work", "/base/rw"],
+    )
+
+    assert updated.sandbox.backend == "podman"
+    assert updated.sandbox.image == "localhost/rust-sandbox:arch"
+    assert updated.sandbox.extra_ro_paths == [
+        "/base/ro",
+        "~/.shared",
+        "~/.rustup",
+        "$HOME/.cargo/bin",
+        "/opt/go",
+    ]
+    assert updated.sandbox.extra_rw_paths == ["/base/rw", "/var/tmp/work"]
+    # Base config is never mutated by overrides.
+    assert base.sandbox.backend == "none"
+    assert base.sandbox.image == "base:img"
+    assert base.sandbox.extra_ro_paths == ["/base/ro", "~/.shared"]
+
+
+def test_sandbox_override_preserves_image_when_only_backend_changes() -> None:
+    """AC-1: image overrides alone do not switch backend; backend switch keeps image."""
+    from acp_factory.config import SandboxConfig
+
+    base = FactoryConfig(sandbox=SandboxConfig(backend="none", extra_ro_paths=["/a"]))
+
+    image_only = base.with_overrides(sandbox_image="localhost/dev:ubi10")
+    assert image_only.sandbox.backend == "none"
+    assert image_only.sandbox.image == "localhost/dev:ubi10"
+
+    podman = base.with_overrides(
+        sandbox_backend="podman", sandbox_image="localhost/dev:ubi10"
+    )
+    switched = podman.with_overrides(sandbox_backend="bwrap")
+    assert switched.sandbox.backend == "bwrap"
+    assert switched.sandbox.image == "localhost/dev:ubi10"
+
+    disabled = podman.with_overrides(sandbox_backend="none")
+    assert disabled.sandbox.backend == "none"
+
+    # No overrides preserves the sandbox untouched.
+    assert base.with_overrides().sandbox == base.sandbox
+
+
+def test_sandbox_override_applies_after_profile_resolution(
+    tmp_path: Path,
+) -> None:
+    """AC-1: CLI overrides win over --profile and append onto profile-resolved paths."""
+    workspace = tmp_path / "repo"
+    factory_dir = workspace / ".factory"
+    profiles_dir = factory_dir / "profiles"
+    profiles_dir.mkdir(parents=True)
+    (factory_dir / "config.toml").write_text(
+        """\
+version = "1"
+
+[sandbox]
+backend = "bwrap"
+extra_ro_paths = ["/base/ro"]
+extra_rw_paths = ["/base/rw"]
+""",
+        encoding="utf-8",
+    )
+    (profiles_dir / "podman.toml").write_text(
+        """\
+[sandbox]
+backend = "podman"
+image = "localhost/base:ubi10"
+extra_ro_paths = ["/profile/ro"]
+""",
+        encoding="utf-8",
+    )
+
+    resolved = FactoryConfig.discover(workspace, profile="podman")
+    assert resolved.sandbox.backend == "podman"
+    assert resolved.sandbox.extra_ro_paths == ["/profile/ro"]
+
+    updated = resolved.with_overrides(
+        sandbox_backend="none",
+        sandbox_ro_paths=["~/.rustup"],
+        sandbox_rw_paths=["/cli/rw"],
+    )
+    assert updated.sandbox.backend == "none"
+    assert updated.sandbox.image == "localhost/base:ubi10"
+    assert updated.sandbox.extra_ro_paths == ["/profile/ro", "~/.rustup"]
+    assert updated.sandbox.extra_rw_paths == ["/base/rw", "/cli/rw"]
+
+
+def test_sandbox_override_validation_rejects_invalid_values() -> None:
+    """AC-2: missing podman image, invalid backend, and blank values fail explicitly."""
+    from typing import cast
+
+    from acp_factory.config import SandboxBackend, SandboxConfig
+
+    base = FactoryConfig(sandbox=SandboxConfig(backend="none"))
+    with pytest.raises(ValueError, match=r"sandbox\.image"):
+        base.with_overrides(sandbox_backend="podman")
+
+    with pytest.raises(ValueError):
+        base.with_overrides(sandbox_backend=cast(SandboxBackend, "docker"))
+
+    blank_overrides: list[dict[str, Any]] = [
+        {"sandbox_image": ""},
+        {"sandbox_image": "   "},
+        {"sandbox_ro_paths": [""]},
+        {"sandbox_ro_paths": ["  "]},
+        {"sandbox_ro_paths": ["/ok", "   "]},
+        {"sandbox_rw_paths": [""]},
+        {"sandbox_rw_paths": ["\t\n"]},
+    ]
+    for kwargs in blank_overrides:
+        with pytest.raises(ValueError, match="empty"):
+            base.with_overrides(**kwargs)
+
+    # Switching off podman succeeds even without a fresh image flag.
+    podman = FactoryConfig(
+        sandbox=SandboxConfig(backend="podman", image="localhost/base:ubi10")
+    )
+    assert podman.with_overrides(sandbox_backend="none").sandbox.backend == "none"
+    assert podman.with_overrides(sandbox_backend="bwrap").sandbox.backend == "bwrap"
+
+
+def test_cli_sandbox_flags_help_and_forwarding(tmp_path: Path) -> None:
+    """AC-3: all agent-spawning commands expose and forward sandbox flags."""
+    from unittest.mock import AsyncMock, patch
+
+    from typer.testing import CliRunner
+
+    from acp_factory.cli import app
+    from acp_factory.runner.orchestrator import FactoryRunOutcome
+    from acp_factory.task import TaskContext
+
+    runner = CliRunner()
+
+    for command in ("run", "issue", "next", "review", "audit"):
+        help_res = runner.invoke(app, [command, "--help"])
+        assert help_res.exit_code == 0, help_res.output
+        plain_help = re.sub(r"\x1b\[[0-9;]*m", "", help_res.output)
+        for flag in ("--sandbox ", "--sandbox-image", "--sandbox-ro", "--sandbox-rw"):
+            assert flag in plain_help, (command, flag)
+
+    bad_res = runner.invoke(app, ["audit", "--sandbox", "docker"])
+    assert bad_res.exit_code != 0
+
+    outcome = FactoryRunOutcome(
+        succeeded=True,
+        exit_code=0,
+        attempts_used=1,
+        total_duration_seconds=0.0,
+    )
+    sandbox_kwargs = {
+        "sandbox_backend": "bwrap",
+        "sandbox_image": "localhost/dev:ubi10",
+        "sandbox_ro_paths": ["~/.rustup", "~/.cargo/bin"],
+        "sandbox_rw_paths": ["/var/tmp/work"],
+    }
+    sandbox_args = [
+        "--sandbox",
+        "bwrap",
+        "--sandbox-image",
+        "localhost/dev:ubi10",
+        "--sandbox-ro",
+        "~/.rustup",
+        "--sandbox-ro",
+        "~/.cargo/bin",
+        "--sandbox-rw",
+        "/var/tmp/work",
+    ]
+
+    # run
+    base_cfg = FactoryConfig(
+        task="task",
+        sandbox=__import__(
+            "acp_factory.config", fromlist=["SandboxConfig"]
+        ).SandboxConfig(backend="none", extra_ro_paths=["/base/ro"]),
+    )
+    with (
+        patch("acp_factory.config.FactoryConfig.discover", return_value=base_cfg),
+        patch("acp_factory.cli.run_factory", new_callable=AsyncMock) as mock_run,
+    ):
+        mock_run.return_value = outcome
+        res = runner.invoke(
+            app, ["run", "--offline", "--workspace", str(tmp_path), *sandbox_args]
+        )
+    assert res.exit_code == 0, res.output
+    called_cfg = mock_run.call_args.args[0]
+    assert called_cfg.sandbox.backend == "bwrap"
+    assert called_cfg.sandbox.image == "localhost/dev:ubi10"
+    assert called_cfg.sandbox.extra_ro_paths == [
+        "/base/ro",
+        "~/.rustup",
+        "~/.cargo/bin",
+    ]
+    assert called_cfg.sandbox.extra_rw_paths == ["/var/tmp/work"]
+
+    # issue
+    mock_issue = AsyncMock(return_value=outcome)
+    with patch("acp_factory.cli.run_issue_stage", new=mock_issue):
+        res = runner.invoke(
+            app, ["issue", "5", "--workspace", str(tmp_path), *sandbox_args]
+        )
+    assert res.exit_code == 0, res.output
+    issue_call = mock_issue.await_args
+    assert issue_call is not None
+    for key, value in sandbox_kwargs.items():
+        assert issue_call.kwargs[key] == value
+
+    # next (single-repo)
+    task = TaskContext(issue_number=11, title="Task", labels=["factory:spec"])
+    mock_next_issue = AsyncMock(return_value=outcome)
+    with (
+        patch(
+            "acp_factory.cli.list_actionable_issues",
+            new=AsyncMock(return_value=[task]),
+        ),
+        patch("acp_factory.cli.run_issue_stage", new=mock_next_issue),
+    ):
+        res = runner.invoke(app, ["next", "--workspace", str(tmp_path), *sandbox_args])
+    assert res.exit_code == 0, res.output
+    next_issue_call = mock_next_issue.await_args
+    assert next_issue_call is not None
+    for key, value in sandbox_kwargs.items():
+        assert next_issue_call.kwargs[key] == value
+
+    # next (fleet)
+    fleet_cfg = FactoryConfig.model_validate(
+        {"fleet": {"repositories": {"acme/repo": str(tmp_path)}}}
+    )
+    with (
+        patch("acp_factory.cli.FactoryConfig.discover", return_value=fleet_cfg),
+        patch(
+            "acp_factory.runner.loop.run_fleet_next", new_callable=AsyncMock
+        ) as mock_fleet,
+    ):
+        mock_fleet.return_value = []
+        res = runner.invoke(app, ["next", "--fleet", *sandbox_args])
+    assert res.exit_code == 0, res.output
+    fleet_base_cfg = mock_fleet.call_args.args[0]
+    assert fleet_base_cfg.sandbox.backend == "bwrap"
+    assert fleet_base_cfg.sandbox.image == "localhost/dev:ubi10"
+    assert fleet_base_cfg.sandbox.extra_ro_paths == ["~/.rustup", "~/.cargo/bin"]
+    assert fleet_base_cfg.sandbox.extra_rw_paths == ["/var/tmp/work"]
+
+    # review
+    mock_review = AsyncMock(return_value=outcome)
+    with patch("acp_factory.cli.run_branch_review", new=mock_review):
+        res = runner.invoke(
+            app, ["review", "--workspace", str(tmp_path), *sandbox_args]
+        )
+    assert res.exit_code == 0, res.output
+    review_call = mock_review.await_args
+    assert review_call is not None
+    for key, value in sandbox_kwargs.items():
+        assert review_call.kwargs[key] == value
+
+    # audit
+    from acp_factory.audit import AuditReport
+
+    ok_report = AuditReport(workspace=str(tmp_path))
+    with patch("acp_factory.cli.run_audit", return_value=ok_report) as mock_audit:
+        res = runner.invoke(
+            app,
+            ["audit", "--workspace", str(tmp_path), "--json", *sandbox_args],
+        )
+    assert res.exit_code == 0, res.output
+    for key, value in sandbox_kwargs.items():
+        assert mock_audit.call_args.kwargs[key] == value
+
+
+@pytest.mark.asyncio
+async def test_sandbox_override_issue_stage_applies_before_fetch(
+    tmp_path: Path,
+) -> None:
+    """AC-3: run_issue_stage applies sandbox overrides onto the discovered base cfg."""
+    from unittest.mock import AsyncMock, patch
+
+    from acp_factory.runner.loop import run_issue_stage
+    from acp_factory.runner.orchestrator import FactoryRunOutcome
+    from acp_factory.task import TaskContext
+
+    task = TaskContext(issue_number=7, title="Task", labels=["factory:spec"])
+    outcome = FactoryRunOutcome(
+        succeeded=True,
+        exit_code=0,
+        attempts_used=1,
+        total_duration_seconds=0.0,
+        last_response_text="## Behavior\nReturn 200 OK.\nSTATUS: SPEC_READY",
+    )
+    with (
+        patch("acp_factory.runner.loop.fetch_issue", new=AsyncMock(return_value=task)),
+        patch(
+            "acp_factory.runner.loop.run_factory",
+            new=AsyncMock(return_value=outcome),
+        ) as mock_run_factory,
+        patch("acp_factory.runner.loop.update_issue_factory_block", new=AsyncMock()),
+        patch("acp_factory.runner.loop.transition_issue_label", new=AsyncMock()),
+    ):
+        await run_issue_stage(
+            tmp_path,
+            7,
+            offline=True,
+            sandbox_backend="bwrap",
+            sandbox_image="localhost/dev:ubi10",
+            sandbox_ro_paths=["~/.rustup"],
+            sandbox_rw_paths=["/var/tmp/work"],
+        )
+
+    called_cfg = mock_run_factory.call_args.args[0]
+    assert called_cfg.sandbox.backend == "bwrap"
+    assert called_cfg.sandbox.image == "localhost/dev:ubi10"
+    assert called_cfg.sandbox.extra_ro_paths == ["~/.rustup"]
+    assert called_cfg.sandbox.extra_rw_paths == ["/var/tmp/work"]
+
+
+@pytest.mark.asyncio
+async def test_sandbox_override_branch_review_applies_before_factory(
+    tmp_path: Path,
+) -> None:
+    """AC-3: run_branch_review applies sandbox overrides onto the discovered base cfg."""
+    from unittest.mock import AsyncMock, patch
+
+    from acp_factory.config import SandboxConfig
+    from acp_factory.runner.loop import run_branch_review
+    from acp_factory.runner.orchestrator import FactoryRunOutcome
+
+    base_cfg = FactoryConfig(
+        task="base",
+        sandbox=SandboxConfig(backend="none", extra_ro_paths=["/base/ro"]),
+    )
+    outcome = FactoryRunOutcome(
+        succeeded=False,
+        exit_code=1,
+        attempts_used=0,
+        total_duration_seconds=0.0,
+    )
+    with (
+        patch(
+            "acp_factory.runner.loop.FactoryConfig.discover",
+            return_value=base_cfg,
+        ),
+        patch(
+            "acp_factory.runner.loop.run_factory",
+            new=AsyncMock(return_value=outcome),
+        ) as mock_run_factory,
+        patch(
+            "acp_factory.runner.integrity.get_head_sha",
+            new=AsyncMock(return_value="abc1234"),
+        ),
+        patch(
+            "acp_factory.runner.integrity.is_worktree_clean",
+            new=AsyncMock(return_value=True),
+        ),
+        patch(
+            "acp_factory.runner.worktree._run_git",
+            new=AsyncMock(return_value=(0, "subject", "")),
+        ),
+    ):
+        await run_branch_review(
+            tmp_path,
+            branch="feature",
+            description="fix",
+            offline=True,
+            sandbox_backend="bwrap",
+            sandbox_image="localhost/dev:ubi10",
+            sandbox_ro_paths=["~/.rustup"],
+            sandbox_rw_paths=["/var/tmp/work"],
+        )
+
+    called_cfg = mock_run_factory.call_args.args[0]
+    assert called_cfg.sandbox.backend == "bwrap"
+    assert called_cfg.sandbox.image == "localhost/dev:ubi10"
+    assert called_cfg.sandbox.extra_ro_paths == ["/base/ro", "~/.rustup"]
+    assert called_cfg.sandbox.extra_rw_paths == ["/var/tmp/work"]
+    # Discovered base config is never mutated in place.
+    assert base_cfg.sandbox.backend == "none"
+    assert base_cfg.sandbox.extra_ro_paths == ["/base/ro"]

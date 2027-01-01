@@ -1731,6 +1731,22 @@ def _apply_sandbox_profile(
     return SandboxConfig.model_validate(data)
 
 
+def _normalize_sandbox_cli_paths(
+    paths: list[str],
+    *,
+    field_name: str,
+    flag: str,
+) -> list[str]:
+    """Trim CLI mount paths, reject blank entries, and deduplicate in order."""
+    normalized: list[str] = []
+    for raw in paths:
+        stripped = raw.strip()
+        if not stripped:
+            raise ValueError(f"{field_name} ({flag}) entries must not be empty")
+        normalized.append(stripped)
+    return list(dict.fromkeys(normalized))
+
+
 BlockedByMode = Literal["auto", "required", "off"]
 
 
@@ -2800,6 +2816,10 @@ class FactoryConfig(BaseModel):
         keep_worktree: bool | None = None,
         dry_run: bool | None = None,
         branch_concurrency: int | None = None,
+        sandbox_backend: SandboxBackend | None = None,
+        sandbox_image: str | None = None,
+        sandbox_ro_paths: list[str] | None = None,
+        sandbox_rw_paths: list[str] | None = None,
     ) -> FactoryConfig:
         """Return a copy of the config with stage selection and CLI overrides applied."""
         updated = self.model_copy(deep=True)
@@ -2891,6 +2911,46 @@ class FactoryConfig(BaseModel):
             updated.dry_run = dry_run
         if branch_concurrency is not None:
             updated.branch_concurrency = branch_concurrency
+
+        sandbox_overridden = any(
+            value is not None
+            for value in (
+                sandbox_backend,
+                sandbox_image,
+                sandbox_ro_paths,
+                sandbox_rw_paths,
+            )
+        )
+        if sandbox_overridden:
+            sandbox_data = updated.sandbox.model_dump()
+            if sandbox_backend is not None:
+                sandbox_data["backend"] = sandbox_backend
+            if sandbox_image is not None:
+                trimmed_image = sandbox_image.strip()
+                if not trimmed_image:
+                    raise ValueError(
+                        "sandbox.image (--sandbox-image) must not be empty"
+                    )
+                sandbox_data["image"] = trimmed_image
+            if sandbox_ro_paths is not None:
+                ro_paths = _normalize_sandbox_cli_paths(
+                    sandbox_ro_paths,
+                    field_name="sandbox.extra_ro_paths",
+                    flag="--sandbox-ro",
+                )
+                sandbox_data["extra_ro_paths"] = list(
+                    dict.fromkeys([*sandbox_data["extra_ro_paths"], *ro_paths])
+                )
+            if sandbox_rw_paths is not None:
+                rw_paths = _normalize_sandbox_cli_paths(
+                    sandbox_rw_paths,
+                    field_name="sandbox.extra_rw_paths",
+                    flag="--sandbox-rw",
+                )
+                sandbox_data["extra_rw_paths"] = list(
+                    dict.fromkeys([*sandbox_data["extra_rw_paths"], *rw_paths])
+                )
+            updated.sandbox = SandboxConfig.model_validate(sandbox_data)
 
         _validate_branch_concurrency(updated)
         return updated

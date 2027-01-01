@@ -81,6 +81,26 @@ false` with `[guardrails] enabled = true`, no permission-bypass flags). Fleet ta
 repos skip user-global `default_profile` and user profile directories so personal
 machine profiles never leak into fleet runs.
 
+### CLI Sandbox Overrides (`run`, `issue`, `next`, `review`, `audit`)
+
+Agent-spawning commands accept one-off sandbox flags that overlay the resolved base
+config and `--profile` / `FACTORY_PROFILE` / `default_profile` settings. Precedence is
+CLI flags > profile overlay > `.factory/config.toml` > built-in defaults:
+
+- `--sandbox <none|bwrap|podman>`: override `sandbox.backend` for this run.
+- `--sandbox-image <image>`: override `sandbox.image` (trimmed); does not implicitly
+  change `sandbox.backend`. Selecting `--sandbox podman` without a non-blank image from
+  config, profile, or this flag exits non-zero.
+- `--sandbox-ro <path>` *(repeatable)*: append read-only host mount paths to
+  `sandbox.extra_ro_paths` without clobbering configured paths (order preserved,
+  exact duplicates removed; `~` and `$ENV_VAR` expanded at sandbox spawn time).
+- `--sandbox-rw <path>` *(repeatable)*: append read-write host mount paths to
+  `sandbox.extra_rw_paths`.
+
+Empty or whitespace-only `--sandbox-image`, `--sandbox-ro`, or `--sandbox-rw` values
+are rejected with an error. See [`docs/sandboxing.md`](sandboxing.md#one-off-cli-overrides-run-issue-next-review-audit)
+for examples and backend-specific guidance.
+
 ---
 
 ## 2. Top-Level Settings
