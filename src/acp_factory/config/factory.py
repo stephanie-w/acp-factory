@@ -3,15 +3,17 @@
 from __future__ import annotations
 
 import os
-import tomllib
 from pathlib import Path
 from typing import Any
 
-import yaml
 from pydantic import BaseModel, Field, PrivateAttr, field_validator, model_validator
 
 from ..resources import resolve_resource_dirs
 from .flows import BUILTIN_FLOWS, FlowConfig, _merge_flow_override
+from .inheritance import (
+    load_config_data_with_extends,
+    normalize_extends_entries,
+)
 from .models import (
     _BUILTIN_STAGE_CAPABILITIES,
     DEFAULT_CONFIG_FILES,
@@ -137,6 +139,14 @@ class FactoryConfig(BaseModel):
     """Top-level configuration for an acp-factory run."""
 
     version: str = Field(default="1")
+    extends: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Optional local base config file(s) inherited in order before this config. "
+            "Supports .yaml, .yml, and .toml offline (absolute/~, config-relative, "
+            "or resource_dirs-relative)."
+        ),
+    )
     resources_dir: str | None = Field(
         default=None,
         description=(
@@ -288,6 +298,13 @@ class FactoryConfig(BaseModel):
     )
 
     _config_dir: Path | None = PrivateAttr(default=None)
+    _config_chain: tuple[Path, ...] = PrivateAttr(default=())
+
+    @field_validator("extends", mode="before")
+    @classmethod
+    def _normalize_extends(cls, value: object) -> list[str]:
+        """Normalize and validate the top-level ``extends`` declaration."""
+        return normalize_extends_entries(value)
 
     @field_validator("base_branch", mode="before")
     @classmethod
@@ -306,6 +323,11 @@ class FactoryConfig(BaseModel):
     @property
     def config_dir(self) -> Path | None:
         return self._config_dir
+
+    @property
+    def config_chain(self) -> tuple[Path, ...]:
+        """Return the ordered resolved config inheritance chain, leaf last."""
+        return self._config_chain
 
     @property
     def resolved_resources_dir(self) -> Path | None:
@@ -503,6 +525,7 @@ class FactoryConfig(BaseModel):
         active_name = validate_profile_name(name)
         updated = self.model_copy(deep=True)
         updated._config_dir = self._config_dir
+        updated._config_chain = self._config_chain
 
         if profile.agent is not None:
             updated.agent = _apply_agent_profile(updated.agent, profile.agent)
@@ -555,6 +578,7 @@ class FactoryConfig(BaseModel):
         """
         updated = self.model_copy(deep=True)
         updated._config_dir = self._config_dir
+        updated._config_chain = self._config_chain
         if fleet_config_path is not None:
             updated.fleet = FleetConfig.from_file(fleet_config_path)
         elif self.fleet is None:
@@ -592,28 +616,12 @@ class FactoryConfig(BaseModel):
 
     @classmethod
     def from_file(cls, path: Path) -> FactoryConfig:
-        """Load configuration from a YAML or TOML file."""
-        resolved_path = path.resolve()
-        if not resolved_path.exists():
-            raise FileNotFoundError(f"Configuration file not found: {resolved_path}")
-
-        raw_text = resolved_path.read_text(encoding="utf-8")
-        suffix = resolved_path.suffix.lower()
-        if suffix == ".toml":
-            data = tomllib.loads(raw_text)
-        elif suffix in (".yaml", ".yml"):
-            data = yaml.safe_load(raw_text) or {}
-        else:
-            raise ValueError(
-                f"Unsupported config file extension '{suffix}'. Use .yaml, .yml, or .toml."
-            )
-
-        if not isinstance(data, dict):
-            raise ValueError(
-                f"Configuration file {resolved_path} must contain a mapping/object."
-            )
+        """Load configuration from a YAML or TOML file, resolving ``extends`` chains."""
+        resolved_path = path.expanduser().resolve()
+        data, chain = load_config_data_with_extends(resolved_path)
         cfg = cls.model_validate(data)
         cfg._config_dir = resolved_path.parent
+        cfg._config_chain = tuple(chain)
         return cfg
 
     @classmethod
@@ -689,6 +697,7 @@ class FactoryConfig(BaseModel):
         stage = self.stages[stage_name]
         resolved = self.model_copy(deep=True)
         resolved._config_dir = self._config_dir
+        resolved._config_chain = self._config_chain
         resolved.active_stage = stage_name
 
         worker = self.workers.get(stage.worker) if stage.worker is not None else None
@@ -855,6 +864,7 @@ class FactoryConfig(BaseModel):
         """
         base = self.model_copy(deep=True)
         base._config_dir = self._config_dir
+        base._config_chain = self._config_chain
         if task is not None:
             base.task = task
 
@@ -1076,6 +1086,7 @@ class FactoryConfig(BaseModel):
         """Return a copy of the config with stage selection and CLI overrides applied."""
         updated = self.model_copy(deep=True)
         updated._config_dir = self._config_dir
+        updated._config_chain = self._config_chain
 
         if task is not None:
             updated.task = task

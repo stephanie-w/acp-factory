@@ -2068,6 +2068,80 @@ async def test_run_audit_reports_user_global_config_path_when_no_repo_config(
     assert report.config_path == str(user_cfg.resolve())
 
 
+@pytest.mark.asyncio
+async def test_run_audit_reports_config_chain_for_extends(tmp_path: Path) -> None:
+    from io import StringIO
+
+    from rich.console import Console
+
+    base = tmp_path / "catalog" / "base.yaml"
+    base.parent.mkdir(parents=True)
+    base.write_text('agent:\n  name: "fake"\n', encoding="utf-8")
+    workspace = tmp_path / "repo"
+    (workspace / ".factory").mkdir(parents=True)
+    leaf = workspace / ".factory" / "config.yaml"
+    leaf.write_text(
+        "extends: ../../catalog/base.yaml\n",
+        encoding="utf-8",
+    )
+
+    captured: list[dict[str, Any]] = []
+    prompts: list[str] = []
+    fake = _fake_client_factory([], captured, prompts, do_handshake=True)
+    with patch("acp_factory.audit.FactoryACPClient", fake):
+        report = await run_audit(
+            workspace,
+            spawner=cast(Any, _FakeStageSpawner()),
+        )
+
+    expected_chain = [str(base.resolve()), str(leaf.resolve())]
+    assert report.config_chain == expected_chain
+    assert report.to_dict()["config_chain"] == expected_chain
+    assert report.to_dict()["config_path"] == str(leaf.resolve())
+
+    rendered = StringIO()
+    render_audit_report(
+        report,
+        out=Console(file=rendered, force_terminal=False, width=220),
+    )
+    output = rendered.getvalue()
+    assert "Config chain:" in output
+    assert f"{base.resolve()} -> {leaf.resolve()}" in output
+
+
+@pytest.mark.asyncio
+async def test_run_audit_single_config_omits_chain_header_but_serializes_chain(
+    tmp_path: Path,
+) -> None:
+    from io import StringIO
+
+    from rich.console import Console
+
+    workspace = tmp_path / "repo"
+    (workspace / ".factory").mkdir(parents=True)
+    leaf = workspace / ".factory" / "config.yaml"
+    leaf.write_text('agent:\n  name: "fake"\n', encoding="utf-8")
+
+    captured: list[dict[str, Any]] = []
+    prompts: list[str] = []
+    fake = _fake_client_factory([], captured, prompts, do_handshake=True)
+    with patch("acp_factory.audit.FactoryACPClient", fake):
+        report = await run_audit(
+            workspace,
+            spawner=cast(Any, _FakeStageSpawner()),
+        )
+
+    assert report.config_chain == [str(leaf.resolve())]
+    assert report.to_dict()["config_chain"] == [str(leaf.resolve())]
+
+    rendered = StringIO()
+    render_audit_report(
+        report,
+        out=Console(file=rendered, force_terminal=False, width=220),
+    )
+    assert "Config chain:" not in rendered.getvalue()
+
+
 # ---------------------------------------------------------------------------
 # Sandbox CLI overrides in audit
 # ---------------------------------------------------------------------------

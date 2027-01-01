@@ -103,6 +103,79 @@ Empty or whitespace-only `--sandbox-image`, `--sandbox-ro`, or `--sandbox-rw` va
 are rejected with an error. See [`docs/sandboxing.md`](sandboxing.md#one-off-cli-overrides-run-issue-next-review-audit)
 for examples and backend-specific guidance.
 
+### Composable Config Inheritance (`extends`)
+
+A repository config (`.yaml`, `.yml`, or `.toml`) can inherit shared base configs
+with an optional top-level `extends` field accepting a single path or an ordered
+list of paths. Formats can be mixed freely across parent and child files, and no
+runtime network fetches are performed.
+
+YAML example:
+
+```yaml
+# repo/.factory/config.yaml
+extends:
+  - factories/python-uv.yaml
+  - teams/backend.yml
+
+agent:
+  model: sonnet
+checks:
+  test:
+    command: uv run --frozen pytest -m 'not slow'
+```
+
+TOML example:
+
+```toml
+# repo/.factory/config.toml
+extends = ["factories/python-uv.toml"]
+
+[agent]
+model = "sonnet"
+
+[checks.test]
+command = "uv run --frozen pytest -m 'not slow'"
+```
+
+Each `extends` entry is resolved offline in deterministic order:
+
+1. An absolute or `~`-expanded path.
+2. Relative to the declaring config file's directory.
+3. Relative to configured resource directories: `resources_dir` / `resource_dirs`
+   declared by the config (and descendants on the load stack), then
+   `FACTORY_RESOURCES_DIRS` and `FACTORY_RESOURCES_DIR`.
+
+Remote URI schemes (`https://`, `git://`, `ssh://`, etc.) are rejected. Missing
+bases fail fast while listing the declaring config and every searched location.
+Inheritance is recursive and cycle-safe: circular `extends` chains raise an error
+including the cycle path, while diamond DAGs include each shared ancestor once in
+first-seen DFS post-order (`common -> left -> right -> child`).
+
+Bases are merged left-to-right, then the child config is applied on top and
+validated once. Map sections (`workers`, `sandboxes`, `stages`, `flows`, `checks`,
+`env`, `fleet.repositories`) merge by key with child values winning; setting a map
+entry to `null` removes it. Explicit clearing follows profile conventions: `""`
+clears nullable strings, `[]` clears lists, `{}` clears maps, and nested singleton
+tables (`agent`, `retry`, `budget`, `guardrails`, `sandbox`, `github`, `fleet`)
+merge field-by-field. Check aliases normalize before merging (`command` -> `cmd`),
+and switching a check between `cmd` and `prompt` drops the opposite key. A child's
+non-empty `resource_dirs` is prepended ahead of inherited entries (deduplicated),
+while `resource_dirs = []` clears them. Relative `persona`, `prompt`,
+`instructions`, `skills`, `resources_dir`, and `resource_dirs` paths declared in a
+base config resolve against that declaring file so provenance survives the merge.
+
+Run `acp-factory audit` (or `acp-factory audit --json`) to inspect the resolved
+inheritance chain:
+
+```bash
+acp-factory audit --json | jq '{config_path, config_chain}'
+```
+
+`AuditReport.to_dict()` always includes `"config_chain": [base, ..., leaf]`, and
+the terminal header displays `Config chain: base -> ... -> leaf` whenever
+inheritance is active (more than one file in the chain).
+
 ---
 
 ## 2. Top-Level Settings

@@ -225,6 +225,7 @@ class AuditReport:
 
     workspace: str
     config_path: str | None = None
+    config_chain: list[str] = field(default_factory=list)
     target_stage: str | None = None
     profile: str | None = None
     findings: list[AuditFinding] = field(default_factory=list)
@@ -251,6 +252,7 @@ class AuditReport:
         return {
             "workspace": self.workspace,
             "config_path": self.config_path,
+            "config_chain": list(self.config_chain),
             "target_stage": self.target_stage,
             "profile": self.profile,
             "has_failures": self.has_failures,
@@ -2354,6 +2356,7 @@ async def run_audit(
     report = AuditReport(
         workspace=str(resolved_workspace),
         config_path=discovered_config,
+        config_chain=[str(path) for path in cfg.config_chain],
         target_stage=target_stage,
         profile=cfg.active_profile,
     )
@@ -2598,6 +2601,10 @@ def render_audit_report(report: AuditReport, *, out: Console | None = None) -> N
     header_lines = [f"[bold]Workspace:[/bold] {report.workspace}"]
     if report.config_path:
         header_lines.append(f"[bold]Config:[/bold] {report.config_path}")
+    if len(report.config_chain) > 1:
+        header_lines.append(
+            f"[bold]Config chain:[/bold] {' -> '.join(report.config_chain)}"
+        )
     if report.profile:
         header_lines.append(f"[bold]Profile:[/bold] {report.profile}")
     if report.target_stage:
