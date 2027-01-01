@@ -75,7 +75,9 @@ Both `bwrap` and `podman` use the exact same Linux kernel namespaces; the differ
 
 1. **1:1 path mirroring (`-v "$WS:$WS"`, not `-v "$WS:/workspace"`)**: ACP exchanges absolute paths (`cwd`, `fs/read_text_file`, `$FACTORY_SKILLS_DIR`), so matching host paths avoids any path translation.
 2. **`--userns=keep-id --network=host`**: Preserves host file ownership during `build` and keeps WSL host proxies working.
-3. **`--env-file`**: Pass `build_workspace_env()` via a temporary env file so scrubbed variables (`HTTP_PROXY`, `FACTORY_SKILLS_DIR`, `UV_OFFLINE=1`) enter the container without exposing values in `ps aux`.
+3. **Ephemeral user-owned `$HOME` (`--tmpfs <dir>:U`)**: `acp-factory` mounts `$HOME` and unmounted intermediate bind-mount parents (e.g. `$HOME/.local`) as `--tmpfs <dir>:U` so agents creating XDG state/cache dirs (such as `opencode` creating `~/.local/state`) do not hit `EACCES` on `root:root` auto-created mount parents.
+4. **`--env-file`**: Pass `build_workspace_env()` via a temporary env file so scrubbed variables (`HTTP_PROXY`, `FACTORY_SKILLS_DIR`, `UV_OFFLINE=1`) enter the container without exposing values in `ps aux`.
+5. **One shared base image**: Because `acp-factory` auto-mounts host agent binaries (`~/.local/bin`, `~/.opencode/bin`, etc.) read-only, a single lean base image serves mixed-agent pipelines (`opencode`, `agy`, `kiro`, `copilot`) without baking agent binaries into separate per-agent images.
 
 ---
 
@@ -129,6 +131,61 @@ unshare --user --mount --map-root-user echo "userns works!"
   ```bash
   bwrap --ro-bind / / --dev /dev --proc /proc --unshare-pid -- echo "bwrap works!"
   ```
+
+### Step 3: Build a shared Podman base image (when using `backend = "podman"`)
+
+A single shared UBI 10 base image works across all host-mounted ACP agents (`opencode`, `agy`, `kiro`, `copilot`) because `acp-factory` automatically bind-mounts host agent binary directories and host `uv` Python toolchains (`~/.local/share/uv`, `UV_PYTHON_INSTALL_DIR`) read-only:
+
+```dockerfile
+FROM registry.access.redhat.com/ubi10/ubi:latest
+
+# Core dev tools + jq; nodejs is only required for Copilot CLI.
+# ripgrep / fd-find install automatically when present in subscribed AppStream/EPEL.
+RUN dnf install -y \
+    git jq tar gzip unzip ca-certificates which procps-ng nodejs \
+    && (dnf install -y ripgrep fd-find || true) \
+    && dnf clean all
+
+# Optional fallback uv binary (host ~/.local/bin and ~/.local/share/uv Python
+# installs are already bind-mounted read-only by acp-factory; do not run
+# `uv python install` as root into /root, which is inaccessible under --userns=keep-id).
+COPY --from=ghcr.io/astral-sh/uv:latest /uv /uvx /usr/local/bin/
+
+ENV UV_LINK_MODE=copy \
+    PATH="/usr/local/bin:$PATH"
+
+CMD ["/bin/bash"]
+```
+
+*(On Arch/Fedora/Debian workstations, you can swap the base image and package manager to match your host OS for glibc parity and native `ripgrep`/`fd` packages.)*
+
+Build with an empty build context (no repo files sent to the builder):
+
+```bash
+mkdir -p /tmp/empty-ctx
+podman build -f Containerfile.sandbox -t localhost/factory-sandbox:ubi10 /tmp/empty-ctx
+```
+
+Configure a profile (e.g. `~/.acp-factory/profiles/podman.toml`):
+
+```toml
+[sandbox]
+backend = "podman"
+image = "localhost/factory-sandbox:ubi10"
+
+[guardrails]
+enabled = false
+```
+
+Then verify each agent with a zero-token ACP handshake audit:
+
+```bash
+acp-factory audit --profile podman
+acp-factory audit --profile podman --agent opencode
+acp-factory audit --profile podman --agent agy
+acp-factory audit --profile podman --agent kiro
+acp-factory audit --profile podman --agent copilot
+```
 
 ---
 

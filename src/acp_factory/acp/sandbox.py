@@ -628,6 +628,50 @@ def _write_podman_env_file(env: Mapping[str, str]) -> Path:
     return path
 
 
+def _collect_podman_home_tmpfs_dirs(
+    home: Path,
+    mounted_paths: Sequence[Path],
+) -> list[Path]:
+    """Return ``home`` and intermediate parent dirs under ``home`` for writable tmpfs.
+
+    Under ``podman run --userns=keep-id``, intermediate directories automatically
+    created by the OCI runtime for nested bind mounts (e.g. ``$HOME/.local`` for
+    ``-v $HOME/.local/bin:...``) are owned by ``root:root`` (``0755``). Tools
+    creating sibling XDG dirs (such as ``opencode`` creating ``$HOME/.local/state``)
+    then fail with ``EACCES``.
+
+    Mounting ``home`` and each unmounted intermediate ancestor between ``home``
+    and bind mounts beneath ``home`` as ``--tmpfs <dir>:U`` restores writable
+    ephemeral ``$HOME`` semantics without colliding with any bind mount destination.
+    """
+    if home == Path("/"):
+        return []
+    tmp_roots = (Path("/tmp"), Path("/tmp").resolve())  # noqa: S108
+
+    def _is_covered(candidate: Path) -> bool:
+        return any(
+            candidate == mounted or candidate.is_relative_to(mounted)
+            for mounted in mounted_paths
+        )
+
+    parents: set[Path] = set()
+    if home not in tmp_roots and not _is_covered(home):
+        parents.add(home)
+
+    for mounted in mounted_paths:
+        try:
+            rel = mounted.relative_to(home)
+        except ValueError:
+            continue
+        current = home
+        for part in rel.parts[:-1]:
+            current = current / part
+            if current not in tmp_roots and not _is_covered(current):
+                parents.add(current)
+
+    return sorted(parents, key=lambda path: (len(path.parts), str(path)))
+
+
 def _wrap_podman(
     command: Sequence[str],
     config: SandboxConfig,
@@ -645,6 +689,18 @@ def _wrap_podman(
     merged_env = {**env, **extra_env}
     env_file_path = _write_podman_env_file(merged_env)
 
+    tls_mounts = [
+        Path(tls_dir) for tls_dir in _PODMAN_TLS_RO_DIRS if Path(tls_dir).exists()
+    ]
+    git_common_dir = (
+        ctx.git_common_dir.resolve()
+        if ctx.git_common_dir is not None and ctx.git_common_dir.exists()
+        else None
+    )
+    all_bind_mounts: list[Path] = [*tls_mounts, *ro_mounts, *rw_mounts, ws]
+    if git_common_dir is not None:
+        all_bind_mounts.append(git_common_dir)
+
     argv: list[str] = [
         config.podman_binary,
         "run",
@@ -654,13 +710,15 @@ def _wrap_podman(
         f"--network={config.network}",
         "--tmpfs",
         "/tmp",  # noqa: S108 - mount point inside container
-        "--env-file",
-        str(env_file_path),
     ]
 
-    for tls_dir in _PODMAN_TLS_RO_DIRS:
-        if Path(tls_dir).exists():
-            argv.extend(["-v", f"{tls_dir}:{tls_dir}:ro"])
+    for tmpfs_dir in _collect_podman_home_tmpfs_dirs(home, all_bind_mounts):
+        argv.extend(["--tmpfs", f"{tmpfs_dir}:U"])
+
+    argv.extend(["--env-file", str(env_file_path)])
+
+    for tls_dir in tls_mounts:
+        argv.extend(["-v", f"{tls_dir}:{tls_dir}:ro"])
 
     for path in ro_mounts:
         argv.extend(["-v", f"{path}:{path}:ro"])
@@ -668,9 +726,8 @@ def _wrap_podman(
         argv.extend(["-v", f"{path}:{path}:rw"])
 
     ws_mode = "ro" if ctx.read_only_workspace else "rw"
-    if ctx.git_common_dir is not None and ctx.git_common_dir.exists():
-        gdir = ctx.git_common_dir.resolve()
-        argv.extend(["-v", f"{gdir}:{gdir}:{ws_mode}"])
+    if git_common_dir is not None:
+        argv.extend(["-v", f"{git_common_dir}:{git_common_dir}:{ws_mode}"])
 
     argv.extend(["-v", f"{ws}:{ws}:{ws_mode}"])
 

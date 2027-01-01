@@ -1248,3 +1248,173 @@ def test_wrap_bwrap_mounts_symlinked_resolv_conf_target(
         ["copilot", "--acp"], SandboxConfig(backend="bwrap", network="host"), ctx
     )
     assert str(regular_resolv.resolve()) not in wrapped_regular.command
+
+
+def _extract_podman_tmpfs(cmd: list[str]) -> list[str]:
+    return [cmd[idx + 1] for idx, token in enumerate(cmd[:-1]) if token == "--tmpfs"]
+
+
+def test_wrap_podman_mounts_home_and_intermediate_parents_as_user_tmpfs(
+    tmp_path: Path,
+) -> None:
+    """Podman mounts $HOME and unmounted bind-mount parents as ``--tmpfs <dir>:U``."""
+    fake_home = tmp_path / "home"
+    ws = fake_home / "dev" / "repo"
+    git_common = fake_home / "repos" / "main" / ".git"
+    runs_dir = fake_home / "data" / "runs"
+    nested_res = ws / "src" / "resources"
+    local_bin = fake_home / ".local" / "bin"
+    uv_share = fake_home / ".local" / "share" / "uv"
+    uv_python_bin = uv_share / "python" / "cpython-3.14" / "bin"
+    opencode_bin = fake_home / ".opencode" / "bin"
+    opencode_share = fake_home / ".local" / "share" / "opencode"
+    for d in (
+        ws,
+        git_common,
+        runs_dir,
+        nested_res,
+        local_bin,
+        uv_python_bin,
+        opencode_bin,
+        opencode_share,
+        ws / ".venv" / "bin",
+    ):
+        d.mkdir(parents=True, exist_ok=True)
+    py_exe = uv_python_bin / "python"
+    py_exe.write_text("#!/bin/sh\n", encoding="utf-8")
+    py_exe.chmod(0o755)
+    (ws / ".venv" / "bin" / "python").symlink_to(py_exe)
+    oc_exe = opencode_bin / "opencode"
+    oc_exe.write_text("#!/bin/sh\n", encoding="utf-8")
+    oc_exe.chmod(0o755)
+
+    cfg = SandboxConfig(backend="podman", image="localhost/acp-dev:ubi10")
+    ctx = SandboxContext(
+        workspace=ws,
+        read_only_workspace=True,
+        git_common_dir=git_common,
+        resource_dirs=(nested_res,),
+        runs_dir=runs_dir,
+        allow_runs=True,
+        agent_name="opencode",
+        env={"PATH": f"{opencode_bin}{os.pathsep}/usr/bin"},
+        home_dir=fake_home,
+    )
+    wrapped = wrap_command(["opencode", "acp"], cfg, ctx)
+    try:
+        cmd = wrapped.command
+        tmpfs_indices = [idx for idx, token in enumerate(cmd) if token == "--tmpfs"]
+        bind_indices = [idx for idx, token in enumerate(cmd) if token == "-v"]
+        assert tmpfs_indices and bind_indices
+        assert max(tmpfs_indices) < min(bind_indices)
+
+        tmpfs_specs = _extract_podman_tmpfs(cmd)
+        home_r = fake_home.resolve()
+        expected_parents = [
+            f"{home_r}:U",
+            f"{home_r / '.local'}:U",
+            f"{home_r / '.opencode'}:U",
+            f"{home_r / 'data'}:U",
+            f"{home_r / 'dev'}:U",
+            f"{home_r / 'repos'}:U",
+            f"{home_r / '.local' / 'share'}:U",
+            f"{home_r / 'repos' / 'main'}:U",
+        ]
+        assert tmpfs_specs[0] == "/tmp"
+        assert tmpfs_specs[1:] == expected_parents
+        # Must NOT collide with bind mounts or paths inside bind mounts
+        assert f"{ws.resolve()}:U" not in tmpfs_specs
+        assert f"{(ws / 'src').resolve()}:U" not in tmpfs_specs
+        assert f"{git_common.resolve()}:U" not in tmpfs_specs
+        assert f"{runs_dir.resolve()}:U" not in tmpfs_specs
+        assert f"{uv_share.resolve()}:U" not in tmpfs_specs
+        assert f"{(uv_share / 'python').resolve()}:U" not in tmpfs_specs
+        assert f"{opencode_share.resolve()}:U" not in tmpfs_specs
+    finally:
+        for p in wrapped.cleanup_paths:
+            p.unlink(missing_ok=True)
+
+
+def test_wrap_podman_skips_home_tmpfs_when_covered_by_mount_or_tmp(
+    tmp_path: Path,
+) -> None:
+    """Podman omits ``--tmpfs <home>:U`` when ``home`` is /tmp or already bind-mounted."""
+    ws = tmp_path / "repo"
+    fake_home = tmp_path / "home"
+    for d in (ws, fake_home):
+        d.mkdir(parents=True, exist_ok=True)
+
+    # Case 1: home explicitly bind-mounted via extra_rw_paths -> no colliding tmpfs
+    cfg_covered = SandboxConfig(
+        backend="podman",
+        image="localhost/acp-dev:ubi10",
+        use_default_agent_paths=False,
+        extra_rw_paths=[str(fake_home)],
+    )
+    wrapped_covered = wrap_command(
+        ["true"],
+        cfg_covered,
+        SandboxContext(
+            workspace=ws,
+            read_only_workspace=True,
+            home_dir=fake_home,
+            env={},
+        ),
+    )
+    try:
+        assert _extract_podman_tmpfs(wrapped_covered.command) == ["/tmp"]
+    finally:
+        for p in wrapped_covered.cleanup_paths:
+            p.unlink(missing_ok=True)
+
+    # Case 2: home == /tmp -> skip duplicate /tmp:U, but still emit strict
+    # intermediate parent tmpfs dirs for nested mounts under /tmp
+    nested_tool_dir = tmp_path / "nested-home-tool" / "bin"
+    nested_tool_dir.mkdir(parents=True, exist_ok=True)
+    cfg_tmp_home = SandboxConfig(
+        backend="podman",
+        image="localhost/acp-dev:ubi10",
+        use_default_agent_paths=False,
+        extra_ro_paths=[str(nested_tool_dir)],
+    )
+    wrapped_tmp = wrap_command(
+        ["true"],
+        cfg_tmp_home,
+        SandboxContext(
+            workspace=ws,
+            read_only_workspace=True,
+            home_dir=Path("/tmp"),
+            env={},
+        ),
+    )
+    try:
+        tmpfs_specs = _extract_podman_tmpfs(wrapped_tmp.command)
+        assert tmpfs_specs[0] == "/tmp"
+        assert "/tmp:U" not in tmpfs_specs
+        assert f"{(tmp_path / 'nested-home-tool').resolve()}:U" in tmpfs_specs
+    finally:
+        for p in wrapped_tmp.cleanup_paths:
+            p.unlink(missing_ok=True)
+
+    # Case 3: home == / -> never emit tmpfs mounts under /
+    cfg_root_home = SandboxConfig(
+        backend="podman",
+        image="localhost/acp-dev:ubi10",
+        use_default_agent_paths=False,
+        extra_ro_paths=[str(nested_tool_dir)],
+    )
+    wrapped_root = wrap_command(
+        ["true"],
+        cfg_root_home,
+        SandboxContext(
+            workspace=ws,
+            read_only_workspace=True,
+            home_dir=Path("/"),
+            env={},
+        ),
+    )
+    try:
+        assert _extract_podman_tmpfs(wrapped_root.command) == ["/tmp"]
+    finally:
+        for p in wrapped_root.cleanup_paths:
+            p.unlink(missing_ok=True)
