@@ -686,3 +686,78 @@ persona = "agents/security.agent.md"
 skills = ["security-auditor"]
 prompt = "prompts/security.md"
 ```
+
+---
+
+## 8. Editor Schema Integration
+
+`acp-factory schema` exports JSON Schema Draft 2020-12 directly from the runtime
+`FactoryConfig` and `ProfileConfig` Pydantic models, including YAML/TOML input
+shorthands such as `extends`, `workers`, `sandboxes`, mapping-form `checks`, and
+`stages`. Export a schema once and reference it from your editor for autocomplete
+and static validation.
+
+```bash
+acp-factory schema                                              # FactoryConfig schema as YAML to stdout
+acp-factory schema --target profile                             # ProfileConfig schema as YAML to stdout
+acp-factory schema --format json -o schemas/config.json         # JSON schema written to file
+acp-factory schema --target profile --format json -o schemas/profile.json
+```
+
+Options:
+
+- `--target config|profile` (default: `config`): schema for `.factory/config.{yaml,yml,toml}`
+  and named factory manifests, or for `.factory/profiles/<name>.{yaml,yml,toml}` overlays.
+- `--format yaml|json` (default: `yaml`): YAML output for `yaml-language-server`, JSON output
+  for tools such as Taplo.
+- `--output`, `-o <path>`: write UTF-8 schema text to `<path>` instead of stdout (parent
+  directories are created automatically).
+
+### `yaml-language-server`
+
+Export a YAML schema and reference it at the top of a YAML config or profile:
+
+```yaml
+# yaml-language-server: $schema=../schemas/config.yaml
+version: "1"
+agent: copilot
+```
+
+```yaml
+# yaml-language-server: $schema=../schemas/profile.yaml
+agent:
+  model: gpt-5
+```
+
+A JSON schema file exported with `--format json` can be referenced the same way
+(`# yaml-language-server: $schema=../schemas/config.json`). Use the exported profile schema
+for files under `.factory/profiles/`.
+
+### Taplo (TOML)
+
+Taplo expects a JSON schema file. Export one and point TOML files at it with a
+`#:schema` directive or a `.taplo.toml` rule:
+
+```bash
+acp-factory schema --format json -o schemas/config.json
+acp-factory schema --target profile --format json -o schemas/profile.json
+```
+
+```toml
+#:schema schemas/config.json
+version = "1"
+
+[agent]
+name = "copilot"
+```
+
+```toml
+# .taplo.toml
+[[rule]]
+include = [".factory/config.toml", ".factory/factories/*.toml"]
+schema.uri = "schemas/config.json"
+
+[[rule]]
+include = [".factory/profiles/*.toml"]
+schema.uri = "schemas/profile.json"
+```
