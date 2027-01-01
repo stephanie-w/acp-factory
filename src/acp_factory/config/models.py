@@ -7,7 +7,6 @@ import os
 import re
 import shlex
 import sys
-import tomllib
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -38,18 +37,31 @@ DEFAULT_CONFIG_FILES = (
 )
 
 USER_CONFIG_FILES = (
+    Path("~/.acp-factory/config.yaml"),
+    Path("~/.acp-factory/config.yml"),
     Path("~/.acp-factory/config.toml"),
+    Path("~/.config/acp-factory/config.yaml"),
+    Path("~/.config/acp-factory/config.yml"),
     Path("~/.config/acp-factory/config.toml"),
 )
 
 USER_FLEET_FILES = (
+    Path("~/.acp-factory/fleet.yaml"),
+    Path("~/.acp-factory/fleet.yml"),
     Path("~/.acp-factory/fleet.toml"),
+    Path("~/.config/acp-factory/fleet.yaml"),
+    Path("~/.config/acp-factory/fleet.yml"),
     Path("~/.config/acp-factory/fleet.toml"),
 )
 
 USER_PROFILE_DIRS = (
     Path("~/.config/acp-factory/profiles"),
     Path("~/.acp-factory/profiles"),
+)
+
+USER_FACTORY_DIRS = (
+    Path("~/.config/acp-factory/factories"),
+    Path("~/.acp-factory/factories"),
 )
 
 
@@ -1095,27 +1107,16 @@ class FleetConfig(BaseModel):
 
     @classmethod
     def from_file(cls, path: Path) -> FleetConfig:
-        """Load a fleet configuration from a TOML file.
+        """Load a fleet configuration from a YAML or TOML file.
 
         Supports both an explicit ``[fleet]`` table and flat root-level keys
         (``repositories``, ``max_active_branches_per_repo``, ``max_review_rounds``)
         so operators do not have to remember which nesting style to use.
         """
-        resolved_path = path.expanduser().resolve()
-        if resolved_path.suffix.lower() != ".toml":
-            raise ValueError(
-                f"Unsupported fleet config extension '{resolved_path.suffix}'. Use .toml."
-            )
-        if not resolved_path.is_file():
-            raise FileNotFoundError(
-                f"Fleet configuration file not found: {resolved_path}"
-            )
+        from .registry import parse_mapping_file
 
-        data: Any = tomllib.loads(resolved_path.read_text(encoding="utf-8"))
-        if not isinstance(data, dict):
-            raise ValueError(
-                f"Fleet configuration file {resolved_path} must contain a mapping/object."
-            )
+        resolved_path = path.expanduser().resolve()
+        data = parse_mapping_file(resolved_path, kind="fleet config")
         fleet_data = data.get("fleet", data)
         if not isinstance(fleet_data, dict):
             raise ValueError(
@@ -1132,13 +1133,17 @@ def discover_fleet_config(fleet_config_path: Path | None = None) -> FleetConfig 
     Otherwise ``USER_FLEET_FILES`` is checked in order and the first existing file wins;
     ``None`` is returned when no operator-level fleet file is present.
     """
+    from .registry import find_unique_candidate
+
     if fleet_config_path is not None:
         return FleetConfig.from_file(fleet_config_path)
-    for candidate in _config_const("USER_FLEET_FILES", USER_FLEET_FILES):
-        expanded = candidate.expanduser()
-        if expanded.is_file():
-            return FleetConfig.from_file(expanded)
-    return None
+    discovered = find_unique_candidate(
+        list(_config_const("USER_FLEET_FILES", USER_FLEET_FILES)),
+        kind="fleet config",
+    )
+    if discovered is None:
+        return None
+    return FleetConfig.from_file(discovered)
 
 
 def _normalize_runs_dir(raw: str | Path, workspace: Path) -> Path:

@@ -163,6 +163,7 @@ async def run_issue_stage(
     flow_override: str | None = None,
     force: bool = False,
     config_file: Path | None = None,
+    factory: str | None = None,
     profile: str | None = None,
     dry_run: bool | None = None,
     display: FactoryDisplay | None = None,
@@ -195,7 +196,7 @@ async def run_issue_stage(
     ui = display or FactoryDisplay()
     resolved_workspace = workspace.resolve()
     base_cfg = base_config or FactoryConfig.discover(
-        resolved_workspace, config_file, profile=profile
+        resolved_workspace, config_file, profile=profile, factory=factory
     )
     if any(
         value is not None
@@ -491,6 +492,7 @@ async def run_branch_review(
     create_pr: bool = False,
     pr_title: str | None = None,
     config_file: Path | None = None,
+    factory: str | None = None,
     profile: str | None = None,
     dry_run: bool | None = None,
     display: FactoryDisplay | None = None,
@@ -510,7 +512,9 @@ async def run_branch_review(
     ui = display or FactoryDisplay()
     resolved_workspace = workspace.resolve()
     await ensure_workspace_git_sync(resolved_workspace, offline=offline, display=ui)
-    base_cfg = FactoryConfig.discover(resolved_workspace, config_file, profile=profile)
+    base_cfg = FactoryConfig.discover(
+        resolved_workspace, config_file, profile=profile, factory=factory
+    )
     if any(
         value is not None
         for value in (

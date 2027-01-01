@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import re
 import shlex
-import tomllib
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -27,6 +26,12 @@ from .models import (
     StageConfig,
     WorkerConfig,
     _config_const,
+)
+from .registry import (
+    CONFIG_EXTENSIONS,
+    find_stem_in_dir,
+    iter_unique_candidates,
+    parse_mapping_file,
 )
 
 if TYPE_CHECKING:
@@ -71,32 +76,37 @@ def find_profile_file(
     *,
     allow_user_defaults: bool = True,
 ) -> Path:
-    """Locate a named profile TOML file, checking repo-local before user-global paths."""
+    """Locate a named profile YAML/TOML file, repo-local before user-global."""
     profile_name = validate_profile_name(name)
-    candidates: list[Path] = [
-        workspace / ".factory" / "profiles" / f"{profile_name}.toml",
-        resolve_main_repo_root(workspace)
-        / ".factory"
-        / "profiles"
-        / f"{profile_name}.toml",
+    raw_dirs: list[Path] = [
+        workspace / ".factory" / "profiles",
+        resolve_main_repo_root(workspace) / ".factory" / "profiles",
     ]
     if allow_user_defaults:
-        for profile_dir in _config_const("USER_PROFILE_DIRS", USER_PROFILE_DIRS):
-            candidates.append(profile_dir.expanduser() / f"{profile_name}.toml")
+        raw_dirs.extend(
+            profile_dir.expanduser()
+            for profile_dir in _config_const("USER_PROFILE_DIRS", USER_PROFILE_DIRS)
+        )
 
-    searched: list[Path] = []
+    directories: list[Path] = []
     seen: set[Path] = set()
-    for candidate in candidates:
+    for directory in raw_dirs:
         try:
-            key = candidate.resolve()
+            key = directory.resolve()
         except OSError:
-            key = candidate.absolute()
+            key = directory.absolute()
         if key in seen:
             continue
         seen.add(key)
-        searched.append(candidate)
-        if candidate.is_file():
-            return candidate
+        directories.append(directory)
+
+    searched: list[Path] = []
+    for directory in directories:
+        for ext in CONFIG_EXTENSIONS:
+            searched.append(directory / f"{profile_name}{ext}")
+        found = find_stem_in_dir(directory, profile_name, kind="profile")
+        if found is not None:
+            return found
 
     searched_text = "\n".join(f"  - {path}" for path in searched)
     raise FileNotFoundError(
@@ -129,17 +139,12 @@ def resolve_profile_name(
 
 def _read_user_default_profile() -> object | None:
     """Return ``default_profile`` from the first user config that defines it."""
-    for user_path in _config_const("USER_CONFIG_FILES", USER_CONFIG_FILES):
-        candidate = user_path.expanduser()
-        if not candidate.is_file():
-            continue
-        try:
-            data = tomllib.loads(candidate.read_text(encoding="utf-8"))
-        except tomllib.TOMLDecodeError as exc:
-            raise ValueError(
-                f"Invalid TOML in configuration file {candidate}: {exc}"
-            ) from exc
-        if isinstance(data, dict) and "default_profile" in data:
+    for candidate in iter_unique_candidates(
+        list(_config_const("USER_CONFIG_FILES", USER_CONFIG_FILES)),
+        kind="configuration",
+    ):
+        data = parse_mapping_file(candidate, kind="configuration")
+        if "default_profile" in data:
             return data["default_profile"]
     return None
 
@@ -310,20 +315,9 @@ class ProfileConfig(BaseModel):
 
     @classmethod
     def from_file(cls, path: Path) -> ProfileConfig:
-        """Load and validate a profile TOML file, surfacing its path on errors."""
+        """Load and validate a profile YAML/TOML file, surfacing its path on errors."""
         resolved = path.expanduser().resolve()
-        if resolved.suffix.lower() != ".toml":
-            raise ValueError(
-                f"Unsupported profile file extension '{resolved.suffix}'. Use .toml."
-            )
-        if not resolved.is_file():
-            raise FileNotFoundError(f"Profile file not found: {resolved}")
-        try:
-            data = tomllib.loads(resolved.read_text(encoding="utf-8"))
-        except tomllib.TOMLDecodeError as exc:
-            raise ValueError(f"Invalid TOML in profile file {resolved}: {exc}") from exc
-        if not isinstance(data, dict):
-            raise ValueError(f"Profile file {resolved} must contain a TOML table.")
+        data = parse_mapping_file(resolved, kind="profile")
         try:
             profile = cls.model_validate(data)
         except ValidationError as exc:

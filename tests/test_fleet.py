@@ -970,9 +970,9 @@ def test_fleet_config_from_file_rejects_bad_inputs(tmp_path: Path) -> None:
     with pytest.raises(FileNotFoundError):
         FleetConfig.from_file(tmp_path / "missing.toml")
 
-    wrong_ext = tmp_path / "fleet.yaml"
-    wrong_ext.write_text("[repositories]\n", encoding="utf-8")
-    with pytest.raises(ValueError):
+    wrong_ext = tmp_path / "fleet.json"
+    wrong_ext.write_text("{}", encoding="utf-8")
+    with pytest.raises(ValueError, match="Unsupported fleet config file extension"):
         FleetConfig.from_file(wrong_ext)
 
     malformed = tmp_path / "malformed.toml"
@@ -1984,3 +1984,90 @@ def test_next_fleet_summary_reports_provider_deferred(tmp_path: Path) -> None:
     output = " ".join(result.output.split())
     assert "acme/a: deferred (quota_exhausted)" in output
     assert "Provider quota exhausted" in output
+
+
+# ---------------------------------------------------------------------------
+# YAML/TOML parity for fleet configs (issue #294)
+# ---------------------------------------------------------------------------
+
+
+def test_fleet_config_from_file_yaml_nested_and_flat(tmp_path: Path) -> None:
+    """AC-4: FleetConfig.from_file accepts YAML in both nested and flat shapes."""
+    from acp_factory.config import FleetConfig
+
+    nested = tmp_path / "fleet.yaml"
+    nested.write_text(
+        "fleet:\n"
+        "  max_active_branches_per_repo: 2\n"
+        "  max_review_rounds: 4\n"
+        "  repositories:\n"
+        "    acme/core: ~/DEV/core\n",
+        encoding="utf-8",
+    )
+    nested_cfg = FleetConfig.from_file(nested)
+    assert nested_cfg.repositories == {"acme/core": "~/DEV/core"}
+    assert nested_cfg.max_active_branches_per_repo == 2
+    assert nested_cfg.max_review_rounds == 4
+
+    flat = tmp_path / "fleet.yml"
+    flat.write_text(
+        "max_active_branches_per_repo: 3\nrepositories:\n  acme/api: ~/DEV/api\n",
+        encoding="utf-8",
+    )
+    flat_cfg = FleetConfig.from_file(flat)
+    assert flat_cfg.repositories == {"acme/api": "~/DEV/api"}
+    assert flat_cfg.max_active_branches_per_repo == 3
+
+    bad = tmp_path / "bad.yaml"
+    bad.write_text("max_active_branches_per_repo: [1\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="Invalid YAML"):
+        FleetConfig.from_file(bad)
+
+
+def test_discover_fleet_config_yaml_and_ambiguity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """AC-2/AC-4: YAML fleet discovery works and same-directory ambiguity fails fast."""
+    from acp_factory.config import discover_fleet_config
+
+    home = tmp_path / "home"
+    monkeypatch.setenv("HOME", str(home))
+    assert discover_fleet_config() is None
+
+    yaml_fleet = home / ".config" / "acp-factory" / "fleet.yaml"
+    yaml_fleet.parent.mkdir(parents=True)
+    yaml_fleet.write_text("repositories:\n  acme/yaml: ~/DEV/yaml\n", encoding="utf-8")
+    discovered = discover_fleet_config()
+    assert discovered is not None
+    assert discovered.repositories == {"acme/yaml": "~/DEV/yaml"}
+
+    primary_dir = home / ".acp-factory"
+    primary_dir.mkdir(parents=True)
+    (primary_dir / "fleet.yaml").write_text(
+        "repositories:\n  acme/primary: ~/DEV/primary\n", encoding="utf-8"
+    )
+    primary_cfg = discover_fleet_config()
+    assert primary_cfg is not None
+    assert primary_cfg.repositories == {"acme/primary": "~/DEV/primary"}
+
+    (primary_dir / "fleet.toml").write_text(
+        '[repositories]\n"acme/toml" = "~/DEV/toml"\n', encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match="Ambiguous") as excinfo:
+        discover_fleet_config()
+    assert "fleet.yaml" in str(excinfo.value)
+    assert "fleet.toml" in str(excinfo.value)
+
+
+def test_fleet_yaml_explicit_fleet_config(tmp_path: Path) -> None:
+    """AC-4: --fleet-config accepts a YAML path."""
+    from acp_factory.config import discover_fleet_config
+
+    explicit = tmp_path / "custom.yaml"
+    explicit.write_text(
+        "fleet:\n  repositories:\n    acme/explicit: /tmp/explicit\n",
+        encoding="utf-8",
+    )
+    fleet = discover_fleet_config(explicit)
+    assert fleet is not None
+    assert fleet.repositories == {"acme/explicit": "/tmp/explicit"}
