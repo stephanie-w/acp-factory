@@ -1824,6 +1824,40 @@ def _render_branched_stats(stats: dict[str, Any]) -> None:
         console.print(big_table)
 
 
+def _inspect_other_branches(
+    target: str | None,
+    *,
+    transcript_path: Path,
+    workspace: Path,
+    runs_dir: Path,
+) -> list[str]:
+    """Return sibling branch slugs when `inspect` implicitly defaulted to `prime`."""
+    try:
+        run_dir = resolve_run_dir(target, workspace=workspace, runs_dir=runs_dir)
+    except FileNotFoundError:
+        return []
+    if run_dir is None:
+        return []
+    prime_dir = run_dir / "prime"
+    try:
+        if not transcript_path.resolve().is_relative_to(prime_dir.resolve()):
+            return []
+    except OSError:
+        return []
+    return [slug for slug in discover_run_branches(run_dir) if slug != "prime"]
+
+
+def _print_transcript_header(transcript_path: Path, other_branches: list[str]) -> None:
+    """Print the resolved transcript path and an optional sibling-branch hint."""
+    console.print(f"[dim]Transcript:[/dim] {transcript_path}")
+    if other_branches:
+        branches_str = ", ".join(other_branches)
+        console.print(
+            f"[dim]Other branches: {branches_str} "
+            "(use --branch <slug> to inspect)[/dim]"
+        )
+
+
 @app.command("inspect")
 def inspect_cmd(
     target: Annotated[
@@ -1973,6 +2007,17 @@ def inspect_cmd(
         )
         return
 
+    other_branches = (
+        _inspect_other_branches(
+            target,
+            transcript_path=transcript_path,
+            workspace=resolved_workspace,
+            runs_dir=runs_dir,
+        )
+        if branch is None and not json_output and not raw_output
+        else []
+    )
+
     matched_calls = filter_tool_calls(tool_calls, kind=kind, failed=failed, grep=grep)
 
     if grep is not None and not (thoughts or calls or response):
@@ -2013,7 +2058,7 @@ def inspect_cmd(
             if not (thought_hits or matched_calls or response_hits):
                 console.print(f"[dim]No matches for /{grep}/.[/dim]")
             return
-        console.print(f"[dim]Transcript:[/dim] {transcript_path}")
+        _print_transcript_header(transcript_path, other_branches)
         if thought_hits:
             _print_panel_or_plain(
                 "\n".join(f"{ln}: {txt}" for ln, txt in thought_hits),
@@ -2061,7 +2106,7 @@ def inspect_cmd(
         )
         return
 
-    console.print(f"[dim]Transcript:[/dim] {transcript_path}")
+    _print_transcript_header(transcript_path, other_branches)
 
     if thoughts:
         _print_panel_or_plain(

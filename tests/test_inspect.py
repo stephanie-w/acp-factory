@@ -1122,6 +1122,65 @@ def test_cli_inspect_branched_run(tmp_path: Path) -> None:
     )
     assert res_default.exit_code == 0, res_default.output
     assert "Prime setup" in res_default.stdout
+    assert "Other branches: security-auditor, code-reviewer" in res_default.stdout
+    assert "--branch <slug>" in res_default.stdout
+
+    res_grep_default = runner.invoke(
+        app,
+        ["inspect", run_dir.name, "--workspace", str(tmp_path), "--grep", "nomatch"],
+    )
+    assert res_grep_default.exit_code == 0, res_grep_default.output
+    assert "Other branches: security-auditor, code-reviewer" in res_grep_default.stdout
+    assert "No matches for /nomatch/." in res_grep_default.stdout
+
+    res_prime_explicit = runner.invoke(
+        app,
+        [
+            "inspect",
+            run_dir.name,
+            "--workspace",
+            str(tmp_path),
+            "--branch",
+            "prime",
+        ],
+    )
+    assert res_prime_explicit.exit_code == 0, res_prime_explicit.output
+    assert "Other branches:" not in res_prime_explicit.stdout
+
+    res_default_raw = runner.invoke(
+        app,
+        [
+            "inspect",
+            run_dir.name,
+            "--workspace",
+            str(tmp_path),
+            "--response",
+            "--raw",
+        ],
+    )
+    assert res_default_raw.exit_code == 0, res_default_raw.output
+    assert res_default_raw.stdout == "prime response\n"
+
+    res_default_json = runner.invoke(
+        app,
+        [
+            "inspect",
+            run_dir.name,
+            "--workspace",
+            str(tmp_path),
+            "--json",
+        ],
+    )
+    assert res_default_json.exit_code == 0, res_default_json.output
+    assert "Other branches:" not in res_default_json.stdout
+    json.loads(res_default_json.stdout)
+
+    res_prime_dir = runner.invoke(
+        app,
+        ["inspect", str(run_dir / "prime"), "--workspace", str(tmp_path)],
+    )
+    assert res_prime_dir.exit_code == 0, res_prime_dir.output
+    assert "Other branches:" not in res_prime_dir.stdout
 
     res_calls = runner.invoke(
         app,
