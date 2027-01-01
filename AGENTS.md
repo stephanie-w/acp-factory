@@ -124,7 +124,8 @@ Before signaling completion, verify:
 - `config/`: Modular configuration package. `flows.py` owns `TransitionConfig`, `FlowConfig`, and built-in flow presets (`pr`, `refactor`); `models.py` owns core Pydantic models (`AgentConfig`, `StageConfig`, `CheckConfig`, `SandboxConfig`, `FleetConfig`, etc.), path constants, and pure resolvers (`resolve_runs_dir`, `validate_base_branch`, `discover_fleet_config`); `profiles.py` owns named profile discovery, validation, and overlay rules; `factory.py` owns `FactoryConfig` discovery/stage resolution/CLI overrides; `__init__.py` re-exports the full `acp_factory.config` facade.
 - `env.py`: Workspace subprocess environment isolation (`build_workspace_env`), sensitive-env detection, bot identity, ripgrep config, and read-only `gh` shim.
 - `repo.py`: Stdlib-only repository-root detection (`resolve_main_repo_root`) with `.git` fast path, `git rev-parse` common-dir resolution, and linked-worktree `gitdir:` fallback.
-- `acp/client.py`: `FactoryACPClient` wrapping `acpterm.acp_agent.ACPAgent`, `resolve_persona_text`, and `resolve_skill_paths`.
+- `acp/client.py`: `FactoryACPClient` wrapping `acpterm.acp_agent.ACPAgent` (Turn-1 prompt decoration, instruction/skill inlining, and permission/sandbox wiring).
+- `resources/resolver.py`: Host-side resource resolution (`resolve_resource_dirs`, `resolve_persona_text`, `resolve_skill_paths`, `resolve_instruction_paths`, `resolve_resources`, `get_bundled_resources_dir`).
 - `acp/spawn.py`: Process-spawn adapter sealing `acpterm` command resolution, workspace env, and stdio transport spawn.
 - `acp/events.py`: `TurnEventTracker` and Markdown transcript recorder.
 - `runner/orchestrator.py`: Top-level `run_factory` execution loop and `FactoryRunOutcome`.
