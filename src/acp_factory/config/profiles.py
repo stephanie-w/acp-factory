@@ -30,7 +30,7 @@ from .models import (
 from .registry import (
     CONFIG_EXTENSIONS,
     find_stem_in_dir,
-    find_unique_candidate,
+    iter_unique_candidates,
     parse_mapping_file,
 )
 
@@ -139,14 +139,14 @@ def resolve_profile_name(
 
 def _read_user_default_profile() -> object | None:
     """Return ``default_profile`` from the first user config that defines it."""
-    candidate = find_unique_candidate(
+    for candidate in iter_unique_candidates(
         list(_config_const("USER_CONFIG_FILES", USER_CONFIG_FILES)),
         kind="configuration",
-    )
-    if candidate is None:
-        return None
-    data = parse_mapping_file(candidate, kind="configuration")
-    return data.get("default_profile")
+    ):
+        data = parse_mapping_file(candidate, kind="configuration")
+        if "default_profile" in data:
+            return data["default_profile"]
+    return None
 
 
 class AgentProfileConfig(BaseModel):

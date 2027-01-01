@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 import tomllib
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -13,16 +13,53 @@ import yaml
 from ..repo import resolve_main_repo_root
 
 CONFIG_EXTENSIONS: tuple[str, ...] = (".yaml", ".yml", ".toml")
+MAX_CONFIG_FILE_BYTES = 1_048_576
+MAX_YAML_ALIASES = 20
+MAX_YAML_DEPTH = 64
 
 _FACTORY_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 
 
-def parse_mapping_file(path: Path, *, kind: str = "configuration") -> dict[str, Any]:
+class _BoundedSafeLoader(yaml.SafeLoader):
+    """SafeLoader with limits on YAML alias expansion and nesting depth."""
+
+    def __init__(self, stream: str) -> None:
+        super().__init__(stream)
+        self._alias_count = 0
+        self._depth = 0
+
+    def compose_node(self, parent: yaml.Node | None, index: int | None) -> yaml.Node:
+        if self.check_event(yaml.AliasEvent):
+            self._alias_count += 1
+            if self._alias_count > MAX_YAML_ALIASES:
+                mark = self.peek_event().start_mark
+                raise yaml.YAMLError(
+                    f"YAML alias limit ({MAX_YAML_ALIASES}) exceeded at "
+                    f"line {mark.line + 1}"
+                )
+        self._depth += 1
+        if self._depth > MAX_YAML_DEPTH:
+            raise yaml.YAMLError(
+                f"YAML nesting depth limit ({MAX_YAML_DEPTH}) exceeded"
+            )
+        try:
+            return super().compose_node(parent, index)
+        finally:
+            self._depth -= 1
+
+
+def parse_mapping_file(
+    path: Path,
+    *,
+    kind: str = "configuration",
+    max_size: int | None = None,
+) -> dict[str, Any]:
     """Parse a YAML or TOML file, validating its extension and mapping root.
 
     Args:
         path: Path to a ``.yaml``, ``.yml``, or ``.toml`` file.
         kind: Human-readable file kind used in error diagnostics.
+        max_size: Optional byte-size limit; defaults to ``MAX_CONFIG_FILE_BYTES``.
 
     Returns:
         The parsed top-level mapping.
@@ -42,6 +79,16 @@ def parse_mapping_file(path: Path, *, kind: str = "configuration") -> dict[str, 
     if not resolved.is_file():
         raise FileNotFoundError(f"{kind.capitalize()} file not found: {resolved}")
 
+    limit = MAX_CONFIG_FILE_BYTES if max_size is None else max_size
+    if limit < 1:
+        raise ValueError("max_size must be a positive integer")
+    size = resolved.stat().st_size
+    if size > limit:
+        raise ValueError(
+            f"{kind.capitalize()} file {resolved} is too large "
+            f"({size} bytes; limit is {limit} bytes)."
+        )
+
     raw_text = resolved.read_text(encoding="utf-8")
     data: Any
     if suffix == ".toml":
@@ -50,10 +97,15 @@ def parse_mapping_file(path: Path, *, kind: str = "configuration") -> dict[str, 
         except tomllib.TOMLDecodeError as exc:
             raise ValueError(f"Invalid TOML in {kind} file {resolved}: {exc}") from exc
     else:
+        loader: _BoundedSafeLoader | None = None
         try:
-            data = yaml.safe_load(raw_text) or {}
+            loader = _BoundedSafeLoader(raw_text)
+            data = loader.get_single_data() or {}
         except yaml.YAMLError as exc:
             raise ValueError(f"Invalid YAML in {kind} file {resolved}: {exc}") from exc
+        finally:
+            if loader is not None:
+                loader.dispose()
 
     if not isinstance(data, dict):
         raise ValueError(
@@ -83,8 +135,8 @@ def find_stem_in_dir(directory: Path, stem: str, *, kind: str) -> Path | None:
     return matches[0] if matches else None
 
 
-def find_unique_candidate(candidates: Sequence[Path], *, kind: str) -> Path | None:
-    """Return the first existing candidate, guarding same-directory stem ambiguity.
+def iter_unique_candidates(candidates: Sequence[Path], *, kind: str) -> Iterator[Path]:
+    """Yield existing candidates in order, guarding same-directory stem ambiguity.
 
     Candidates are grouped by ``(parent, stem)`` in first-seen order. If a group
     contains multiple existing files (for example both ``config.yaml`` and
@@ -110,8 +162,17 @@ def find_unique_candidate(candidates: Sequence[Path], *, kind: str) -> Path | No
                 f"{key[0]}:\n{paths}\nKeep only one extension (.yaml, .yml, or .toml)."
             )
         if existing:
-            return existing[0]
-    return None
+            yield existing[0]
+
+
+def find_unique_candidate(candidates: Sequence[Path], *, kind: str) -> Path | None:
+    """Return the first existing candidate, guarding same-directory stem ambiguity.
+
+    Candidates are grouped by ``(parent, stem)`` in first-seen order. If a group
+    contains multiple existing files (for example both ``config.yaml`` and
+    ``config.toml``), a ``ValueError`` is raised instead of silently picking one.
+    """
+    return next(iter_unique_candidates(candidates, kind=kind), None)
 
 
 def validate_factory_name(value: object) -> str:

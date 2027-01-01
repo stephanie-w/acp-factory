@@ -5144,3 +5144,71 @@ def test_cli_factory_flags_accepted_and_audit_mutual_exclusion(
     )
     assert res_bad.exit_code != 0
     assert "Cannot specify both --config and --factory" in res_bad.output
+
+
+def test_user_default_profile_scans_past_config_lacking_key(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """User default_profile resolution continues past configs without the key."""
+    import acp_factory.config as config_module
+    from acp_factory.config import _read_user_default_profile
+
+    monkeypatch.delenv("FACTORY_PROFILE", raising=False)
+    high_dir = tmp_path / "high"
+    low_dir = tmp_path / "low"
+    high_dir.mkdir()
+    low_dir.mkdir()
+    high = high_dir / "config.yaml"
+    low = low_dir / "config.toml"
+    high.write_text('task: "high"\n', encoding="utf-8")
+    low.write_text('default_profile = "fallback"\n', encoding="utf-8")
+    monkeypatch.setattr(config_module, "USER_CONFIG_FILES", (high, low))
+
+    assert _read_user_default_profile() == "fallback"
+
+    workspace = tmp_path / "workspace"
+    profiles = workspace / ".factory" / "profiles"
+    profiles.mkdir(parents=True)
+    (profiles / "fallback.yaml").write_text(
+        "agent:\n  model: fallback-model\n", encoding="utf-8"
+    )
+    cfg = FactoryConfig.discover(workspace)
+    assert cfg.active_profile == "fallback"
+    assert cfg.agent.model == "fallback-model"
+
+    high.write_text('default_profile: "primary"\ntask: "high"\n', encoding="utf-8")
+    assert _read_user_default_profile() == "primary"
+
+    high.write_text('task: "high"\n', encoding="utf-8")
+    (low_dir / "config.yaml").write_text('default_profile: "ambig"\n', encoding="utf-8")
+    monkeypatch.setattr(
+        config_module, "USER_CONFIG_FILES", (high, low, low_dir / "config.yaml")
+    )
+    with pytest.raises(ValueError, match="Ambiguous") as excinfo:
+        _read_user_default_profile()
+    assert "config.yaml" in str(excinfo.value)
+    assert "config.toml" in str(excinfo.value)
+
+
+def test_parse_mapping_file_rejects_oversized_and_alias_bomb(tmp_path: Path) -> None:
+    """Config parsing bounds file size and YAML alias expansion."""
+    from acp_factory.config.registry import parse_mapping_file
+
+    big = tmp_path / "big.yaml"
+    big.write_text("key: value\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="too large"):
+        parse_mapping_file(big, max_size=4)
+    with pytest.raises(ValueError, match="positive"):
+        parse_mapping_file(big, max_size=0)
+
+    bomb = tmp_path / "bomb.yaml"
+    aliases = ",".join(["*a"] * 25)
+    bomb.write_text(f"base: &a [1]\nrefs: [{aliases}]\n", encoding="utf-8")
+    with pytest.raises(ValueError, match=r"Invalid YAML.*alias limit"):
+        parse_mapping_file(bomb)
+
+    deep = tmp_path / "deep.yaml"
+    depth = 70
+    deep.write_text("[" * depth + "1" + "]" * depth + "\n", encoding="utf-8")
+    with pytest.raises(ValueError, match=r"Invalid YAML.*nesting depth"):
+        parse_mapping_file(deep)
