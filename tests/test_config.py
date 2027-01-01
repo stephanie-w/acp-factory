@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 import subprocess
 import sys
@@ -763,7 +764,7 @@ def test_malformed_user_config_raises(
     acp_dir.mkdir(parents=True)
     (acp_dir / "config.toml").write_text("[unclosed\n", encoding="utf-8")
 
-    with pytest.raises(tomllib.TOMLDecodeError):
+    with pytest.raises(ValueError, match="Invalid TOML"):
         FactoryConfig.discover(workspace)
 
 
@@ -4873,3 +4874,273 @@ def test_branch_worker_resolution_and_concurrency() -> None:
         },
     )
     assert read_only_ok.resolve_stage("review").branch_concurrency == 2
+
+
+# ---------------------------------------------------------------------------
+# Named factory manifests and YAML/TOML parity (issue #294)
+# ---------------------------------------------------------------------------
+
+
+def test_factory_name_validation_accepts_and_rejects() -> None:
+    """AC-1: factory names follow safe-filename rules like profile names."""
+    from acp_factory.config import validate_factory_name
+
+    assert validate_factory_name("  python-apps  ") == "python-apps"
+    for name in ("", "   ", "..", "a..b", "a/b", "a\\b", "has space", "nul\x00"):
+        with pytest.raises(ValueError, match="factory name"):
+            validate_factory_name(name)
+    with pytest.raises(ValueError, match="factory name"):
+        validate_factory_name(123)  # type: ignore[arg-type]
+
+
+def test_find_factory_file_precedence_and_missing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """AC-1: workspace -> main root -> user dirs, respecting allow_user_defaults."""
+    import acp_factory.config as config_module
+    from acp_factory.config import find_factory_file
+
+    home = tmp_path / "home"
+    monkeypatch.setenv("HOME", str(home))
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    xdg_dir = tmp_path / "xdg-factories"
+    legacy_dir = tmp_path / "legacy-factories"
+    xdg_dir.mkdir()
+    legacy_dir.mkdir()
+    monkeypatch.setattr(config_module, "USER_FACTORY_DIRS", (xdg_dir, legacy_dir))
+
+    legacy_file = legacy_dir / "demo.yaml"
+    legacy_file.write_text("task: legacy\n", encoding="utf-8")
+    assert find_factory_file("demo", workspace) == legacy_file
+    with pytest.raises(FileNotFoundError):
+        find_factory_file("demo", workspace, allow_user_defaults=False)
+
+    xdg_file = xdg_dir / "demo.yml"
+    xdg_file.write_text("task: xdg\n", encoding="utf-8")
+    assert find_factory_file("demo", workspace) == xdg_file
+
+    repo_file = workspace / ".factory" / "factories" / "demo.toml"
+    repo_file.parent.mkdir(parents=True)
+    repo_file.write_text('task = "repo"\n', encoding="utf-8")
+    assert find_factory_file("demo", workspace) == repo_file
+    assert find_factory_file("demo", workspace, allow_user_defaults=False) == repo_file
+
+    with pytest.raises(ValueError, match="factory name"):
+        find_factory_file("../escape", workspace)
+
+
+def test_factory_and_profile_same_directory_ambiguity_raises(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """AC-2: duplicate extensions for one stem in the same directory fail fast."""
+    import acp_factory.config as config_module
+    from acp_factory.config import find_factory_file
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    workspace = tmp_path / "workspace"
+    factories = workspace / ".factory" / "factories"
+    factories.mkdir(parents=True)
+    (factories / "demo.yaml").write_text("task: yaml\n", encoding="utf-8")
+    (factories / "demo.toml").write_text('task = "toml"\n', encoding="utf-8")
+    with pytest.raises(ValueError, match="Ambiguous") as excinfo:
+        find_factory_file("demo", workspace)
+    assert "demo.yaml" in str(excinfo.value)
+    assert "demo.toml" in str(excinfo.value)
+
+    profiles = workspace / ".factory" / "profiles"
+    profiles.mkdir(parents=True)
+    (profiles / "fast.yaml").write_text("agent:\n  model: a\n", encoding="utf-8")
+    (profiles / "fast.toml").write_text('[agent]\nmodel = "b"\n', encoding="utf-8")
+    with pytest.raises(ValueError, match="Ambiguous"):
+        find_profile_file("fast", workspace)
+
+    user_dir = tmp_path / "home" / ".acp-factory"
+    user_dir.mkdir(parents=True)
+    (user_dir / "config.yaml").write_text("version: '1'\n", encoding="utf-8")
+    (user_dir / "config.toml").write_text('version = "1"\n', encoding="utf-8")
+    monkeypatch.setattr(
+        config_module,
+        "USER_CONFIG_FILES",
+        (user_dir / "config.yaml", user_dir / "config.toml"),
+    )
+    with pytest.raises(ValueError, match="Ambiguous"):
+        FactoryConfig.discover(workspace)
+
+
+def test_factory_different_directory_same_stem_precedence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """AC-2: same stem in different directories resolves by precedence."""
+    import acp_factory.config as config_module
+    from acp_factory.config import find_factory_file
+
+    workspace = tmp_path / "workspace"
+    factories = workspace / ".factory" / "factories"
+    factories.mkdir(parents=True)
+    repo_file = factories / "shared.toml"
+    repo_file.write_text('task = "repo"\n', encoding="utf-8")
+    user_dir = tmp_path / "user-factories"
+    user_dir.mkdir()
+    (user_dir / "shared.yaml").write_text("task: user\n", encoding="utf-8")
+    monkeypatch.setattr(config_module, "USER_FACTORY_DIRS", (user_dir,))
+
+    assert find_factory_file("shared", workspace) == repo_file
+
+
+def test_discover_named_factory_extends_fleet_and_profile(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """AC-3: named factories preserve extends/fleet and overlay profiles orthogonally."""
+    monkeypatch.delenv("FACTORY_NAME", raising=False)
+    monkeypatch.delenv("FACTORY_PROFILE", raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    workspace = tmp_path / "workspace"
+    (workspace / ".factory" / "factories").mkdir(parents=True)
+    (workspace / ".factory" / "profiles").mkdir(parents=True)
+    manifest = workspace / ".factory" / "factories" / "python-apps.yaml"
+    manifest.write_text(
+        "extends:\n  - base.yaml\nfleet:\n  repositories:\n    owner/repo: .\n",
+        encoding="utf-8",
+    )
+    (manifest.parent / "base.yaml").write_text(
+        "agent:\n  name: base-agent\n  model: base-model\n"
+        "fleet:\n  max_active_branches_per_repo: 1\n",
+        encoding="utf-8",
+    )
+    (workspace / ".factory" / "profiles" / "work.yaml").write_text(
+        "agent:\n  model: profile-model\n", encoding="utf-8"
+    )
+
+    cfg = FactoryConfig.discover(workspace, factory="python-apps", profile="work")
+    assert cfg.active_factory == "python-apps"
+    assert cfg.active_profile == "work"
+    assert cfg.agent.name == "base-agent"
+    assert cfg.agent.model == "profile-model"
+    assert cfg.fleet is not None
+    assert cfg.fleet.repositories == {"owner/repo": "."}
+    assert cfg.fleet.max_active_branches_per_repo == 1
+
+    monkeypatch.setenv("FACTORY_NAME", "python-apps")
+    cfg_env = FactoryConfig.discover(workspace)
+    assert cfg_env.active_factory == "python-apps"
+    assert cfg_env.agent.model == "base-model"
+
+    with pytest.raises(ValueError, match="Cannot specify both --config and --factory"):
+        FactoryConfig.discover(workspace, manifest, factory="python-apps")
+
+
+def test_discover_factory_explicit_config_and_allow_user_defaults(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """AC-3: --config beats ambient FACTORY_NAME; allow_user_defaults=False ignores env."""
+    import acp_factory.config as config_module
+
+    monkeypatch.delenv("FACTORY_PROFILE", raising=False)
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    explicit = tmp_path / "explicit.toml"
+    explicit.write_text('task = "explicit"\n', encoding="utf-8")
+    user_dir = tmp_path / "user-factories"
+    user_dir.mkdir()
+    (user_dir / "env-factory.yaml").write_text("task: env\n", encoding="utf-8")
+    monkeypatch.setattr(config_module, "USER_FACTORY_DIRS", (user_dir,))
+    monkeypatch.setenv("FACTORY_NAME", "env-factory")
+
+    cfg = FactoryConfig.discover(workspace, explicit)
+    assert cfg.task == "explicit"
+    assert cfg.active_factory is None
+
+    cfg_env = FactoryConfig.discover(workspace)
+    assert cfg_env.task == "env"
+    assert cfg_env.active_factory == "env-factory"
+
+    cfg_isolated = FactoryConfig.discover(workspace, allow_user_defaults=False)
+    assert cfg_isolated.active_factory is None
+    assert cfg_isolated.task == ""
+
+
+def test_yaml_profile_and_user_config_parity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """AC-4: YAML and TOML work interchangeably for profiles and user config."""
+    import acp_factory.config as config_module
+
+    monkeypatch.delenv("FACTORY_PROFILE", raising=False)
+    monkeypatch.delenv("FACTORY_NAME", raising=False)
+    home = tmp_path / "home"
+    monkeypatch.setenv("HOME", str(home))
+    user_dir = home / ".acp-factory"
+    user_dir.mkdir(parents=True)
+    user_config = user_dir / "config.yaml"
+    user_config.write_text(
+        'default_profile: fast\ntask: "from-yaml"\n', encoding="utf-8"
+    )
+    monkeypatch.setattr(config_module, "USER_CONFIG_FILES", (user_config,))
+
+    workspace = tmp_path / "workspace"
+    profiles = workspace / ".factory" / "profiles"
+    profiles.mkdir(parents=True)
+    profile_file = profiles / "fast.yaml"
+    profile_file.write_text("agent:\n  model: yaml-model\n", encoding="utf-8")
+
+    assert find_profile_file("fast", workspace) == profile_file
+    profile = ProfileConfig.from_file(profile_file)
+    assert profile.agent is not None and profile.agent.model == "yaml-model"
+    assert FactoryConfig.discover(workspace).agent.model == "yaml-model"
+
+    bad_yaml = tmp_path / "bad.yaml"
+    bad_yaml.write_text("agent: [unclosed\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="Invalid YAML"):
+        ProfileConfig.from_file(bad_yaml)
+
+    wrong_ext = tmp_path / "profile.json"
+    wrong_ext.write_text("{}", encoding="utf-8")
+    with pytest.raises(ValueError, match="Unsupported profile file extension"):
+        ProfileConfig.from_file(wrong_ext)
+
+
+def test_cli_factory_flags_accepted_and_audit_mutual_exclusion(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """AC-5: --factory is exposed on all scoped commands and mutual exclusion exits non-zero."""
+    from unittest.mock import patch
+
+    from typer.testing import CliRunner
+
+    from acp_factory.audit import AuditReport
+    from acp_factory.cli import app
+
+    runner = CliRunner()
+    for command in ("run", "issue", "next", "status", "review", "audit"):
+        help_result = runner.invoke(app, [command, "--help"])
+        assert help_result.exit_code == 0, help_result.output
+        assert "--factory" in help_result.output
+
+    ok_report = AuditReport(
+        workspace=str(tmp_path), factory="demo", factory_path="/x/demo.yaml"
+    )
+    with patch("acp_factory.cli.run_audit", return_value=ok_report) as mock_audit:
+        res = runner.invoke(
+            app, ["audit", "--workspace", str(tmp_path), "--factory", "demo", "--json"]
+        )
+    assert res.exit_code == 0, res.output
+    assert mock_audit.call_args.kwargs["factory"] == "demo"
+    payload = json.loads(res.output)
+    assert payload["factory"] == "demo"
+    assert payload["factory_path"] == "/x/demo.yaml"
+
+    res_bad = runner.invoke(
+        app,
+        [
+            "audit",
+            "--workspace",
+            str(tmp_path),
+            "--factory",
+            "demo",
+            "--config",
+            str(tmp_path / "config.toml"),
+        ],
+    )
+    assert res_bad.exit_code != 0
+    assert "Cannot specify both --config and --factory" in res_bad.output

@@ -2537,3 +2537,96 @@ def test_validate_config_and_stages_checks_branch_worker_resources_and_caps(
         "branch 'security' model 'branch-model' not in advertised models" in title
         for title in titles
     )
+
+
+# ---------------------------------------------------------------------------
+# Named factory manifests in audit (issue #294)
+# ---------------------------------------------------------------------------
+
+
+def test_cli_audit_forwards_factory_flag_and_reports_it(tmp_path: Path) -> None:
+    """AC-5: `audit --factory <name> --json` forwards factory and serializer fields."""
+    from typer.testing import CliRunner
+
+    from acp_factory.cli import app
+
+    runner = CliRunner()
+    ok_report = AuditReport(
+        workspace=str(tmp_path),
+        factory="python-apps",
+        factory_path="/tmp/factories/python-apps.yaml",
+    )
+    with patch("acp_factory.cli.run_audit", return_value=ok_report) as mock_audit:
+        res = runner.invoke(
+            app,
+            [
+                "audit",
+                "--workspace",
+                str(tmp_path),
+                "--factory",
+                "python-apps",
+                "--json",
+            ],
+        )
+    assert res.exit_code == 0, res.output
+    assert mock_audit.call_args.kwargs["factory"] == "python-apps"
+    payload = json.loads(res.output)
+    assert payload["factory"] == "python-apps"
+    assert payload["factory_path"] == "/tmp/factories/python-apps.yaml"
+
+
+@pytest.mark.asyncio
+async def test_run_audit_named_factory_yaml_and_profile(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """AC-5: audit reports factory name/path and config_path for named YAML factories."""
+    from io import StringIO
+
+    from rich.console import Console
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.delenv("FACTORY_NAME", raising=False)
+    monkeypatch.delenv("FACTORY_PROFILE", raising=False)
+    workspace = tmp_path / "repo"
+    factories = workspace / ".factory" / "factories"
+    factories.mkdir(parents=True)
+    manifest = factories / "demo-py.yaml"
+    manifest.write_text(
+        "agent:\n  name: fake\n"
+        "fleet:\n  max_active_branches_per_repo: 1\n"
+        "  repositories:\n    owner/repo: .\n",
+        encoding="utf-8",
+    )
+    profiles = workspace / ".factory" / "profiles"
+    profiles.mkdir(parents=True)
+    (profiles / "fast-local.yaml").write_text(
+        "agent:\n  model: anthropic/claude-sonnet-4\n", encoding="utf-8"
+    )
+
+    captured: list[dict[str, Any]] = []
+    prompts: list[str] = []
+    fake = _fake_client_factory([], captured, prompts, do_handshake=True)
+    with patch("acp_factory.audit.FactoryACPClient", fake):
+        report = await run_audit(
+            workspace,
+            factory="demo-py",
+            profile="fast-local",
+            spawner=cast(Any, _FakeStageSpawner()),
+        )
+
+    assert report.factory == "demo-py"
+    assert report.factory_path == str(manifest.resolve())
+    assert report.config_path == str(manifest.resolve())
+    assert report.profile == "fast-local"
+    payload = report.to_dict()
+    assert payload["factory"] == "demo-py"
+    assert payload["factory_path"] == str(manifest.resolve())
+
+    rendered = StringIO()
+    render_audit_report(
+        report,
+        out=Console(file=rendered, force_terminal=False, width=220),
+    )
+    output = rendered.getvalue()
+    assert "Factory: demo-py" in output
+    assert str(manifest.resolve()) in output

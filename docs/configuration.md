@@ -8,12 +8,51 @@ This guide covers how `acp-factory` discovers configuration, the key sections of
 
 `acp-factory` resolves configuration in this order (highest precedence first):
 
-1. **Explicit CLI flag**: `--config <path>` (`-c`).
-2. **Repo-local config**: `.factory/config.toml`, `.factory/config.yaml`, `.factory/config.yml`, `factory.toml`, `factory.yaml`, or `factory.yml`.
-3. **User-level config**: `~/.acp-factory/config.toml`, then `~/.config/acp-factory/config.toml`.
-4. **Built-in defaults**: `FactoryConfig()` + bundled resources (`agents/`, `prompts/`, `skills/`).
+1. **Explicit CLI flag**: `--config <path>` (`-c`) or `--factory <name>` (mutually exclusive).
+2. **Named factory manifest**: selected via `--factory <name>` or `FACTORY_NAME=<name>` (see below).
+3. **Repo-local config**: `.factory/config.toml`, `.factory/config.yaml`, `.factory/config.yml`, `factory.toml`, `factory.yaml`, or `factory.yml`.
+4. **User-level config**: `~/.acp-factory/config.{yaml,yml,toml}`, then `~/.config/acp-factory/config.{yaml,yml,toml}`.
+5. **Built-in defaults**: `FactoryConfig()` + bundled resources (`agents/`, `prompts/`, `skills/`).
 
 > **Note:** Fleet runs (`acp-factory next --fleet`) intentionally skip user-level fallback so target repositories do not inherit personal `pre`/`checks` settings.
+
+### Named Factory Manifests (`--factory`, `FACTORY_NAME`)
+
+`--factory <name>` (or `FACTORY_NAME=<name>`) selects a named factory manifest that combines
+`extends`, `[fleet.repositories]`, workers, sandboxes, and stage defaults. It is available on
+`run`, `issue`, `next`, `status`, `review`, and `audit`. `--config` and `--factory` are
+mutually exclusive and fail fast with an error; an explicit `--config` also overrides an
+ambient `FACTORY_NAME`.
+
+Manifest lookup order (first match wins):
+
+1. `<workspace>/.factory/factories/<name>.{yaml,yml,toml}`
+2. `<main_repo_root>/.factory/factories/<name>.{yaml,yml,toml}` (for linked worktrees)
+3. `~/.config/acp-factory/factories/<name>.{yaml,yml,toml}`
+4. `~/.acp-factory/factories/<name>.{yaml,yml,toml}`
+
+If multiple extensions exist for the same stem in the same directory (for example both
+`python-apps.yaml` and `python-apps.toml`), discovery fails fast with an error listing the
+conflicting files instead of silently picking one. `--factory` and `--profile` are orthogonal:
+`--factory` selects the domain/fleet/stack base manifest while `--profile` (or `FACTORY_PROFILE`)
+overlays machine/harness settings such as agent model or guardrails.
+
+```yaml
+# ~/.acp-factory/factories/python-apps.yaml
+extends:
+  - ~/DEV/coding-ai-resources/factories/python-uv.yaml
+
+fleet:
+  max_active_branches_per_repo: 1
+  repositories:
+    stephanie-w/acp-factory: ~/DEV/factory
+    stephanie-w/acpterm: ~/DEV/acpterm
+```
+
+```bash
+acp-factory status --factory python-apps
+acp-factory next --factory iac-terraform --profile work-copilot
+```
 
 ### Named Profiles (`--profile`, `FACTORY_PROFILE`, `default_profile`)
 
@@ -22,15 +61,16 @@ or agent-specific settings at runtime. Selection precedence (highest first):
 
 1. `--profile <name>` on `run`, `issue`, `review`, `next`, `status`, or `audit`.
 2. `FACTORY_PROFILE=<name>` (empty string is treated as unset).
-3. `default_profile` in the first existing user-level config (`~/.acp-factory/config.toml`, then `~/.config/acp-factory/config.toml`) that defines it.
+3. `default_profile` in the first existing user-level config (`~/.acp-factory/config.{yaml,yml,toml}`, then `~/.config/acp-factory/config.{yaml,yml,toml}`) that defines it.
 4. `default_profile` in the loaded repo/base config.
 
-Profile files are looked up in order (first existing wins):
+Profile files are looked up in order (first existing wins) and accept YAML or TOML
+(`<name>.{yaml,yml,toml}`); same-directory extension ambiguity fails fast:
 
-1. `<workspace>/.factory/profiles/<name>.toml`
-2. `<main_repo_root>/.factory/profiles/<name>.toml` (for linked worktrees)
-3. `~/.config/acp-factory/profiles/<name>.toml`
-4. `~/.acp-factory/profiles/<name>.toml`
+1. `<workspace>/.factory/profiles/<name>.{yaml,yml,toml}`
+2. `<main_repo_root>/.factory/profiles/<name>.{yaml,yml,toml}` (for linked worktrees)
+3. `~/.config/acp-factory/profiles/<name>.{yaml,yml,toml}`
+4. `~/.acp-factory/profiles/<name>.{yaml,yml,toml}`
 
 A profile may overlay any subset of `[agent]`, `[workers.<name>]`, `[sandboxes.<name>]`,
 `[stage_defaults]` (applied to every existing stage), `[stages.<name>]`, `[budget]`,

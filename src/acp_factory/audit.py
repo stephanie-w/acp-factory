@@ -43,8 +43,6 @@ from .acp.permissions import (
 from .acp.sandbox import probe_sandbox
 from .acp.spawn import ProcessSpawner, resolve_factory_agent_command
 from .config import (
-    DEFAULT_CONFIG_FILES,
-    USER_CONFIG_FILES,
     AgentConfig,
     FactoryConfig,
     GuardrailsConfig,
@@ -228,6 +226,8 @@ class AuditReport:
     config_chain: list[str] = field(default_factory=list)
     target_stage: str | None = None
     profile: str | None = None
+    factory: str | None = None
+    factory_path: str | None = None
     findings: list[AuditFinding] = field(default_factory=list)
     handshakes: dict[str, HandshakeCapabilities] = field(default_factory=dict)
     probes: list[ProbeResult] = field(default_factory=list)
@@ -255,6 +255,8 @@ class AuditReport:
             "config_chain": list(self.config_chain),
             "target_stage": self.target_stage,
             "profile": self.profile,
+            "factory": self.factory,
+            "factory_path": self.factory_path,
             "has_failures": self.has_failures,
             "findings": [f.to_dict() for f in self.findings],
             "handshakes": {k: v.to_dict() for k, v in self.handshakes.items()},
@@ -2286,6 +2288,7 @@ async def run_audit(
     workspace: Path,
     *,
     config_path: Path | None = None,
+    factory: str | None = None,
     profile: str | None = None,
     agent_override: str | None = None,
     agent_cmd_override: str | None = None,
@@ -2304,7 +2307,7 @@ async def run_audit(
     """Run the full ``acp-factory audit`` workflow and return a structured ``AuditReport``."""
     resolved_workspace = workspace.resolve()
     cfg = FactoryConfig.discover(
-        resolved_workspace, config_path=config_path, profile=profile
+        resolved_workspace, config_path=config_path, profile=profile, factory=factory
     )
     if any(
         value is not None
@@ -2322,27 +2325,9 @@ async def run_audit(
             sandbox_rw_paths=sandbox_rw_paths,
         )
 
-    discovered_config: str | None = None
-    if config_path is not None:
-        discovered_config = str(
-            (
-                config_path
-                if config_path.is_absolute()
-                else resolved_workspace / config_path
-            ).resolve()
-        )
-    else:
-        for rel in DEFAULT_CONFIG_FILES:
-            candidate = resolved_workspace / rel
-            if candidate.exists():
-                discovered_config = str(candidate.resolve())
-                break
-        if discovered_config is None:
-            for user_path in USER_CONFIG_FILES:
-                candidate = user_path.expanduser()
-                if candidate.exists():
-                    discovered_config = str(candidate.resolve())
-                    break
+    discovered_config: str | None = (
+        str(cfg.config_chain[-1]) if cfg.config_chain else None
+    )
 
     if agent_override is not None:
         cfg.agent.name = agent_override
@@ -2359,6 +2344,8 @@ async def run_audit(
         config_chain=[str(path) for path in cfg.config_chain],
         target_stage=target_stage,
         profile=cfg.active_profile,
+        factory=cfg.active_factory,
+        factory_path=discovered_config if cfg.active_factory else None,
     )
 
     # Phase 0: workspace readiness, repo compatibility, and env isolation
@@ -2601,6 +2588,11 @@ def render_audit_report(report: AuditReport, *, out: Console | None = None) -> N
     header_lines = [f"[bold]Workspace:[/bold] {report.workspace}"]
     if report.config_path:
         header_lines.append(f"[bold]Config:[/bold] {report.config_path}")
+    if report.factory:
+        factory_line = f"[bold]Factory:[/bold] {report.factory}"
+        if report.factory_path:
+            factory_line += f" ({report.factory_path})"
+        header_lines.append(factory_line)
     if len(report.config_chain) > 1:
         header_lines.append(
             f"[bold]Config chain:[/bold] {' -> '.join(report.config_chain)}"

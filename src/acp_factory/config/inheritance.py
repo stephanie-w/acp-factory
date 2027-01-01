@@ -4,15 +4,13 @@ from __future__ import annotations
 
 import re
 import shlex
-import tomllib
 from collections.abc import Sequence
 from copy import deepcopy
 from pathlib import Path
 from typing import Any
 
-import yaml
-
 from ..resources.resolver import _parse_env_resource_dirs
+from .registry import parse_mapping_file
 
 _SUPPORTED_SUFFIXES = frozenset({".toml", ".yaml", ".yml"})
 _REMOTE_SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://")
@@ -107,19 +105,7 @@ def parse_config_file(path: Path) -> dict[str, Any]:
         FileNotFoundError: If ``path`` does not exist.
         ValueError: If the file cannot be parsed or is not a mapping.
     """
-    resolved = path.expanduser().resolve()
-    suffix = resolved.suffix.lower()
-    raw_text = resolved.read_text(encoding="utf-8")
-    data: Any
-    if suffix == ".toml":
-        data = tomllib.loads(raw_text)
-    else:
-        data = yaml.safe_load(raw_text) or {}
-    if not isinstance(data, dict):
-        raise ValueError(
-            f"Configuration file {resolved} must contain a mapping/object."
-        )
-    return data
+    return parse_mapping_file(path, kind="configuration")
 
 
 def _validate_extends_suffix(path: Path) -> None:

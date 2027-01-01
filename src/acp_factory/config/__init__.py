@@ -31,6 +31,7 @@ from .models import (
     DEFAULT_CONFIG_FILES,
     DEFAULT_READ_ONLY_STAGES,
     USER_CONFIG_FILES,
+    USER_FACTORY_DIRS,
     USER_FLEET_FILES,
     USER_PROFILE_DIRS,
     AgentConfig,
@@ -86,14 +87,22 @@ from .profiles import (
     resolve_profile_name,
     validate_profile_name,
 )
+from .registry import (
+    CONFIG_EXTENSIONS,
+    find_factory_file,
+    resolve_factory_name,
+    validate_factory_name,
+)
 
 __all__ = [
     "BUILTIN_FLOWS",
+    "CONFIG_EXTENSIONS",
     "DEFAULT_CONFIG_FILES",
     "DEFAULT_PR_FLOW",
     "DEFAULT_READ_ONLY_STAGES",
     "DEFAULT_REFACTOR_FLOW",
     "USER_CONFIG_FILES",
+    "USER_FACTORY_DIRS",
     "USER_FLEET_FILES",
     "USER_PROFILE_DIRS",
     "_BUILTIN_STAGE_CAPABILITIES",
@@ -154,11 +163,14 @@ __all__ = [
     "_validate_thought_level",
     "_validate_worker_and_sandbox_refs",
     "discover_fleet_config",
+    "find_factory_file",
     "find_profile_file",
     "load_config_data_with_extends",
+    "resolve_factory_name",
     "resolve_profile_name",
     "resolve_resource_dirs",
     "resolve_runs_dir",
     "validate_base_branch",
+    "validate_factory_name",
     "validate_profile_name",
 ]

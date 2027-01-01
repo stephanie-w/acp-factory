@@ -57,6 +57,7 @@ from .profiles import (
     resolve_profile_name,
     validate_profile_name,
 )
+from .registry import find_factory_file, find_unique_candidate, resolve_factory_name
 
 
 def _validate_worker_and_sandbox_refs(config: FactoryConfig) -> None:
@@ -230,6 +231,10 @@ class FactoryConfig(BaseModel):
     active_profile: str | None = Field(
         default=None,
         description="Resolved named profile overlaid onto this config, if any.",
+    )
+    active_factory: str | None = Field(
+        default=None,
+        description="Resolved named factory manifest loaded for this config, if any.",
     )
     retry: RetryConfig = Field(default_factory=RetryConfig)
     budget: BudgetConfig = Field(default_factory=BudgetConfig)
@@ -632,39 +637,59 @@ class FactoryConfig(BaseModel):
         *,
         allow_user_defaults: bool = True,
         profile: str | None = None,
+        factory: str | None = None,
     ) -> FactoryConfig:
-        """Load from an explicit config path or auto-discover in the workspace.
+        """Load from an explicit config path, named factory, or auto-discovery.
 
-        Discovery precedence (highest first): an explicit `config_path`, a
-        repo-local config file (``DEFAULT_CONFIG_FILES``), a user-level config
-        file (``USER_CONFIG_FILES``), then built-in defaults. `allow_user_defaults`
-        opts out of the user-level fallback so fleet repos never inherit the
+        Discovery precedence (highest first): an explicit `config_path` or
+        named `factory` manifest (``--factory`` / ``FACTORY_NAME``), a repo-local
+        config file (``DEFAULT_CONFIG_FILES``), a user-level config file
+        (``USER_CONFIG_FILES``), then built-in defaults. `allow_user_defaults`
+        opts out of user-level fallbacks so fleet repos never inherit the
         operator's personal settings.
 
         A named profile selected via `profile`, ``FACTORY_PROFILE``, or a
-        ``default_profile`` overlays the loaded base config.
+        ``default_profile`` overlays the loaded base config orthogonally.
         """
+        if config_path is not None and factory is not None:
+            raise ValueError("Cannot specify both --config and --factory.")
         if config_path is not None:
             resolved = (
                 config_path if config_path.is_absolute() else (workspace / config_path)
             )
             cfg = cls.from_file(resolved)
         else:
-            cfg = None
-            for rel_path in _config_const("DEFAULT_CONFIG_FILES", DEFAULT_CONFIG_FILES):
-                candidate = workspace / rel_path
-                if candidate.exists():
-                    cfg = cls.from_file(candidate)
-                    break
-            if cfg is None and allow_user_defaults:
-                for user_path in _config_const("USER_CONFIG_FILES", USER_CONFIG_FILES):
-                    candidate = user_path.expanduser()
+            env_factory = (
+                os.environ.get("FACTORY_NAME") if allow_user_defaults else None
+            )
+            selected_factory = resolve_factory_name(factory, env_factory)
+            if selected_factory is not None:
+                factory_path = find_factory_file(
+                    selected_factory,
+                    workspace,
+                    allow_user_defaults=allow_user_defaults,
+                )
+                cfg = cls.from_file(factory_path)
+                cfg.active_factory = selected_factory
+            else:
+                cfg = None
+                for rel_path in _config_const(
+                    "DEFAULT_CONFIG_FILES", DEFAULT_CONFIG_FILES
+                ):
+                    candidate = workspace / rel_path
                     if candidate.exists():
                         cfg = cls.from_file(candidate)
                         break
-            if cfg is None:
-                cfg = cls()
-                cfg._config_dir = workspace.resolve()
+                if cfg is None and allow_user_defaults:
+                    user_candidate = find_unique_candidate(
+                        list(_config_const("USER_CONFIG_FILES", USER_CONFIG_FILES)),
+                        kind="configuration",
+                    )
+                    if user_candidate is not None:
+                        cfg = cls.from_file(user_candidate)
+                if cfg is None:
+                    cfg = cls()
+                    cfg._config_dir = workspace.resolve()
 
         env_profile = os.environ.get("FACTORY_PROFILE")
         user_default_profile = None

@@ -46,10 +46,33 @@ Instead of maintaining a local database that can drift out of sync with GitHub, 
 
 `[fleet.repositories]` maps operator-specific, machine-local checkouts (e.g. `"owner/repo" = "~/DEV/repo"`). Committing that registry into a project's `.factory/config.toml` would leak personal paths and force each repository to list its siblings. Fleet discovery therefore supports a separate, uncommitted operator-level file:
 
-1. `~/.acp-factory/fleet.toml` (primary)
-2. `~/.config/acp-factory/fleet.toml` (XDG fallback)
+1. `~/.acp-factory/fleet.{yaml,yml,toml}` (primary)
+2. `~/.config/acp-factory/fleet.{yaml,yml,toml}` (XDG fallback)
 
-When the active configuration has no `[fleet]` section, `acp-factory next --fleet` and `acp-factory status --fleet` (and the programmatic `run_fleet_next` / `collect_fleet_status` entrypoints) overlay the first discoverable operator-level file. An explicit `--fleet-config <path>` overrides both repo-local and operator-level definitions; a repo-local `[fleet]` is otherwise preserved. `fleet.toml` accepts either a `[fleet]` wrapper or flat root-level keys (`repositories`, `max_active_branches_per_repo`, `max_review_rounds`).
+When the active configuration has no `[fleet]` section, `acp-factory next --fleet` and `acp-factory status --fleet` (and the programmatic `run_fleet_next` / `collect_fleet_status` entrypoints) overlay the first discoverable operator-level file. An explicit `--fleet-config <path>` overrides both repo-local and operator-level definitions; a repo-local `[fleet]` is otherwise preserved. Fleet files accept YAML or TOML and either a `fleet:`/`[fleet]` wrapper or flat root-level keys (`repositories`, `max_active_branches_per_repo`, `max_review_rounds`). If both `fleet.yaml` and `fleet.toml` exist in the same directory, discovery fails fast with an ambiguity error.
+
+#### Named Multi-Factory Manifests
+
+Operators running distinct factories (for example `python-apps`, `ml-pipelines`, `iac-terraform`) can define named manifests under `factories/` and select one with `--factory <name>` or `FACTORY_NAME=<name>` (mutually exclusive with `--config`):
+
+```yaml
+# ~/.acp-factory/factories/python-apps.yaml
+extends:
+  - ~/DEV/coding-ai-resources/factories/python-uv.yaml
+
+fleet:
+  max_active_branches_per_repo: 1
+  repositories:
+    stephanie-w/acp-factory: ~/DEV/factory
+    stephanie-w/acpterm: ~/DEV/acpterm
+```
+
+```bash
+acp-factory next --factory python-apps --profile work-copilot
+acp-factory status --factory iac-terraform
+```
+
+Lookup precedence: `<workspace>/.factory/factories/<name>.{yaml,yml,toml}`, then `<main_repo_root>/.factory/factories/<name>.{yaml,yml,toml}`, then `~/.config/acp-factory/factories/<name>.{yaml,yml,toml}`, then `~/.acp-factory/factories/<name>.{yaml,yml,toml}`. Same-directory extension ambiguity fails fast. `--factory` is orthogonal to `--profile`/`FACTORY_PROFILE`; fleet target-repo discovery ignores `FACTORY_NAME` so operator manifests never leak into target checkouts.
 
 #### Design
 ```toml
