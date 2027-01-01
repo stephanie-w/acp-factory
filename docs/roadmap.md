@@ -13,8 +13,9 @@ Proposals here are directional; empirical hypotheses live in [`docs/experimentat
 | **P1** | [1. Agent & Environment Profiles + Harness Audit Rules](#1-agent--environment-profiles--harness-audit-rules) | `In Progress` *(profiles and agent-aware `init` shipped; [#234](https://github.com/stephanie-w/acp-factory/issues/234) closes P1)* | Eliminates multi-environment config drift (`opencode` / `copilot` / `kiro` / `agy`) | [`docs/agents/`](agents/README.md), [`docs/configuration.md`](configuration.md) |
 | **P2** | [2. Rate-Limit & Quota Resilience](#2-rate-limit--quota-resilience) | `Done` *([#235](https://github.com/stephanie-w/acp-factory/issues/235))* | Fails fast on 429/quota errors without corrupting issue labels into `factory:needs-human` | [`docs/fleet-orchestration.md`](fleet-orchestration.md), [`docs/scheduling.md`](scheduling.md) |
 | **P3** | [3. OS Sandboxing (`bwrap` & `podman`) & Pruned Guardrails](#3-os-sandboxing-bwrap--podman--pruned-guardrails) | `Done` *([ADR-0004](adr/0004-os-sandbox-backends.md), #282, #283, #284)* | Kernel-enforced mount/PID isolation across all ACP agents; pruned userspace FS guardrails | [ADR-0004](adr/0004-os-sandbox-backends.md), [`docs/sandboxing.md`](sandboxing.md) |
-| **P4** | [4. Optional Per-Stage MCP Servers](#4-optional-per-stage-mcp-servers) | `Proposed` | Thin ACP `mcpServers` pass-through for reliable ad-hoc mid-turn tool use in unconstrained environments | [`docs/acp-schema.json`](acp-schema.json), [EXP-002](experimentations.md#exp-002-cli-code-indexer-skill-for-token-efficient-exploration) |
-| **P5** | [5. Lightweight A/B Stats Comparison Helper](#5-lightweight-ab-stats-comparison-helper) | `Low Priority` *(workflow covered by `factory-experiment` skill)* | Optional standalone script to diff `acp-factory stats --json` across `--profile` runs without adding core code | [`docs/experimentations.md`](experimentations.md), [`docs/transcript-inspection.md`](transcript-inspection.md) |
+| **P4** | [4. Multi-Factory Composable Configuration](#4-multi-factory-composable-configuration) | `Proposed` *([#292](https://github.com/stephanie-w/acp-factory/issues/292))* | Reusable `[workers.*]`/`[sandboxes.*]`, `extends` inheritance, named `--factory` manifests (YAML & TOML), and schema export | [`docs/configuration.md`](configuration.md), [`docs/fleet-orchestration.md`](fleet-orchestration.md), [#292](https://github.com/stephanie-w/acp-factory/issues/292), [#278](https://github.com/stephanie-w/acp-factory/issues/278) |
+| **P5** | [5. Optional Per-Stage MCP Servers](#5-optional-per-stage-mcp-servers) | `Proposed` | Thin ACP `mcpServers` pass-through for reliable ad-hoc mid-turn tool use in unconstrained environments | [`docs/acp-schema.json`](acp-schema.json), [EXP-002](experimentations.md#exp-002-cli-code-indexer-skill-for-token-efficient-exploration) |
+| **P6** | [6. Lightweight A/B Stats Comparison Helper & Evaluation Notes](#6-lightweight-ab-stats-comparison-helper--evaluation-notes) | `Low Priority` *(workflow covered by `factory-experiment` skill; telemetry in [#279](https://github.com/stephanie-w/acp-factory/issues/279))* | Optional standalone script to diff `acp-factory stats --json` across `--profile` runs; notes on YAML replay tasks & post-run scorers | [`docs/experimentations.md`](experimentations.md), [`docs/transcript-inspection.md`](transcript-inspection.md) |
 | **Done** | Codebase Navigation (`context_commands`) | `Done` *([#230](https://github.com/stephanie-w/acp-factory/issues/230), [EXP-003](experimentations.md#exp-003-deterministic-turn-1-outline-pre-injection-context_commands))* | Deterministic Turn-0 repository context & diff-touched outlines with zero MCP overhead | [`docs/configuration.md`](configuration.md), [`docs/token-economy.md`](token-economy.md) |
 
 ---
@@ -52,7 +53,27 @@ Instead of relying on fragmented agent-native `--sandbox` flags (which break beh
 
 ---
 
-## 4. Optional Per-Stage MCP Servers
+## 4. Multi-Factory Composable Configuration
+
+### Problem
+`acp-factory` handles **one factory across many repositories** cleanly (`fleet.toml` + zero-scaffolding target repos + machine `--profile` overlays), but running **multiple distinct factories** (e.g., Python services, MLOps pipelines, Terraform/IaC, or team-specific stacks) currently introduces three friction points:
+
+1. **Per-stage config repetition**: Flows such as `pr` and `refactor` duplicate identical `agent`, `model`, `thought_level`, `read_only`, `persona`, `env`, and sandbox settings across `spec`/`refactor-plan`, `build`/`refactor-apply`, and `review`/`refactor-review`.
+2. **No standalone config inheritance**: Sharing a base factory definition across repos currently works only through fleet mode's central overlay, not for local `acp-factory issue`/`review`/`run` invocations.
+3. **Single operator fleet registry**: `~/.acp-factory/fleet.toml` assumes one global fleet per machine rather than named, stack-specific factory definitions (and operator-level fleet/profile loaders are currently TOML-only even though `FactoryConfig` already supports YAML).
+
+*(Design note: Inspired by the composable inheritance and worker/runner separation in the Open Factory Spec, while deliberately keeping `acp-factory`'s deterministic state machine, ACP execution, and stateless GitHub/Git architecture rather than adopting an LLM-foreman blueprint runtime.)*
+
+### Proposed Direction (YAML & TOML First-Class — tracked in [#292](https://github.com/stephanie-w/acp-factory/issues/292))
+1. **Modular `src/acp_factory/config/` package ([#293](https://github.com/stephanie-w/acp-factory/issues/293)):** Extract `flows.py`, `models.py`, `profiles.py`, and `factory.py` behind a backwards-compatible `config/__init__.py` facade via `flow:refactor`.
+2. **Reusable `[workers.<name>]` & `[sandboxes.<name>]` definitions ([#296](https://github.com/stephanie-w/acp-factory/issues/296)):** Decouple worker identity (`agent`, `command`, `model`, `mode`, `thought_level`, `read_only`, `persona`, `sandbox`, `env`, `thought_max_chars`) and named sandbox templates from `[stages.<name>]` and stage branches. Precedence: `[agent]` → `[workers.<name>]` → `[stages.<name>]` → `--profile` → CLI flags. Aligns directly with [#278](https://github.com/stephanie-w/acp-factory/issues/278) for multi-stack sandboxes.
+3. **Composable `extends` config inheritance ([#295](https://github.com/stephanie-w/acp-factory/issues/295)):** Allow any `.yaml`/`.yml`/`.toml` factory config to inherit one or more base files (relative path, `~`, or `resource_dirs`-resolved catalog path—offline/local-first, with cycle detection and reusing `ProfileConfig`'s explicit `""`/`[]` clearing semantics).
+4. **Named multi-factory manifests (`--factory <name>` / `FACTORY_NAME`) & YAML profiles/fleet ([#294](https://github.com/stephanie-w/acp-factory/issues/294)):** Discover named factories under `~/.acp-factory/factories/<name>.{yaml,yml,toml}` (and XDG/repo equivalents), and add `.yaml`/`.yml` parity for operator config, fleet, and profiles—keeping `--factory` (domain/fleet/stack) cleanly orthogonal to `--profile` (machine/harness) and `--flow`/`--stage`.
+5. **Schema export (`acp-factory schema`) ([#297](https://github.com/stephanie-w/acp-factory/issues/297)):** Emit JSON Schema 2020-12 from `FactoryConfig` / `ProfileConfig` in YAML (default) or JSON (`--format yaml|json`) for editor autocomplete and CI validation (`yaml-language-server` / Taplo).
+
+---
+
+## 5. Optional Per-Stage MCP Servers
 
 ### Problem
 `context_commands` ([#230](https://github.com/stephanie-w/acp-factory/issues/230)) solves deterministic Turn-0 injection for *known* files (such as diff-touched outlines in `review`), but [EXP-002](experimentations.md#exp-002-cli-code-indexer-skill-for-token-efficient-exploration) showed that passive CLI skills cannot reliably steer frontier models away from native `read`/`grep`/`glob` for *ad-hoc* mid-turn lookups (`search`, `get_source`, `find-imports`, external docs).
@@ -64,10 +85,13 @@ Instead of relying on fragmented agent-native `--sandbox` flags (which break beh
 
 ---
 
-## 5. Lightweight A/B Stats Comparison Helper
+## 6. Lightweight A/B Stats Comparison Helper & Evaluation Notes
 
 ### Problem
-When running occasional experiments ([`docs/experimentations.md`](experimentations.md)) across `--profile`s, model swaps, or CLI upgrades (`copilot 1.0.x`, `kiro 3.11.x`), aggregating `acp-factory stats <run-id> --json` into a Markdown table is currently manual. However, a full benchmark framework or synthetic fixture suite inside `src/acp_factory/` is unnecessary overhead given that `--profile`, `FACTORY_RUNS_DIR`, and `stats --json` already exist and real tickets give better signal.
+When running occasional experiments ([`docs/experimentations.md`](experimentations.md)) across `--profile`s, model swaps, or CLI upgrades (`copilot 1.0.x`, `kiro 3.11.x`), aggregating `acp-factory stats <run-id> --json` into a Markdown table is currently manual. However, a full benchmark framework or synthetic fixture suite inside `src/acp_factory/` is unnecessary overhead given that `--profile`, `FACTORY_RUNS_DIR`, `stats --json`, and shadow anomaly telemetry ([#279](https://github.com/stephanie-w/acp-factory/issues/279)) already cover our current needs and real tickets give better signal.
 
 ### Proposed Direction
 - **Standalone stats-diff script (outside core `src/acp_factory/`):** If manual aggregation becomes tedious, add a small (~50-line) helper script (e.g. `scripts/ab_report.py`) that takes baseline vs. variant `run_id`s, reads `acp-factory stats <run-id> --json`, and prints a ready-to-paste Markdown delta table (pass rate, retries, `inputTokens`/`outputTokens`/`cachedReadTokens`/`totalTokens`, USD cost, tool calls, guardrail denials, duration).
+- **Future expansion hooks (deferred until needed):** If reproducible replay benchmarking or continuous quality grading becomes worthwhile later, adopt two lightweight, YAML-first conventions inspired by Open Factory Spec without adding a cloud daemon:
+  - **SHA-pinned replay tasks** (`benchmarks/<suite>/tasks/<slug>.yaml` with `prompt`, `successCriteria`, and `startingRepoRefs: owner/repo@<40-char-sha>`) replayed across a `--profile` matrix.
+  - **Non-blocking post-run `scorers`** (Markdown rubrics with YAML frontmatter defining target `stages`, typed `labels` with `0.0–1.0` scores, `passingScore`, and `samplingRate`) writing structured `scores.yaml` into `<runs-dir>/<run-id>/` for trend tracking in `acp-factory stats`.

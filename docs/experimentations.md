@@ -13,7 +13,7 @@ Each experiment follows the reproducible A/B measurement workflow in [`docs/tran
 | [EXP-001](#exp-001-sandboxed-single-tool-bash-only-agent-execution) | Sandboxed Single-Tool (`bash`-Only) Agent Execution | `Proposed` | `spec`, `review`, `build` | — |
 | [EXP-002](#exp-002-cli-code-indexer-skill-for-token-efficient-exploration) | CLI Code-Indexer Skill (`code-indexer-cli`) for Exploration | `Concluded (Pivot)` | `spec` | Passive skill adoption too inconsistent; pivot to deterministic pre-injection |
 | [EXP-003](#exp-003-deterministic-turn-1-outline-pre-injection-context_commands) | Deterministic Turn-1 Outline Pre-Injection (`context_commands`) | `Validated` | `spec`, `review` | Shipped via [#230](https://github.com/stephanie-w/acp-factory/issues/230) (`spec` -25% tokens/-38% time; `review` -6.2% tokens/-7.5% cost) |
-| [EXP-004](#exp-004-behavioral-anomaly-guardrail--external-diagnostician-session-reset) | Behavioral Anomaly Guardrail & External Diagnostician Session Reset | `Proposed` | `triage`, `spec`, `build`, `review` | Offline Layer-1 probe ([`demos/anomaly_probe.py`](../demos/anomaly_probe.py)) validated on 423 historical attempts |
+| [EXP-004](#exp-004-behavioral-anomaly-guardrail--external-diagnostician-session-reset) | Behavioral Anomaly Guardrail & External Diagnostician Session Reset | `Proposed` | `triage`, `spec`, `build`, `review` | Offline Layer-1 probe ([`demos/anomaly_probe.py`](../demos/anomaly_probe.py)) validated on 423 historical attempts; Phase 1 tracked in [#279](https://github.com/stephanie-w/acp-factory/issues/279) |
 
 ---
 
@@ -82,7 +82,7 @@ Compare three variants on 3–5 identical implementation tickets:
 
 - **Status**: `Concluded (Pivot)`
 - **Date**: 2026-12-18
-- **Related**: [`docs/roadmap.md`](roadmap.md) (Proposal 4), [`docs/token-economy.md`](token-economy.md), [#229](https://github.com/stephanie-w/acp-factory/issues/229)
+- **Related**: [`docs/roadmap.md`](roadmap.md) (Proposal 5), [`docs/token-economy.md`](token-economy.md), [#229](https://github.com/stephanie-w/acp-factory/issues/229)
 
 ### Hypothesis
 Attaching a lightweight, non-MCP AST CLI (`code-indexer outline` / `search` / `get_source` / `find-imports`) via an inlined `code-indexer-cli` skill (`resource_dirs = ["~/DEV/code-indexer"]`) should reduce exploration tool calls and token usage on large Python modules (`cli.py`, `config.py`, `audit.py`) compared to raw `rg` + `sed` + `read`.
@@ -124,7 +124,7 @@ Attaching a lightweight, non-MCP AST CLI (`code-indexer outline` / `search` / `g
 
 - **Status**: `Validated`
 - **Date**: 2026-12-18
-- **Related**: [EXP-002](#exp-002-cli-code-indexer-skill-for-token-efficient-exploration), [#230](https://github.com/stephanie-w/acp-factory/issues/230), [`docs/roadmap.md`](roadmap.md) (Proposal 4)
+- **Related**: [EXP-002](#exp-002-cli-code-indexer-skill-for-token-efficient-exploration), [#230](https://github.com/stephanie-w/acp-factory/issues/230), [`docs/roadmap.md`](roadmap.md) (Proposal 5)
 
 ### Hypothesis
 Running bounded, operator-configured `context_commands` (such as `code-indexer outline` on target or diff-touched files) before Turn 1 and injecting their stdout as `# Pre-Injected Repository Context` eliminates passive-skill adoption failures and reduces tokens, cost, and wall-clock time on both `spec` and `review`.
@@ -150,9 +150,9 @@ Validated and shipped as generic, language-agnostic `StageConfig.context_command
 
 ## EXP-004: Behavioral Anomaly Guardrail & External Diagnostician Session Reset
 
-- **Status**: `Proposed` *(Layer-1 offline probe completed)*
+- **Status**: `Proposed` *(Layer-1 offline probe completed; Phase 1 tracked in [#279](https://github.com/stephanie-w/acp-factory/issues/279))*
 - **Date**: 2026-12-30
-- **Related**: [ADR-0004](adr/0004-os-sandbox-backends.md), [`docs/token-economy.md`](token-economy.md), [`demos/anomaly_probe.py`](../demos/anomaly_probe.py)
+- **Related**: [ADR-0004](adr/0004-os-sandbox-backends.md), [#278](https://github.com/stephanie-w/acp-factory/issues/278), [#279](https://github.com/stephanie-w/acp-factory/issues/279), [`docs/token-economy.md`](token-economy.md), [`demos/anomaly_probe.py`](../demos/anomaly_probe.py)
 
 ### Hypothesis
 Even after OS sandboxing (`bwrap`/`podman`) and auto-approval eliminate permission-denial loops, agents can still enter **non-permission deaf loops and dead ends** (hallucinating non-existent libraries and scanning `.venv`/`.cache/uv`, repeating broken regex/shell queries, or oscillating on fixes while anchored to polluted earlier context).
@@ -197,8 +197,8 @@ Running `uv run python demos/anomaly_probe.py --top 8` across all historical run
 
 ### Phased Experiment Plan
 
-#### Phase 1 — Layer-1 Shadow Telemetry (Zero-Impact Observation)
-- Surface the Layer-1 invariant pathology metrics in `acp-factory stats` / `retro` (warn-only, no auto-cancel yet) to verify false-positive rates across real runs and collect active-learning labels (`healthy` / `deaf-loop` / `venv-hallucination` / `oscillation`).
+#### Phase 1 — Layer-1 Shadow Telemetry (Zero-Impact Observation — [#279](https://github.com/stephanie-w/acp-factory/issues/279))
+- Surface the Layer-1 language-agnostic, invariant pathology metrics (`outside_workspace_calls`, `ignored_tree_calls`, `reread_overlap`, `max_loop_streak`, failure/empty-search streaks, `duplicate_call_ratio`) in `run.json`, `acp-factory stats`, and `retro` (warn-only, no auto-cancel yet) to verify false-positive rates across real runs and collect active-learning labels (`healthy` / `deaf-loop` / `venv-hallucination` / `oscillation`).
 
 #### Phase 2 — Online Tripwire & Layer-2 Clean-Slate Reset A/B Benchmark
 Compare three variants on multi-attempt / anomalous tickets:
