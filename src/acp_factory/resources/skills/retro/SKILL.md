@@ -5,7 +5,10 @@ description: Conduct an engineering retrospective on coding sessions or automate
 
 # Engineering Retrospective Skill (`retro`)
 
-Use this skill to analyze completed coding sessions, multi-attempt transcripts, or review loops and propose concrete, minimal improvements to the **agent environment** so future runs succeed faster and with fewer retries.
+Use this skill to analyze completed coding sessions, multi-attempt transcripts, or review loops and recommend concrete, minimal improvements to the **agent environment** so future runs succeed faster and with fewer retries.
+
+## Resources in This Skill Package
+- **Template**: `templates/retro-report.md` — canonical Markdown output skeleton.
 
 ## Core Principle: Implementation vs. Review Context Pressure
 
@@ -18,12 +21,20 @@ All engineering work flows through two distinct cognitive postures:
 ## Retrospective Procedure
 
 ### Step 1: Read Primary Session Sources
-Inspect the session logs, transcripts, check histories, or issue/PR review rounds specified by the user or stage prompt—prefer deterministic CLI commands (`acp-factory history`, `acp-factory stats <run-id> --json`, `acp-factory inspect <run-id> --failed` / `--calls`) over hunting for raw run directories on disk. Focus on:
-- Runs that required multiple retry attempts (`attempts_used > 1`) or failed validation checks.
-- Issues that required multiple review rounds (`review_round > 1`) or human escalations (`NEEDS_HUMAN`).
-- Turns with excessive file searches, failed/denied tool calls, or high token usage.
+Use the deterministic `acp-factory` CLI telemetry commands instead of reading raw `transcript.json` / `transcript.summary.json` files on disk:
 
-**Scope & stop discipline:** Stay strictly within the workspace and CLI telemetry—never probe host paths outside the workspace (`~/`, `~/.config/`, `~/.opencode/`, `~/.acpterm/`), which trigger `factory-guardrails` denials. Once you have concrete evidence for your top findings, stop investigating and emit the ranked report.
+- **Triage which runs matter**:
+  - `acp-factory history -n 20 --json` — spot multi-attempt runs (`attempts_used > 1`), failures, high token/cost outliers, or multi-round reviews.
+  - `acp-factory stats --limit 20 --json` — aggregate tool-call mix (`by_kind`), `failed_count`, `slowest_calls`, and `largest_calls` across recent runs.
+- **Inspect a specific run (`<run-id>` or `latest`)**:
+  - `acp-factory stats <run-id> --json [--branch <slug>] [--attempt <n>]` — per-run `by_kind`, `slowest_calls`, `largest_calls`, `failed_count`, and `check_transcripts`.
+  - `acp-factory inspect <run-id> --failed [--attempt <n>] [--branch <slug>]` — list failed, denied, or non-zero-exit tool calls.
+  - `acp-factory inspect <run-id> --call <index> --json` — drill into a single call's `raw_input`, `raw_output`, and `status` without dumping the whole transcript.
+  - `acp-factory inspect <run-id> --kind read --json` (or `--kind search --json`, `--kind execute --json`) — spot redundant reads of the same file/range, repeated searches, or noisy shell commands (pipe to `jq` to group by path/title).
+  - `acp-factory inspect <run-id> --grep <regex> --raw` — search thoughts, calls, and outputs for guardrail denials, policy blocks, or recurring error patterns.
+  - Use `--attempt 1` vs `--attempt 2` for retry loops, `--branch <slug>` for branched reviews, and `--check <slug>` for prompt-check transcripts.
+
+**Scope & stop discipline:** Stay strictly within the workspace and CLI telemetry—never `cat` raw transcripts or probe host paths outside the workspace (`~/`, `~/.config/`, `~/.opencode/`, `~/.acpterm/`), which trigger `factory-guardrails` denials. Once you have concrete evidence for your top findings, stop investigating and emit the ranked report.
 
 ### Step 2: Evaluate Across 7 Environment Categories
 
@@ -36,7 +47,7 @@ Look for evidence-backed improvement candidates in these categories:
 
 2. **Automated Checks (Highest Leverage)**:
    - Did the agent or reviewer catch a mistake that a deterministic check (`[checks.*]`, linter rule, typecheck, schema/template validator, or task-runner recipe) could catch automatically?
-   - Read the repo's existing check commands first (repo manifests, task runners, `.factory/config.toml`, CI workflows) so an existing check that sits unwired is wired up rather than reinvented.
+   - Read the repo's existing check commands first (repo manifests, task runners, `.factory/config.yaml`/`.toml`, CI workflows) so an existing check that sits unwired is wired up rather than reinvented.
    - *Rule*: Any **mechanical** requirement (syntactic pattern, forbidden API/path, required heading/status format, import boundary) gets a **deterministic check**, full stop—never a prose instruction.
 
 3. **Coding Standards & Reviewer Rubric**:
@@ -61,9 +72,14 @@ Look for evidence-backed improvement candidates in these categories:
 
 ---
 
-## Step 3: Output Ranked Findings & Concrete Diffs
+## Step 3: Output Ranked Findings (No Over-Engineering)
 
-Present findings ordered by **impact / severity** (`HIGH`, `MEDIUM`, `LOW`). Omit any category that has no evidence-backed finding. For every finding, include:
-1. **Category & Severity**: e.g., `[HIGH] Automated Checks` or `[MEDIUM] Navigation`
-2. **Evidence**: Exact run ID, transcript turn, check failure, or file/command that demonstrated the friction.
-3. **Proposed Fix (Unified Diff)**: Exact `diff` targeting the specific file (`AGENTS.md`, `.factory/config.toml`, task runner config, or skill/prompt file).
+Format your retrospective strictly matching `templates/retro-report.md` (no conversational preamble/postscript, and no spec-style `## Open Questions`, `## Assumptions`, `## How to Test`, or `STATUS:` boilerplate).
+
+Present findings ordered by **impact / severity** (`HIGH`, `MEDIUM`, `LOW`), omitting categories with no evidence-backed finding. For every finding, include:
+1. **Category & Severity**: e.g., `[HIGH] Automated Checks` or `[MEDIUM] Navigation`.
+2. **Evidence**: Exact run ID, transcript turn/call index, check failure, or file/command that demonstrated the friction.
+3. **Impact**: Concrete effect on tokens, turns, retries, review rounds, or telemetry accuracy.
+4. **Recommended Action**:
+   - For **environment/config/doc/rubric tweaks** (`AGENTS.md`, `.factory/config.yaml`, skill/prompt wording): state the exact 1–2 line change (a tiny snippet is fine).
+   - For **codebase bugs or missing features** discovered during the retro: state the root cause and recommend opening a follow-up GitHub issue (with a suggested title and 1-line scope). **Do not** write full implementation diffs or test suites—leave design and implementation to `spec`/`build`.
