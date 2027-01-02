@@ -24,7 +24,7 @@ When `nudges = false`, the three nudge checks are skipped in place so non-nudge 
 For file-read requests (`read` / `view`), target paths collected from `ACPTERM_PERMISSION_PATH`, `locations`, and raw-input path fields are checked against:
 - **Generated lockfiles (redirect nudge):** Reads of `uv.lock`, `poetry.lock`, `package-lock.json`, `pnpm-lock.yaml`, `yarn.lock`, and `Cargo.lock` are denied with a pointer to the corresponding manifest (`pyproject.toml`, `package.json`, or `Cargo.toml`) when `nudges = true`.
 - **Noisy cache/vendor directories (`noisy_dir`):** Reads inside `node_modules`, `__pycache__`, `.pytest_cache`, `.ruff_cache`, `.mypy_cache`, `.ty_cache`, `.tox`, `.nox`, and `.git/objects` are denied (checked via workspace-relative path components). `.venv` stays readable by default unless added to `blocked_paths`.
-- **Custom blocked paths (`blocked_path`):** Workspace-relative or absolute paths listed in `[guardrails].blocked_paths` (`--block-path` / `FACTORY_GUARDRAILS_BLOCKED_PATHS`) are denied for direct access and file-dump commands.
+- **Custom blocked paths (`blocked_path`):** Workspace-relative or absolute paths listed in `[guardrails].blocked_paths` (`--block-path` / `FACTORY_GUARDRAILS_BLOCKED_PATHS`) are denied for direct file access.
 
 *(Host filesystem containment, `.env` masking, `runs_dir` isolation, and read-only stage enforcement are handled by `[sandbox]`, not by `guardrails.py`.)*
 
@@ -40,7 +40,7 @@ For `execute` / `command` / `bash` and untyped requests, every non-empty candida
   - Destructive or unauthorized git/GitHub operations: `git push`, `git reset --hard`, `git clean -f` / `--force`, `gh auth`
   - System power commands: `shutdown`, `reboot`, `poweroff`, `init 0`
   - Output redirection (`>` / `>>`) into system/credential paths (`/dev/sd*`, `/dev/nvme*`, `/etc/`, `/boot/`, `/root/`, `~/.ssh/`, `~/.aws/`, `~/.gnupg/`, `~/.config/gh/`, `~/.config/gcloud/`)
-- **Lockfile & cache dumps:** File-dump commands (`cat`, `head`, `tail`, `less`, `more`) targeting generated lockfiles (when `nudges = true`), noisy cache/vendor directories, or configured `blocked_paths` are denied, including wrapped forms (`bash -c`, `xargs`, `env -S`, `eval`).
+- **Lockfile dumps (redirect nudge):** File-dump commands (`cat`, `head`, `tail`, `less`, `more`, `nl`, `sed`, `awk`) targeting generated lockfiles are denied when `nudges = true`. Noisy cache/vendor directories and configured `blocked_paths` are enforced for direct ACP file access, not by shell command scanning.
 - **Broad recursive `grep` redirection (redirect nudge):** When `rg` is on `PATH` and `nudges = true`, workspace-wide recursive `grep`/`egrep`/`fgrep` forms targeting `.`, `./`, `$PWD`, `${PWD}`, or the workspace root are denied in favour of `rg`. Targeted subdirectory scans remain permitted.
 - **Broad `find` redirection (redirect nudge):** When `fd` (or `fdfind`) is on `PATH` and `nudges = true`, workspace-wide `find` invocations without `-maxdepth` (or `-maxdepth > 1`) are denied in favour of `fd`. Shallow or subdirectory scans remain permitted.
 - **Custom denied patterns (`custom_denied`):** Case-insensitive substring matches from `[guardrails].denied_commands` (`--deny-cmd` / `FACTORY_GUARDRAILS_DENIED_COMMANDS`).
@@ -156,4 +156,4 @@ diff_ignore_patterns = ["*.snap", "docs/generated/*"]
 
 `nudges` defaults to `true` and can be overridden per named profile under `[guardrails]` in `.factory/profiles/<name>.toml`; omitting it in a profile preserves the base value. Set `nudges = false` (or `enabled = false` when `[sandbox]` is active) for abort-on-reject agents such as GitHub Copilot CLI.
 
-`blocked_paths` entries may be workspace-relative (e.g. `dist`, `.venv`, `vendor/generated`) or absolute directories. They apply to both direct file access and file-dump commands, even when `nudges = false`.
+`blocked_paths` entries may be workspace-relative (e.g. `dist`, `.venv`, `vendor/generated`) or absolute directories. They apply to direct ACP file access, even when `nudges = false`.
