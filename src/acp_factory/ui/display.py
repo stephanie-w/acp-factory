@@ -300,6 +300,7 @@ class FactoryDisplay:
         failure_reason: str | None = None,
         report_path: Path | None = None,
         build_notes_path: Path | None = None,
+        retro_report_path: Path | None = None,
         failure_kind: str | None = None,
     ) -> None:
         """Display the final outcome panel at the end of the factory run."""
@@ -339,6 +340,8 @@ class FactoryDisplay:
             grid.add_row("Report:", f"[cyan]{report_path}[/cyan]")
         if build_notes_path:
             grid.add_row("Build Notes:", f"[cyan]{build_notes_path}[/cyan]")
+        if retro_report_path:
+            grid.add_row("Retro Report:", f"[cyan]{retro_report_path}[/cyan]")
 
         if succeeded:
             border = "green"
