@@ -979,7 +979,7 @@ class GuardrailsConfig(BaseModel):
     blocked_paths: list[str] = Field(
         default_factory=list,
         description=(
-            "Workspace-relative or absolute paths to block from direct access and file-dump commands"
+            "Workspace-relative or absolute paths to block from direct file access"
         ),
     )
 

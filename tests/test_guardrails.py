@@ -401,15 +401,6 @@ def test_guardrails_allows_venv_by_default_and_blocks_when_configured(
         ("less yarn.lock", "lockfile"),
         ("more pnpm-lock.yaml", "lockfile"),
         ("cat poetry.lock", "lockfile"),
-        ("cat node_modules/react/index.js", "cache/vendor"),
-        ("head __pycache__/module.pyc", "cache/vendor"),
-        ("cat .git/objects/ab/cdef0123", ".git/objects"),
-        ("bash -c 'cat uv.lock'", "lockfile"),
-        ("xargs cat uv.lock", "lockfile"),
-        ("eval 'head package-lock.json'", "lockfile"),
-        ("env -S 'cat uv.lock'", "lockfile"),
-        ("command -p cat uv.lock", "lockfile"),
-        ("time cat uv.lock", "lockfile"),
         ("cat uv.lock > /tmp/dump.txt", "lockfile"),
         ("nl package-lock.json", "lockfile"),
         ("sed -n '1,5p' uv.lock", "lockfile"),
@@ -432,7 +423,6 @@ def test_guardrails_blocks_file_dump_commands(cmd: str, expected_keyword: str) -
         "cat .venv/lib/python3.14/site-packages/acp/__init__.py",
         "cat pyproject.toml",
         "cat README.md",
-        "bash -c 'ls src/'",
     ],
 )
 def test_guardrails_allows_non_dump_and_venv_commands(cmd: str) -> None:
@@ -462,8 +452,6 @@ def test_guardrails_allows_non_dump_and_venv_commands(cmd: str) -> None:
         "grep --directories=recurse foo .",
         "egrep -rn foo .",
         "fgrep -nr foo .",
-        "env -S 'grep -rn foo .'",
-        "bash -c 'grep -rn foo .'",
     ],
 )
 def test_recursive_grep_blocked_when_rg_available(cmd: str) -> None:
@@ -648,6 +636,8 @@ def test_guardrails_main_blocked_paths(tmp_path: Path) -> None:
         guardrails_main(["--block-path", "dist"])
     assert exc.value.code == 0
 
+    # Shell file-dump scanning no longer enforces blocked_paths (OS sandbox owns
+    # filesystem containment); direct access remains blocked.
     command_env = {
         "ACPTERM_PERMISSION_KIND": "execute",
         "ACPTERM_PERMISSION_PATH": "cat dist/bundle.js",
@@ -659,7 +649,7 @@ def test_guardrails_main_blocked_paths(tmp_path: Path) -> None:
         pytest.raises(SystemExit) as exc,
     ):
         guardrails_main([])
-    assert exc.value.code == 1
+    assert exc.value.code == 0
 
     lockfile = ws / "uv.lock"
     lockfile.touch()
@@ -670,6 +660,121 @@ def test_guardrails_main_blocked_paths(tmp_path: Path) -> None:
     ):
         guardrails_main([])
     assert exc.value.code == 1
+
+
+@pytest.mark.parametrize(
+    ("command", "expected_category"),
+    [
+        ("cat uv.lock", "lockfile_redirect"),
+        ("cat uv.lock > /tmp/dump.txt", "lockfile_redirect"),
+        ("sed -n '1,5p' uv.lock", "lockfile_redirect"),
+        ("grep -rn foo .", "grep_redirect"),
+        ("find . -name '*.py'", "find_redirect"),
+    ],
+)
+def test_simple_command_resource_nudges_still_fire(
+    tmp_path: Path, command: str, expected_category: str
+) -> None:
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    decision = evaluate_permission_request(
+        kind="execute",
+        command=command,
+        cwd=ws,
+        rg_available=True,
+        fd_available=True,
+    )
+    assert decision.allowed is False
+    assert decision.category == expected_category
+    assert decision.is_nudge is True
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "bash -c 'cat uv.lock'",
+        "xargs cat uv.lock",
+        "eval 'head package-lock.json'",
+        "env -S 'cat uv.lock'",
+        "command -p cat uv.lock",
+        "time cat uv.lock",
+        "bash -c 'grep -rn foo .'",
+        "env -S 'grep -rn foo .'",
+        "bash -c 'find . -name \"*.py\"'",
+    ],
+)
+def test_wrapped_commands_are_not_unwrapped(tmp_path: Path, command: str) -> None:
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    decision = evaluate_permission_request(
+        kind="execute",
+        command=command,
+        cwd=ws,
+        rg_available=True,
+        fd_available=True,
+    )
+    assert decision.allowed is True
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "cat node_modules/react/index.js",
+        "head __pycache__/module.pyc",
+        "cat .git/objects/ab/cdef0123",
+        "cat dist/bundle.js",
+    ],
+)
+def test_shell_file_dumps_do_not_enforce_noisy_or_blocked_paths(
+    tmp_path: Path, command: str
+) -> None:
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    decision = evaluate_permission_request(
+        kind="execute",
+        command=command,
+        cwd=ws,
+        blocked_paths=["dist"],
+        rg_available=False,
+        fd_available=False,
+    )
+    assert decision.allowed is True
+
+
+def test_direct_acp_path_checks_and_seatbelts_stay_enforced(tmp_path: Path) -> None:
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    blocked_file = ws / "dist" / "bundle.js"
+    blocked_file.parent.mkdir(parents=True)
+    blocked_file.touch()
+    noisy_file = ws / "node_modules" / "pkg" / "index.js"
+    noisy_file.parent.mkdir(parents=True)
+    noisy_file.touch()
+
+    read_blocked = evaluate_permission_request(
+        kind="read", path="dist/bundle.js", cwd=ws, blocked_paths=["dist"]
+    )
+    assert read_blocked.allowed is False
+    assert read_blocked.category == "blocked_path"
+
+    edit_blocked = evaluate_permission_request(
+        kind="edit", path="dist/bundle.js", cwd=ws, blocked_paths=["dist"]
+    )
+    assert edit_blocked.allowed is False
+    assert edit_blocked.category == "blocked_path"
+
+    read_noisy = evaluate_permission_request(
+        kind="read", path="node_modules/pkg/index.js", cwd=ws, nudges=False
+    )
+    assert read_noisy.allowed is False
+    assert read_noisy.category == "noisy_dir"
+
+    dangerous = evaluate_permission_request(
+        kind="execute", command="git push origin main", cwd=ws, nudges=False
+    )
+    assert dangerous.allowed is False
+    assert dangerous.category == "dangerous_command"
+    assert dangerous.is_nudge is False
 
 
 class _RecordingClient:
@@ -1210,32 +1315,10 @@ def test_evaluate_permission_request_nudges_false_allows_redirects(
         (
             {
                 "kind": "execute",
-                "command": "cat uv.lock node_modules/pkg/index.js",
-            },
-            "noisy_dir",
-        ),
-        (
-            {
-                "kind": "execute",
                 "command": "grep -rn foo .",
                 "custom_denied": ["grep -rn"],
             },
             "custom_denied",
-        ),
-        (
-            {
-                "kind": "execute",
-                "command": "grep -rn foo . && cat node_modules/pkg/index.js",
-            },
-            "noisy_dir",
-        ),
-        (
-            {
-                "kind": "execute",
-                "command": "find . -name '*.py' && cat uv.lock",
-                "blocked_paths": ["uv.lock"],
-            },
-            "blocked_path",
         ),
     ],
     ids=[
@@ -1244,10 +1327,7 @@ def test_evaluate_permission_request_nudges_false_allows_redirects(
         "noisy-dir",
         "custom-denied",
         "lockfile-blocked-path",
-        "multi-arg-dump-noisy",
         "grep-custom-denied",
-        "chained-grep-noisy",
-        "chained-find-blocked",
     ],
 )
 def test_evaluate_permission_request_nudges_false_enforces_other_rules(

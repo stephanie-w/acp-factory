@@ -187,49 +187,12 @@ _RAW_INPUT_PATH_LIST_KEYS = ("paths", "files", "locations")
 _RAW_INPUT_COMMAND_KEYS = ("command", "cmd")
 
 _ASSIGNMENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
-_SHELL_WRAPPERS = frozenset({"sh", "bash", "zsh", "dash", "ash", "ksh", "fish"})
 _SHELL_CONTROL_CHARS = frozenset("|&;()")
-_COMMAND_WRAPPERS = frozenset(
-    {"eval", "command", "builtin", "time", "exec", "nice", "nohup", "xargs", "busybox"}
-)
-_WRAPPER_OPTIONS_WITH_VALUE: dict[str, frozenset[str]] = {
-    "nice": frozenset({"-n", "--adjustment"}),
-    "time": frozenset({"-f", "--format", "-o", "--output"}),
-    "exec": frozenset({"-a"}),
-    "xargs": frozenset(
-        {
-            "-a",
-            "--arg-file",
-            "-d",
-            "--delimiter",
-            "-E",
-            "--eof",
-            "-I",
-            "--replace",
-            "-L",
-            "--max-lines",
-            "-n",
-            "--max-args",
-            "-P",
-            "--max-procs",
-            "-s",
-            "--max-chars",
-        }
-    ),
-}
-_ENV_OPTIONS_WITH_VALUE = frozenset({"-u", "--unset", "-C", "--chdir"})
-_ENV_OPTIONS_WITH_STRING = frozenset({"-S", "--split-string"})
-_ENV_INLINE_STRING_PREFIXES = ("--unset=", "--chdir=", "--split-string=")
 
 
 def _is_assignment(arg: str) -> bool:
     """Return True for shell ``NAME=value`` environment assignments."""
     return _ASSIGNMENT_RE.match(arg) is not None
-
-
-def _is_quote_noise(arg: str) -> bool:
-    """Return True for fragments left behind by malformed or unbalanced quoting."""
-    return bool(arg) and all(char in "'\"" for char in arg)
 
 
 def _command_name(arg: str) -> str:
@@ -310,132 +273,6 @@ def _split_command_text(cmd_str: str) -> list[list[str]]:
     return _iter_command_segments(_strip_redirections(_tokenize_command(cmd_str)))
 
 
-def _is_bundled_short_flag(arg: str, flag: str) -> bool:
-    """Return True when *flag* is bundled in a short option cluster such as ``-lc``."""
-    if not arg.startswith("-") or arg.startswith("--"):
-        return False
-    cluster = arg[1:]
-    return bool(cluster) and cluster.isalpha() and flag in cluster
-
-
-def _shell_wrapper_payload(args: Sequence[str]) -> str | None:
-    """Return the command string passed to a shell wrapper's ``-c`` option."""
-    for index, arg in enumerate(args):
-        if _is_bundled_short_flag(arg, "c"):
-            return args[index + 1] if index + 1 < len(args) else None
-        if not arg.startswith("-"):
-            return None
-    return None
-
-
-def _wrapper_payload_segments(name: str, args: Sequence[str]) -> list[list[str]] | None:
-    """Return the simple commands wrapped by a shell keyword or prefix launcher."""
-    if name == "eval":
-        return _split_command_text(" ".join(args)) if args else None
-    if name == "command":
-        # ``-v``/``-V`` only resolve how a name would be interpreted.
-        for index, arg in enumerate(args):
-            if arg in ("-v", "-V"):
-                return None
-            if arg == "--":
-                return [list(args[index + 1 :])] if index + 1 < len(args) else None
-            if arg.startswith("-") and arg != "-":
-                continue
-            return [list(args[index:])]
-        return None
-    if name == "env":
-        index = 0
-        while index < len(args):
-            arg = args[index]
-            if _is_quote_noise(arg) or arg == "--":
-                index += 1
-                continue
-            if arg in _ENV_OPTIONS_WITH_VALUE:
-                index += 2
-                continue
-            if arg in _ENV_OPTIONS_WITH_STRING:
-                if index + 1 >= len(args):
-                    return None
-                return _split_command_text(args[index + 1])
-            if arg.startswith(_ENV_INLINE_STRING_PREFIXES):
-                if arg.startswith("--split-string="):
-                    return _split_command_text(arg.split("=", 1)[1])
-                index += 1
-                continue
-            if (arg.startswith("-") and arg != "-") or _is_assignment(arg):
-                index += 1
-                continue
-            return [list(args[index:])]
-        return None
-
-    options_with_value = _WRAPPER_OPTIONS_WITH_VALUE.get(name, frozenset())
-    index = 0
-    while index < len(args):
-        arg = args[index]
-        if arg == "--":
-            index += 1
-            break
-        if arg in options_with_value:
-            index += 2
-            continue
-        if arg.startswith("-") and arg != "-":
-            index += 1
-            continue
-        break
-    return [list(args[index:])] if index < len(args) else None
-
-
-def _unwrap_command_segments(
-    segments: Sequence[Sequence[str]], depth: int = 0
-) -> list[list[str]]:
-    """Return leaf simple commands after descending every wrapper prefix."""
-    leaves: list[list[str]] = []
-    for segment in segments:
-        if depth > 6:
-            continue
-        index = 0
-        while index < len(segment) and _is_assignment(segment[index]):
-            index += 1
-        if index >= len(segment):
-            continue
-        tokens = list(segment[index:])
-        name = _command_name(tokens[0])
-        args = tokens[1:]
-        if name in _SHELL_WRAPPERS:
-            payload = _shell_wrapper_payload(args)
-            if payload is not None:
-                leaves.extend(
-                    _unwrap_command_segments(
-                        _split_command_text(payload), depth=depth + 1
-                    )
-                )
-            continue
-        if name == "env" or name in _COMMAND_WRAPPERS:
-            wrapped = _wrapper_payload_segments(name, args)
-            if wrapped is not None:
-                leaves.extend(_unwrap_command_segments(wrapped, depth=depth + 1))
-            elif name == "env":
-                # A bare ``env`` is itself a dump candidate, not a launcher.
-                leaves.append(tokens)
-            continue
-        leaves.append(tokens)
-    return leaves
-
-
-def _iter_unwrapped_commands(cmd_str: str) -> list[list[str]]:
-    """Return every leaf simple command in *cmd_str*, unwrapping shell prefixes."""
-    return _unwrap_command_segments(_split_command_text(cmd_str))
-
-
-def _path_parts(path_text: str) -> tuple[str, ...]:
-    """Return normalized path components without ``.`` or empty segments."""
-    try:
-        normalized = os.path.normpath(path_text)
-    except (TypeError, ValueError):
-        return ()
-    return tuple(part for part in Path(normalized).parts if part not in ("", "."))
-
-
 def _noisy_directory_in_parts(parts: Sequence[str]) -> str | None:
     """Return the first blocked cache/vendor directory component in *parts*."""
     for index, part in enumerate(parts):
@@ -452,25 +289,6 @@ def _lockfile_reason(target: str, name: str) -> str:
         f"'{target}' is a generated lockfile ('{name}'); "
         f"read the manifest '{manifest}' instead"
     )
-
-
-def _blocked_path_parts_match(
-    parts: Sequence[str], blocked_path: str | Path
-) -> str | None:
-    """Return the matched blocked path entry when *parts* falls under it."""
-    entry_text = str(blocked_path).strip()
-    if not entry_text:
-        return None
-    entry_parts = _path_parts(entry_text)
-    if not entry_parts:
-        return None
-    if str(blocked_path).startswith(("/", "~")):
-        return entry_text if tuple(parts[: len(entry_parts)]) == entry_parts else None
-    width = len(entry_parts)
-    for start in range(len(parts) - width + 1):
-        if tuple(parts[start : start + width]) == entry_parts:
-            return entry_text
-    return None
 
 
 def _resolve_blocked_path(blocked_path: str | Path, ws_resolved: Path) -> Path | None:
@@ -550,56 +368,8 @@ def _check_blocked_read_path(
     return _allowed()
 
 
-def _dump_target_reason(
-    target: str,
-    blocked_paths: Sequence[str | Path] | None,
-    *,
-    nudges: bool = True,
-) -> GuardrailDecision:
-    """Classify a path passed to a file-dump command."""
-    parts = _path_parts(target)
-    if not parts:
-        return _allowed()
-    name = parts[-1]
-    if nudges and name in GENERATED_LOCKFILE_MANIFESTS:
-        return GuardrailDecision(
-            allowed=False,
-            reason=_lockfile_reason(target, name),
-            category="lockfile_redirect",
-            is_nudge=True,
-        )
-    noisy = _noisy_directory_in_parts(parts)
-    if noisy is not None:
-        return GuardrailDecision(
-            allowed=False,
-            reason=(
-                f"'{target}' is inside noisy cache/vendor directory '{noisy}', "
-                "which is blocked by guardrails"
-            ),
-            category="noisy_dir",
-        )
-    for blocked in blocked_paths or []:
-        matched = _blocked_path_parts_match(parts, blocked)
-        if matched is not None:
-            return GuardrailDecision(
-                allowed=False,
-                reason=(
-                    f"'{target}' matches configured blocked path '{matched}' "
-                    "from blocked_paths"
-                ),
-                category="blocked_path",
-            )
-    return _allowed()
-
-
-def _check_dump_command(
-    command: str,
-    args: Sequence[str],
-    blocked_paths: Sequence[str | Path] | None,
-    *,
-    nudges: bool = True,
-) -> GuardrailDecision:
-    """Check paths passed to a file-dump command such as ``cat`` or ``head``."""
+def _check_dump_command(command: str, args: Sequence[str]) -> GuardrailDecision:
+    """Check paths passed to a file-dump command for generated lockfiles."""
     index = 0
     while index < len(args):
         arg = args[index]
@@ -609,13 +379,16 @@ def _check_dump_command(
         if arg.startswith("-") and arg != "-":
             index += 1
             continue
-        decision = _dump_target_reason(arg, blocked_paths, nudges=nudges)
-        if not decision.allowed:
+        name = os.path.basename(os.path.normpath(arg))
+        if name in GENERATED_LOCKFILE_MANIFESTS:
             return GuardrailDecision(
                 allowed=False,
-                reason=f"File-dump command '{command}' is blocked: {decision.reason}",
-                category=decision.category,
-                is_nudge=decision.is_nudge,
+                reason=(
+                    f"File-dump command '{command}' is blocked: "
+                    f"{_lockfile_reason(arg, name)}"
+                ),
+                category="lockfile_redirect",
+                is_nudge=True,
             )
         index += 1
     return _allowed()
@@ -753,13 +526,11 @@ def _is_broad_find(args: Sequence[str], workspace: str | Path | None = None) -> 
 def _check_resource_tokens(
     tokens: Sequence[str],
     *,
-    blocked_paths: Sequence[str | Path] | None,
     rg_available: bool,
     fd_available: bool,
     workspace: str | Path | None,
-    nudges: bool = True,
 ) -> GuardrailDecision:
-    """Inspect one already-unwrapped simple command for blocked resource access."""
+    """Inspect one simple command for redirect-nudge candidates."""
     index = 0
     while index < len(tokens) and _is_assignment(tokens[index]):
         index += 1
@@ -770,8 +541,8 @@ def _check_resource_tokens(
     args = tokens[index + 1 :]
 
     if name in _FILE_DUMP_COMMANDS:
-        return _check_dump_command(name, args, blocked_paths, nudges=nudges)
-    if nudges and name in _GREP_COMMANDS:
+        return _check_dump_command(name, args)
+    if name in _GREP_COMMANDS:
         if rg_available and _is_broad_recursive_grep(args, workspace):
             return GuardrailDecision(
                 allowed=False,
@@ -783,7 +554,7 @@ def _check_resource_tokens(
                 is_nudge=True,
             )
         return _allowed()
-    if nudges and name == "find" and fd_available and _is_broad_find(args, workspace):
+    if name == "find" and fd_available and _is_broad_find(args, workspace):
         return GuardrailDecision(
             allowed=False,
             reason=(
@@ -799,21 +570,20 @@ def _check_resource_tokens(
 def _check_resource_command(
     cmd_str: str,
     *,
-    blocked_paths: Sequence[str | Path] | None,
     rg_available: bool,
     fd_available: bool,
     workspace: str | Path | None = None,
     nudges: bool = True,
 ) -> GuardrailDecision:
-    """Inspect every unwrapped command for blocked dumps and unbounded searches."""
-    for tokens in _iter_unwrapped_commands(cmd_str):
+    """Inspect every simple command for lockfile dumps and unbounded searches."""
+    if not nudges:
+        return _allowed()
+    for tokens in _split_command_text(cmd_str):
         decision = _check_resource_tokens(
             tokens,
-            blocked_paths=blocked_paths,
             rg_available=rg_available,
             fd_available=fd_available,
             workspace=workspace,
-            nudges=nudges,
         )
         if not decision.allowed:
             return decision
@@ -877,7 +647,6 @@ def _evaluate_command_safety(
     command: str,
     *,
     custom_denied: list[str] | None = None,
-    blocked_paths: list[str | Path] | None = None,
     rg_available: bool | None = None,
     fd_available: bool | None = None,
     workspace: str | Path | None = None,
@@ -898,7 +667,6 @@ def _evaluate_command_safety(
 
     resource_decision = _check_resource_command(
         cmd_str,
-        blocked_paths=blocked_paths,
         rg_available=_tool_available(rg_available, "rg"),
         fd_available=_tool_available(fd_available, "fd", "fdfind"),
         workspace=workspace,
@@ -944,7 +712,6 @@ def is_command_safe(
     decision = _evaluate_command_safety(
         command,
         custom_denied=custom_denied,
-        blocked_paths=blocked_paths,
         rg_available=rg_available,
         fd_available=fd_available,
         workspace=workspace,
@@ -1137,7 +904,6 @@ def evaluate_permission_request(
         decision = _evaluate_command_safety(
             cmd_candidate,
             custom_denied=list(custom_denied or ()),
-            blocked_paths=list(blocked_paths or ()),
             rg_available=rg_available,
             fd_available=fd_available,
             workspace=cwd,
@@ -1204,7 +970,7 @@ def main(argv: list[str] | None = None) -> None:
         "--block-path",
         action="append",
         default=[],
-        help="Workspace-relative path to block from reads and file dumps (repeatable)",
+        help="Workspace-relative path to block from direct file access (repeatable)",
     )
     parser.add_argument(
         "--deny-cmd", action="append", default=[], help="Custom denied command pattern"
