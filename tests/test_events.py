@@ -332,6 +332,69 @@ def test_turn_event_tracker_preserves_tool_name() -> None:
     assert "name" not in by_id["tc-unnamed"]
 
 
+@pytest.mark.parametrize("status", ["pending", "in_progress"])
+def test_turn_event_tracker_reconciles_non_terminal_status_with_content(
+    status: str,
+) -> None:
+    """AC-1: non-terminal calls with content are reconciled to completed at end_turn."""
+    tracker = TurnEventTracker(initial_prompt="Initial prompt")
+    tracker.begin_turn("Turn 1")
+    tracker.recorder.add_tool_call("tc-1", "Read file", "read")
+    tracker.recorder.update_tool_call("tc-1", status=status, content="file contents")
+
+    summary = tracker.end_turn("end_turn")
+
+    assert summary.tool_calls[0]["status"] == "completed"
+    assert summary.tool_calls[0]["content"] == "file contents"
+
+
+@pytest.mark.parametrize("status", ["pending", "in_progress"])
+def test_turn_event_tracker_reconciles_non_terminal_status_with_raw_output(
+    status: str,
+) -> None:
+    """AC-1: non-terminal calls with raw_output (even empty) reconcile to completed."""
+    tracker = TurnEventTracker(initial_prompt="Initial prompt")
+    tracker.begin_turn("Turn 1")
+    tracker.recorder.add_tool_call("tc-1", "Read file", "read")
+    tracker.recorder.update_tool_call("tc-1", status=status, raw_output={})
+
+    summary = tracker.end_turn("end_turn")
+
+    assert summary.tool_calls[0]["status"] == "completed"
+
+
+@pytest.mark.parametrize("status", ["failed", "error", "cancelled"])
+def test_turn_event_tracker_preserves_terminal_failure_with_output(
+    status: str,
+) -> None:
+    """AC-2: terminal failure statuses are never masked even with output present."""
+    tracker = TurnEventTracker(initial_prompt="Initial prompt")
+    tracker.begin_turn("Turn 1")
+    tracker.recorder.add_tool_call("tc-1", "Run command", "execute")
+    tracker.recorder.update_tool_call(
+        "tc-1", status=status, content="stderr text", raw_output={"exit": 1}
+    )
+
+    summary = tracker.end_turn("end_turn")
+
+    assert summary.tool_calls[0]["status"] == status
+    assert summary.tool_calls[0]["content"] == "stderr text"
+    assert summary.tool_calls[0]["raw_output"] == {"exit": 1}
+
+
+@pytest.mark.parametrize("status", ["pending", "in_progress"])
+def test_turn_event_tracker_keeps_non_terminal_without_output(status: str) -> None:
+    """AC-3: non-terminal calls with neither content nor raw_output stay non-terminal."""
+    tracker = TurnEventTracker(initial_prompt="Initial prompt")
+    tracker.begin_turn("Turn 1")
+    tracker.recorder.add_tool_call("tc-1", "Read file", "read")
+    tracker.recorder.update_tool_call("tc-1", status=status, content="   ")
+
+    summary = tracker.end_turn("end_turn")
+
+    assert summary.tool_calls[0]["status"] == status
+
+
 @pytest.mark.parametrize(
     "tool_call",
     [
