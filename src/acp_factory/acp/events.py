@@ -340,6 +340,7 @@ class _TurnTranscriptRecorder(TranscriptRecorder):
 
 
 _DENIED_PERMISSION_OUTCOMES: frozenset[str] = frozenset({"denied", "cancelled"})
+_NON_TERMINAL_TOOL_CALL_STATUSES = frozenset({"pending", "in_progress"})
 _PERMISSIONS_SLOT_TITLE = "__ACP_FACTORY_PERMISSIONS_SLOT__"
 _PERMISSIONS_SLOT_LINE = f"- ✅ **{_PERMISSIONS_SLOT_TITLE}** (slot) — approved"
 
@@ -550,11 +551,17 @@ class TurnEventTracker:
                 if isinstance(content_list, list)
                 else str(content_list or "")
             )
+            status = tc.get("status", "completed")
+            if status in _NON_TERMINAL_TOOL_CALL_STATUSES and (
+                content_str or tc.get("raw_output") is not None
+            ):
+                # Servers may drop the terminal tool_call_update; if output arrived, the call ran.
+                status = "completed"
             rec_entry: dict[str, Any] = {
                 "id": tc_id,
                 "title": tc.get("title", ""),
                 "kind": tc.get("kind", ""),
-                "status": tc.get("status", "completed"),
+                "status": status,
                 "raw_input": tc.get("raw_input"),
                 "content": content_str,
                 "raw_output": tc.get("raw_output"),
