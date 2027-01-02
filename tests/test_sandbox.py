@@ -644,7 +644,7 @@ def test_wrap_auto_mounts_custom_uv_python_dirs_read_only(
     ws = tmp_path / "repo"
     fake_home = tmp_path / "home"
     uv_install_dir = tmp_path / "custom-uv-python"
-    python_bin = tmp_path / "standalone-python" / "cpython-3.13" / "bin"
+    python_bin = fake_home / ".pyenv" / "versions" / "3.13" / "bin"
     for d in (ws, fake_home, uv_install_dir, python_bin, ws / ".venv" / "bin"):
         d.mkdir(parents=True, exist_ok=True)
     target = python_bin / "python"
@@ -868,12 +868,14 @@ def test_wrap_skips_venv_python_symlink_to_non_python_target(
     assert str(secret.resolve()) not in cmd
 
 
+@pytest.mark.parametrize("dir_name", [".ssh", "cpython-3.13-secrets"])
 def test_wrap_skips_venv_python_symlink_outside_toolchain_layout(
     tmp_path: Path,
+    dir_name: str,
 ) -> None:
     ws = tmp_path / "repo"
     fake_home = tmp_path / "home"
-    binary_dir = fake_home / ".ssh" / "bin"
+    binary_dir = fake_home / dir_name / "bin"
     for d in (ws, fake_home, binary_dir, ws / ".venv" / "bin"):
         d.mkdir(parents=True, exist_ok=True)
     target = binary_dir / "python"
@@ -890,7 +892,7 @@ def test_wrap_skips_venv_python_symlink_outside_toolchain_layout(
     cmd = wrap_command(
         ["copilot", "--acp"], SandboxConfig(backend="bwrap"), ctx
     ).command
-    assert str((fake_home / ".ssh").resolve()) not in cmd
+    assert str((fake_home / dir_name).resolve()) not in cmd
 
 
 @pytest.mark.parametrize("target_kind", ["directory", "non_executable_file"])
@@ -1113,7 +1115,7 @@ def test_live_bwrap_mounts_spill_uv_python_and_inline_copilot_home(
     ws = tmp_path / "ws"
     spill_dir = tmp_path / "acp-factory-spill-live"
     custom_uv = tmp_path / "custom-uv"
-    custom_python_bin = tmp_path / "custom-python" / "cpython-3.13" / "bin"
+    custom_python_bin = fake_home / ".pyenv" / "versions" / "3.13" / "bin"
     inline_copilot = tmp_path / "inline-copilot"
     default_copilot = fake_home / ".copilot"
     for d in (
