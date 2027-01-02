@@ -18,7 +18,7 @@ When `guardrails.enabled` is `true` (default), [`FactoryACPClient.start()`](../s
 
 Three denial categories are **redirect nudges** for token economy, not security boundaries: `grep_redirect` (use `rg`), `find_redirect` (use `fd`), and `lockfile_redirect` (read the manifest instead of the lockfile). They are controlled by `[guardrails] nudges` (default `true`), `--no-nudges`, and `FACTORY_GUARDRAILS_NUDGES` (`0`/`false`/`no`/`off` disables nudges; `--no-nudges` takes precedence).
 
-When `nudges = false`, the three nudge checks are skipped in place so non-nudge rules stay enforced: `dangerous_command`, `blocked_path`, `noisy_dir`, and `custom_denied`. Disable nudges (or disable `[guardrails]` under `[sandbox]`) for abort-on-reject agents such as GitHub Copilot CLI, which terminate the entire turn on `reject_once`.
+When `nudges = false`, the three nudge checks are skipped in place so non-nudge rules stay enforced: `dangerous_command`, `blocked_path`, `noisy_dir`, and `custom_denied`. Disable nudges (or disable `[guardrails]` under `[sandbox]`) for abort-on-reject agents such as GitHub Copilot CLI, which terminate the entire turn on `reject_once`. Note that with `nudges = false`, broad recursive `grep -r` / `find` (which ignore `.gitignore`) are permitted even when `rg`/`fd` are installed—without `[sandbox]` masking `.env` files, a workspace-wide `grep -r` can traverse and print `.env` contents.
 
 ### Target Path Filtering (Nudges & `blocked_paths`)
 For file-read requests (`read` / `view`), target paths collected from `ACPTERM_PERMISSION_PATH`, `locations`, and raw-input path fields are checked against:
