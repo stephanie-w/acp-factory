@@ -1,8 +1,8 @@
 # OS Sandboxing Guide (`bwrap` & `podman`)
 
-This guide explains how Linux OS sandboxes work for `acp-factory`, why they complement (and eventually replace most of) userspace filesystem guardrails, and how to test `bwrap` or `podman` across Linux workstations and corporate WSL2 / UBI 10 environments.
+This guide explains how Linux OS sandboxes work for `acp-factory`, why they replace userspace filesystem guardrails, and how to test `bwrap` or `podman` across Linux workstations and corporate WSL2 / UBI 10 environments.
 
-For the architectural decision and trade-offs, see [ADR-0004](adr/0004-os-sandbox-backends.md).
+For the architectural decisions and trade-offs, see [ADR-0004](adr/0004-os-sandbox-backends.md) and [ADR-0006](adr/0006-os-sandbox-assumed-invariant.md).
 
 ---
 
@@ -48,7 +48,7 @@ Omitting `--unshare-net` (or using `podman --network=host`) avoids all four issu
 | Gotcha | Why It Happens | Solution |
 | :--- | :--- | :--- |
 | **1. Agent auth & session state** | `--tmpfs $HOME` hides login tokens, session DBs, and `/run/user/$UID` (desktop keyring/D-Bus) | By default (`use_default_agent_paths = true`), `acp-factory` bind-mounts only the active agent's state dir (`~/.kiro` + `~/.local/share/kiro-cli`, `~/.local/share/opencode`, `~/.copilot`). For Copilot CLI, keyring-backed interactive logins cannot reach D-Bus inside `bwrap`/`podman`: authenticate via `COPILOT_GITHUB_TOKEN` (in `keep_env`) with `use_default_agent_paths = false` so `--tmpfs $HOME` gives every run an ephemeral clean `~/.copilot` (no separate `COPILOT_HOME` needed), or mount file-backed auth state. For AWS SSO, mount only `~/.aws/sso/cache` — never `~/.aws/credentials`. |
-| **2. `uv`, `.venv`, and caches** | `.venv/bin/python` symlinks into `~/.local/share/uv/python/` (or custom `UV_PYTHON_INSTALL_DIR`); `uv`/`rg`/`fd` live in `~/.local/bin` | Run `uv sync --frozen` in `pre` (outside sandbox). `acp-factory` automatically mounts `--ro-bind ~/.local/bin`, `--ro-bind ~/.local/share/uv`, `UV_PYTHON_INSTALL_DIR` / resolved `.venv/bin/python` toolchain roots, and check `spill_dir`, **leaves `~/.cache/uv` unmounted**, and sets `UV_OFFLINE=1`, `UV_CACHE_DIR=/tmp/uv-cache`, `PYTEST_ADDOPTS="-o cache_dir=/tmp/pytest-cache"`, and `RUFF_CACHE_DIR=/tmp/ruff-cache`. |
+| **2. `uv`, `.venv`, and caches** | `.venv/bin/python` symlinks into `~/.local/share/uv/python/` (or custom `UV_PYTHON_INSTALL_DIR`); `uv`/`rg`/`fd` live in `~/.local/bin` | Run `uv sync --frozen` in `pre` (outside sandbox). `acp-factory` automatically mounts `--ro-bind ~/.local/bin`, `--ro-bind ~/.local/share/uv`, `UV_PYTHON_INSTALL_DIR` / resolved `.venv/bin/python` targets under known toolchain roots (`~/.local/share/uv`, `$UV_PYTHON_INSTALL_DIR`, pyenv/mise/asdf/conda), and check `spill_dir`, **leaves `~/.cache/uv` unmounted**, and sets `UV_OFFLINE=1`, `UV_CACHE_DIR=/tmp/uv-cache`, `PYTEST_ADDOPTS="-o cache_dir=/tmp/pytest-cache"`, and `RUFF_CACHE_DIR=/tmp/ruff-cache`. |
 | **3. Git worktrees** | `.worktrees/issue-<id>/.git` is a file pointing to `<main-repo>/.git/worktrees/issue-<id>` | Mount the worktree (`--ro-bind` for `review`, `--bind` for `build`) **and** mount only `<main-repo>/.git` with the same RO/RW mode — keeping the main working tree invisible. |
 | **4. Corporate proxies, TLS & `gh`** | Custom CA bundles or `gh` auth may live under `$HOME` | `--ro-bind /etc /etc` covers `/etc/pki/tls/certs` and `/etc/ssl/certs`; also `--ro-bind` any custom `SSL_CERT_FILE`/`REQUESTS_CA_BUNDLE`. Keep `gh` wrapped by `acp-factory`'s read-only shim and only mount `gh` auth on stages that need it. |
 

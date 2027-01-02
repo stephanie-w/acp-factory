@@ -596,7 +596,7 @@ offline_uv = true                 # Set UV_OFFLINE=1 and /tmp cache dirs inside 
 ```
 
 - `nudges` (default `true`): set `false` to allow token-economy redirect nudges (`grep_redirect`, `find_redirect`, `lockfile_redirect`) while keeping security and containment guardrails enforced; overridable per profile.
-- `[sandbox]` (default `backend = "none"`): wraps spawned ACP agents in kernel-enforced mount/PID isolation (`bwrap` or `podman`) per stage (RO workspace for `triage`/`spec`/`review`/`retro`, RW worktree for `build`), and is verified during `acp-factory audit`. See [`docs/sandboxing.md`](sandboxing.md) and [ADR-0004](adr/0004-os-sandbox-backends.md).
+- `[sandbox]` (default `backend = "none"` for machine-agnostic repo configs; select `bwrap` or `podman` per machine via profile, or run inside an external container—`backend = "none"` emits an `audit` warning and has no userspace containment fallback): wraps spawned ACP agents in kernel-enforced mount/PID isolation (`bwrap` or `podman`) per stage (RO workspace for `triage`/`spec`/`review`/`retro`, RW worktree for `build`), and is verified during `acp-factory audit`. See [`docs/sandboxing.md`](sandboxing.md), [ADR-0004](adr/0004-os-sandbox-backends.md), and [ADR-0006](adr/0006-os-sandbox-assumed-invariant.md).
 
 - `rate_limit_max_retries` (default `1`, `>= 0`): maximum bounded-backoff retries on transient provider rate limits (HTTP 429 / RPM or TPM throttling) before the run defers. `0` defers immediately.
 - `rate_limit_backoff_seconds` (default `5.0`, `>= 0`): base exponential backoff delay (`min(base * 2**retry_idx, 60.0)`, or `min(retry_after, 60.0)` when the provider supplies `Retry-After`). Hard quota/credit exhaustion always aborts with `0` retries without mutating issue labels.

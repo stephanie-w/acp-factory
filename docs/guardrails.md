@@ -1,6 +1,6 @@
 # Security & Execution Guardrails
 
-`acp-factory` uses a **sandbox-first** security model ([ADR-0004](adr/0004-os-sandbox-backends.md)):
+`acp-factory` uses a **sandbox-first** security model ([ADR-0004](adr/0004-os-sandbox-backends.md), [ADR-0006](adr/0006-os-sandbox-assumed-invariant.md)):
 
 - **OS sandbox (`[sandbox]` — `bwrap` / `podman`):** Enforces kernel-level filesystem isolation (`--tmpfs $HOME`, read-only workspaces on `triage`/`spec`/`review`/`retro`, `/dev/null` over `.env`, `runs_dir` hidden outside `retro`, and isolated PID namespaces). See [`docs/sandboxing.md`](sandboxing.md).
 - **Subprocess environment isolation & read-only `gh` shim (`env.py`):** Scrubs host credentials and blocks mutating `gh` commands.
