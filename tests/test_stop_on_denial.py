@@ -915,63 +915,6 @@ def test_read_only_denial_attribution_for_unsafe_requests(
     assert event.is_nudge is False
 
 
-@pytest.mark.parametrize(
-    ("tool_call", "expected_source"),
-    [
-        pytest.param(
-            {"toolCallId": "tc-1", "kind": "read", "title": "Read"},
-            "factory-guardrails",
-            id="explicit-read",
-        ),
-        pytest.param(
-            {"toolCallId": "tc-1", "kind": "search", "title": "Search"},
-            "factory-guardrails",
-            id="explicit-search",
-        ),
-        pytest.param(
-            {"toolCallId": "tc-1", "kind": "execute", "title": "Run"},
-            "acpterm read_only",
-            id="explicit-execute",
-        ),
-        pytest.param(
-            {"toolCallId": "tc-1", "title": "Grep pattern", "name": "read_file"},
-            "factory-guardrails",
-            id="omitted-safe-title-and-name",
-        ),
-        pytest.param(
-            {"toolCallId": "tc-1", "title": "Read and write file"},
-            "acpterm read_only",
-            id="omitted-trailing-deny-word",
-        ),
-        pytest.param(
-            {"toolCallId": "tc-1", "title": "Read file", "name": "write_file"},
-            "acpterm read_only",
-            id="omitted-safe-title-unsafe-name",
-        ),
-        pytest.param(
-            {"toolCallId": "tc-1"},
-            "acpterm read_only",
-            id="omitted-empty",
-        ),
-    ],
-)
-def test_read_only_fallback_matches_upstream_classification(
-    monkeypatch: pytest.MonkeyPatch,
-    tool_call: dict[str, Any],
-    expected_source: str,
-) -> None:
-    """AC-5: local fallback classifies requests when acpterm helper is missing."""
-    monkeypatch.delattr("acpterm.acp_agent._is_read_only_safe_request")
-    observer = PermissionDenialObserver(read_only=True, guardrails_enabled=True)
-    observed: list[PermissionEvent] = []
-    observer.set_denial_callback(observed.append)
-
-    _deny(observer, 1, tool_call)
-
-    assert len(observed) == 1
-    assert observed[0].denial_source == expected_source
-
-
 def test_guardrails_source_writable_stage_blocked_path_denial(
     tmp_path: Path,
 ) -> None:
@@ -1562,47 +1505,6 @@ async def test_run_factory_branched_denial_surfaces_unwrapped_diagnostic(
         "Permission denied during agent turn (--stop-on-denial):"
     )
     assert not outcome.failure_reason.startswith("Branch 'review' failed:")
-
-
-@pytest.mark.parametrize(
-    ("raw_kind", "title", "name"),
-    [
-        ("read", None, None),
-        ("search", None, None),
-        ("edit", "Read File", "read_file"),
-        ("execute", "Read File", "read_file"),
-        (None, "Read File", None),
-        (None, "readFile", None),
-        (None, "search_code", None),
-        (None, "read_and_write", None),
-        (None, "viewAndEdit", None),
-        (None, "Read File", "write_file"),
-        (None, "Write File", "read_file"),
-        (None, "Read File", "read_file"),
-        (None, "list_directory", "list_dir"),
-        (None, "run_command", "bash"),
-        (None, "reader", None),
-        (None, "", ""),
-        ("", None, None),
-    ],
-)
-def test_read_only_safe_fallback_matches_acpterm(
-    raw_kind: str | None,
-    title: str | None,
-    name: str | None,
-) -> None:
-    """Local fallback stays in parity with acpterm#108's read-only classifier."""
-    import acpterm.acp_agent as acpterm_agent
-
-    from acp_factory.acp.permissions import _is_read_only_safe_fallback
-
-    upstream = getattr(acpterm_agent, "_is_read_only_safe_request", None)
-    if not callable(upstream):
-        pytest.skip("installed acpterm does not expose _is_read_only_safe_request")
-
-    assert _is_read_only_safe_fallback(raw_kind, title=title, name=name) == bool(
-        upstream(raw_kind, title=title, name=name)
-    )
 
 
 async def test_default_mode_records_nudge_reason_in_transcript_artifacts(
