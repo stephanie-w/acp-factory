@@ -1133,14 +1133,6 @@ def evaluate_permission_request(
     commands = _extract_permission_commands(
         command, raw_input, path, title, kind=normalized_kind
     )
-    # For command operations and untyped requests, also treat the collected path
-    # text (locations and rawInput path/list keys) as command candidates so
-    # adversarial argv strings smuggled into ``locations``/``path`` fields cannot
-    # bypass command safety.
-    if normalized_kind in _COMMAND_OPERATION_KINDS | _UNTYPED_PERMISSION_KINDS:
-        for candidate_path in target_paths:
-            if candidate_path not in commands:
-                commands.append(candidate_path)
     for cmd_candidate in commands:
         decision = _evaluate_command_safety(
             cmd_candidate,

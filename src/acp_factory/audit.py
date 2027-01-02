@@ -426,10 +426,18 @@ class AuditStreamCollector:
         if not denied_ids:
             return False
         denial_start = next(
-            index
-            for index, (kind, tool_call_id) in enumerate(self._action_order)
-            if kind == "permission" and tool_call_id in denied_ids
+            (
+                index
+                for index, (kind, tool_call_id) in enumerate(self._action_order)
+                if kind == "permission" and tool_call_id in denied_ids
+            ),
+            None,
         )
+        if denial_start is None:
+            # Every recorded permission event is paired with an action-order
+            # entry by ``_record_permission_request``; guard defensively so a
+            # future mismatch degrades to ``False`` rather than raising here.
+            return False
         return any(
             tool_call_id not in denied_ids
             for _, tool_call_id in self._action_order[denial_start + 1 :]

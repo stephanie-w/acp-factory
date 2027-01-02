@@ -1393,7 +1393,6 @@ def test_build_guardrail_evaluator_forwards_arguments(tmp_path: Path) -> None:
 
     ws = tmp_path / "workspace"
     ws.mkdir()
-    (ws / "uv.lock").touch()
 
     evaluator = build_guardrail_evaluator(
         workspace=ws,
@@ -1405,9 +1404,9 @@ def test_build_guardrail_evaluator_forwards_arguments(tmp_path: Path) -> None:
         request_id=1,
         tool_call_id="tc-1",
         kind="execute",
-        title="git push origin main",
-        locations=["git push origin main"],
-        raw_input={},
+        title="Run command",
+        locations=[],
+        raw_input={"command": "git push origin main"},
     )
     decision = evaluator(event)
     assert decision.allowed is False
@@ -1415,32 +1414,42 @@ def test_build_guardrail_evaluator_forwards_arguments(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize("kind", ["execute", "command", "bash", "", "unknown"])
-@pytest.mark.parametrize(
-    "smuggle",
-    [
-        "path",
-        "locations",
-        "raw_input_path",
-        "raw_input_locations_list",
-    ],
-)
-def test_permission_request_denies_command_smuggled_in_path_fields(
-    tmp_path: Path, kind: str, smuggle: str
+@pytest.mark.parametrize("value", ["sudo.txt", "reboot.md", "shutdown.log"])
+def test_permission_request_does_not_deny_benign_locations_as_commands(
+    tmp_path: Path, kind: str, value: str
 ) -> None:
-    """Command text in path fields is routed through command safety for all command-like kinds."""
+    """A benign ACP location is not command-scanned, even with a dangerous token."""
     ws = tmp_path / "workspace"
     ws.mkdir()
+    (ws / value).touch()
 
-    kwargs: dict[str, Any] = {"kind": kind, "cwd": ws}
-    if smuggle == "path":
-        kwargs["path"] = "git push origin main"
-    elif smuggle == "locations":
-        kwargs["locations"] = ["git push origin main"]
-    elif smuggle == "raw_input_path":
-        kwargs["raw_input"] = {"path": "git push origin main"}
-    elif smuggle == "raw_input_locations_list":
-        kwargs["raw_input"] = {"locations": ["git push origin main"]}
+    decision = evaluate_permission_request(kind=kind, locations=[value], cwd=ws)
+    assert decision.allowed is True
 
-    decision = evaluate_permission_request(**kwargs)
-    assert decision.allowed is False
-    assert decision.category == "dangerous_command"
+
+@pytest.mark.parametrize("kind", ["execute", "command", "bash", "", "unknown"])
+@pytest.mark.parametrize("value", ["sudo.txt", "reboot.md", "shutdown.log"])
+def test_permission_request_does_not_deny_benign_raw_input_path_as_command(
+    tmp_path: Path, kind: str, value: str
+) -> None:
+    """A benign rawInput path field is not command-scanned, even with a dangerous token."""
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    (ws / value).touch()
+
+    decision = evaluate_permission_request(kind=kind, raw_input={"path": value}, cwd=ws)
+    assert decision.allowed is True
+
+
+@pytest.mark.parametrize("kind", ["", "unknown"])
+@pytest.mark.parametrize("value", ["sudo.txt", "reboot.md", "shutdown.log"])
+def test_permission_request_does_not_deny_benign_path_untyped(
+    tmp_path: Path, kind: str, value: str
+) -> None:
+    """A benign top-level path is not command-scanned for untyped/unknown kinds."""
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    (ws / value).touch()
+
+    decision = evaluate_permission_request(kind=kind, path=value, cwd=ws)
+    assert decision.allowed is True
