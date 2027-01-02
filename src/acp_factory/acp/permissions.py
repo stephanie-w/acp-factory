@@ -58,49 +58,6 @@ _PASSWORD_FLAG_RE = re.compile(r"(?i)(--password(?:=|\s+))([^\s'\"]+)")
 _MYSQL_PASSWORD_FLAG_RE = re.compile(
     r"(?i)\b(mysql|mariadb|mysqldump)\b([^\n]*?)\s-p([^\s'\"]+)"
 )
-# Local fallback mirroring acpterm's read-only classifier
-# (stephanie-w/acpterm#108, commit 3495809). Parity with
-# ``acpterm.acp_agent._is_read_only_safe_request`` is guarded by
-# ``tests/test_stop_on_denial.py::test_read_only_safe_fallback_matches_acpterm``.
-_READ_ONLY_SAFE_KINDS_FALLBACK: frozenset[str] = frozenset({"read", "search"})
-_READ_ONLY_LEADING_WORDS_FALLBACK: frozenset[str] = frozenset(
-    {"read", "view", "list", "search", "grep", "glob", "find", "inspect"}
-)
-_READ_ONLY_TRAILING_DENY_WORDS_FALLBACK: frozenset[str] = frozenset(
-    {
-        "write",
-        "edit",
-        "delete",
-        "remove",
-        "rm",
-        "del",
-        "exec",
-        "execute",
-        "run",
-        "bash",
-        "shell",
-        "sh",
-        "patch",
-        "apply",
-        "create",
-        "update",
-        "modify",
-        "replace",
-        "append",
-        "insert",
-        "truncate",
-        "overwrite",
-        "move",
-        "mv",
-        "rename",
-        "copy",
-        "chmod",
-        "chown",
-        "kill",
-        "drop",
-        "commit",
-    }
-)
 
 
 @dataclass
@@ -185,92 +142,6 @@ class _ToolCallMetadata:
     raw_input: dict[str, Any] = field(default_factory=dict)
 
 
-def _trailing_words(text: str) -> set[str]:
-    """Split trailing text into lowercase word tokens on separators and camelCase."""
-    tokens: set[str] = set()
-    start = 0
-    for index, char in enumerate(text):
-        if not char.isalnum():
-            if index > start:
-                tokens.add(text[start:index].casefold())
-            start = index + 1
-        elif (
-            index > start
-            and char.isupper()
-            and (text[index - 1].islower() or text[index - 1].isdigit())
-        ):
-            tokens.add(text[start:index].casefold())
-            start = index
-    if start < len(text):
-        tokens.add(text[start:].casefold())
-    return tokens
-
-
-def _has_safe_leading_word(text: str | None) -> bool:
-    """Return whether *text* begins with a conservative read/search verb."""
-    if not text:
-        return False
-    lowered = text.casefold()
-    for word in _READ_ONLY_LEADING_WORDS_FALLBACK:
-        if not lowered.startswith(word):
-            continue
-        index = len(word)
-        if index == len(text):
-            return True
-        next_char = text[index]
-        if not (
-            next_char.isspace()
-            or next_char in "_-/:"
-            or (
-                index + 1 < len(text)
-                and next_char.isupper()
-                and text[index + 1].islower()
-            )
-        ):
-            continue
-        trailing = _trailing_words(text[index:])
-        if trailing & _READ_ONLY_TRAILING_DENY_WORDS_FALLBACK:
-            return False
-        return True
-    return False
-
-
-def _is_read_only_safe_fallback(
-    raw_kind: str | None,
-    *,
-    title: str | None = None,
-    name: str | None = None,
-) -> bool:
-    """Classify a permission request as read/search-safe without acpterm.
-
-    Mirrors ``acpterm.acp_agent._is_read_only_safe_request``
-    (``stephanie-w/acpterm#108``, commit ``3495809``) for environments where
-    the private upstream helper is absent.
-    """
-    if raw_kind:
-        return raw_kind in _READ_ONLY_SAFE_KINDS_FALLBACK
-    if title and name:
-        return _has_safe_leading_word(title) and _has_safe_leading_word(name)
-    if title:
-        return _has_safe_leading_word(title)
-    if name:
-        return _has_safe_leading_word(name)
-    return False
-
-
-def _is_read_only_safe_request(
-    raw_kind: str | None,
-    *,
-    title: str | None = None,
-    name: str | None = None,
-) -> bool:
-    """Delegate to acpterm's read-only classifier, with a local fallback."""
-    upstream = getattr(acpterm_agent, "_is_read_only_safe_request", None)
-    if callable(upstream):
-        return bool(upstream(raw_kind, title=title, name=name))
-    return _is_read_only_safe_fallback(raw_kind, title=title, name=name)
-
-
 def extract_locations(raw_locations: object) -> list[str]:
     """Return non-empty path strings from an ACP ``locations`` array."""
     if not isinstance(raw_locations, list):
@@ -343,7 +214,9 @@ def classify_permission_denial(
     raw_kind = (event.kind or "").strip().lower() or None
     title = event.title or None
     name = event.name or None
-    if read_only and not _is_read_only_safe_request(raw_kind, title=title, name=name):
+    if read_only and not acpterm_agent._is_read_only_safe_request(
+        raw_kind, title=title, name=name
+    ):
         event.denial_source = "acpterm read_only"
         event.denial_reason = (
             "read_only = true hard-denies non-read/search tool kind "
