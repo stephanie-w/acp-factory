@@ -434,6 +434,7 @@ class FactoryRunOutcome:
     budget_breached: bool = False
     report_path: Path | None = None
     build_notes_path: Path | None = None
+    retro_report_path: Path | None = None
     branch_outcomes: list[BranchRunOutcome] = field(default_factory=list)
     permission_denial: PermissionEvent | None = None
 
@@ -2387,6 +2388,11 @@ async def run_factory(
         if run_dir is not None and (run_dir / "implementation-notes.md").is_file()
         else None
     )
+    retro_report_path = (
+        run_dir / "retro-report.md"
+        if run_dir is not None and (run_dir / "retro-report.md").is_file()
+        else None
+    )
     ui.show_final_summary(
         succeeded=succeeded,
         attempts_used=attempts_used,
@@ -2396,6 +2402,7 @@ async def run_factory(
         failure_reason=None if succeeded else failure_reason,
         report_path=report_path,
         build_notes_path=build_notes_path,
+        retro_report_path=retro_report_path,
         failure_kind=(
             str(failure_kind) if not succeeded and failure_kind is not None else None
         ),
@@ -2417,6 +2424,7 @@ async def run_factory(
         budget_breached=budget_breached,
         report_path=report_path,
         build_notes_path=build_notes_path,
+        retro_report_path=retro_report_path,
         branch_outcomes=branch_outcomes,
         permission_denial=permission_denial,
     )

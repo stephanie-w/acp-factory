@@ -698,6 +698,22 @@ class RunArtifactStore:
                         text=notes_text,
                     )
 
+        if config.active_stage == "retro" and last_response_text.strip():
+            cleaned = (
+                _clean_markdown_stage_body(last_response_text)
+                or last_response_text.strip()
+            )
+            report_text = redact_secrets(cleaned)
+            if report_text:
+                (run_dir / "retro-report.md").write_text(report_text, encoding="utf-8")
+                _update_latest_artifact_pointer(
+                    runs_dir,
+                    run_id,
+                    filename="latest-retro.md",
+                    relative_target=Path("retro-report.md"),
+                    text=report_text,
+                )
+
         return run_dir
 
     def prior_build_notes(

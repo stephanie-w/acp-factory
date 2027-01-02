@@ -28,7 +28,7 @@ from .github import (
     list_actionable_issues,
     list_all_factory_issues,
 )
-from .history import list_fleet_run_history, list_run_history
+from .history import list_fleet_run_history, list_run_history, select_retro_runs
 from .inspect import (
     compute_attempt_stats,
     compute_branched_run_stats,
@@ -48,6 +48,7 @@ from .repo import resolve_main_repo_root
 from .resources import load_bundled_text
 from .runner import run_factory
 from .runner.loop import run_branch_review, run_issue_stage
+from .runner.prompts import build_retro_prompt
 from .runner.worktree import (
     GitSyncError,
     WorktreeManager,
@@ -521,6 +522,238 @@ def run_cmd(
         console.print(f"[bold red]Run Error:[/bold red] {_safe_markup(str(exc))}")
         raise typer.Exit(code=1) from exc
 
+    if outcome.retro_report_path:
+        console.print(
+            f"[bold cyan]Retro Report:[/bold cyan] {outcome.retro_report_path}"
+        )
+    raise typer.Exit(code=outcome.exit_code)
+
+
+@app.command("retro")
+def retro_cmd(
+    ctx: typer.Context,
+    targets: Annotated[
+        list[str] | None,
+        typer.Argument(
+            help=(
+                "Explicit run target(s): 'latest' or one or more run IDs / "
+                "unambiguous prefixes."
+            )
+        ),
+    ] = None,
+    last: Annotated[
+        int | None,
+        typer.Option(
+            "--last",
+            "-n",
+            min=1,
+            help="Select the last N matching non-retro runs.",
+        ),
+    ] = None,
+    issue: Annotated[
+        int | None,
+        typer.Option(
+            "--issue",
+            min=1,
+            help="Select non-retro runs belonging to GitHub issue #N.",
+        ),
+    ] = None,
+    branch: Annotated[
+        str | None,
+        typer.Option(
+            "--branch",
+            "-b",
+            help="Select non-retro runs recorded for branch <name>.",
+        ),
+    ] = None,
+    stage: Annotated[
+        str | None,
+        typer.Option(
+            "--stage",
+            "-s",
+            help="Filter selected runs to a single stage (e.g. 'build').",
+        ),
+    ] = None,
+    focus: Annotated[
+        str | None,
+        typer.Option(
+            "--focus",
+            help="Optional focus note appended to the retro prompt.",
+        ),
+    ] = None,
+    workspace: Annotated[
+        Path,
+        typer.Option("--workspace", "-w", help="Target workspace directory."),
+    ] = Path("."),
+    config_file: Annotated[
+        Path | None,
+        typer.Option("--config", "-c", help="Path to configuration file."),
+    ] = None,
+    factory: Annotated[
+        str | None,
+        typer.Option(
+            "--factory",
+            help=(
+                "Named factory manifest to load (mutually exclusive with --config; "
+                "falls back to FACTORY_NAME)."
+            ),
+        ),
+    ] = None,
+    profile: Annotated[
+        str | None,
+        typer.Option(
+            "--profile",
+            help="Named config profile to overlay onto the base config.",
+        ),
+    ] = None,
+    agent: Annotated[
+        str | None,
+        typer.Option(
+            "--agent",
+            "-a",
+            help="acpterm agent name (e.g. 'opencode', 'kiro', 'agy').",
+        ),
+    ] = None,
+    model: Annotated[
+        str | None,
+        typer.Option(
+            "--model",
+            "-m",
+            help="Override the active LLM model for the ACP session.",
+        ),
+    ] = None,
+    verbose: Annotated[
+        bool,
+        typer.Option("--verbose", "-v", help="Log raw ACP JSON-RPC messages."),
+    ] = False,
+    max_tokens: Annotated[
+        int | None,
+        typer.Option(
+            "--max-tokens",
+            min=1,
+            help="Cumulative token cap across all turns in a run (overrides the budget configuration section).",
+        ),
+    ] = None,
+    max_cost: Annotated[
+        float | None,
+        typer.Option(
+            "--max-cost",
+            min=0.0,
+            help="Cumulative cost cap in USD across all turns in a run (overrides the budget configuration section).",
+        ),
+    ] = None,
+    max_turns: Annotated[
+        int | None,
+        typer.Option(
+            "--max-turns",
+            min=1,
+            help="Maximum number of agent turns allowed in a run (overrides the budget configuration section).",
+        ),
+    ] = None,
+    sandbox_backend: _SandboxBackendOption = None,
+    sandbox_image: _SandboxImageOption = None,
+    sandbox_ro_paths: _SandboxRoOption = None,
+    sandbox_rw_paths: _SandboxRwOption = None,
+) -> None:
+    """Run a retrospective against deterministically selected local factory runs."""
+    resolved_workspace = workspace.resolve()
+    try:
+        base_cfg = FactoryConfig.discover(
+            resolved_workspace, config_file, profile=profile, factory=factory
+        )
+    except Exception as exc:
+        console.print(f"[bold red]Configuration Error:[/bold red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    try:
+        records = list_run_history(
+            resolved_workspace,
+            runs_dir=base_cfg.resolve_runs_dir(resolved_workspace),
+        )
+    except Exception as exc:
+        console.print(
+            f"[bold red]Configuration Error:[/bold red] {_safe_markup(str(exc))}"
+        )
+        raise typer.Exit(code=1) from exc
+    try:
+        selected_runs = select_retro_runs(
+            records,
+            targets=tuple(targets or ()),
+            last=last,
+            issue=issue,
+            branch=branch,
+            stage=stage,
+        )
+    except ValueError as exc:
+        console.print(f"[bold red]Selection Error:[/bold red] {_safe_markup(str(exc))}")
+        raise typer.Exit(code=1) from exc
+
+    if not selected_runs:
+        console.print("No matching runs found for retrospective.")
+        raise typer.Exit(code=0)
+
+    budget = ctx.obj or {}
+    eff_max_tokens = max_tokens if max_tokens is not None else budget.get("max_tokens")
+    eff_max_cost = max_cost if max_cost is not None else budget.get("max_cost")
+    eff_max_turns = max_turns if max_turns is not None else budget.get("max_turns")
+
+    try:
+        common_overrides: dict[str, Any] = {
+            "workspace": resolved_workspace,
+            "agent_name": agent,
+            "model": model,
+            "max_tokens": eff_max_tokens,
+            "max_cost": eff_max_cost,
+            "max_turns": eff_max_turns,
+            "sandbox_backend": sandbox_backend,
+            "sandbox_image": sandbox_image,
+            "sandbox_ro_paths": sandbox_ro_paths,
+            "sandbox_rw_paths": sandbox_rw_paths,
+        }
+        if "retro" in base_cfg.stages:
+            cfg = base_cfg.with_overrides(stage="retro", **common_overrides)
+            base_prompt = cfg.task
+        else:
+            base_prompt = load_bundled_text("prompts/retro.md").strip()
+            cfg = base_cfg.with_overrides(
+                task=base_prompt,
+                read_only=True,
+                persona="agents/architect.agent.md",
+                skills=["retro"],
+                **common_overrides,
+            )
+            cfg.active_stage = "retro"
+        cfg = cfg.with_overrides(
+            task=build_retro_prompt(base_prompt, selected_runs, focus=focus)
+        )
+    except Exception as exc:
+        console.print(
+            f"[bold red]Configuration Error:[/bold red] {_safe_markup(str(exc))}"
+        )
+        raise typer.Exit(code=1) from exc
+
+    try:
+        outcome = asyncio.run(
+            run_factory(
+                cfg,
+                resolved_workspace,
+                display=_quiet_display(ctx),
+                verbose=verbose,
+            )
+        )
+    except KeyboardInterrupt as exc:
+        console.print(
+            "\n[yellow]Interrupted by user (SIGINT). Child processes cleaned up.[/yellow]"
+        )
+        raise typer.Exit(code=130) from exc
+    except Exception as exc:
+        console.print(f"[bold red]Retro Error:[/bold red] {_safe_markup(str(exc))}")
+        raise typer.Exit(code=1) from exc
+
+    if outcome.retro_report_path:
+        console.print(
+            f"[bold cyan]Retro Report:[/bold cyan] {outcome.retro_report_path}"
+        )
     raise typer.Exit(code=outcome.exit_code)
 
 

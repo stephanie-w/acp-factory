@@ -371,20 +371,27 @@ Retrospectives close the continuous improvement loop by having an architect agen
 
 ### A. How to Run a Retrospective
 
-You can trigger a retrospective directly via the CLI:
+You can trigger a retrospective directly via the CLI using the dedicated `acp-factory retro` subcommand (which skips pre-flight `git fetch` and injects the selected runs into the Turn-1 prompt):
 
 ```bash
-# Run retro against recent resolved runs_dir artifacts in the current workspace:
-acp-factory run --stage retro
+# Default window: all non-retro runs since the previous completed retro (capped at 20)
+acp-factory retro
+
+# Target specific runs, the last N runs, or runs filtered by issue/branch/stage
+acp-factory retro latest
+acp-factory retro 20261112-120000-abc123
+acp-factory retro --last 5 --stage build --focus "Check retry loops and tool economy"
+acp-factory retro --issue 303
+acp-factory retro --branch factory/issue-303
 
 # Target a specific workspace:
-acp-factory run --stage retro --workspace /path/to/repo
+acp-factory retro --workspace /path/to/repo
 
-# Run an ad-hoc retrospective focusing on a specific run ID:
-acp-factory run \
-  "Execute retro against run <runs-dir>/20261112-120000-abc123 and AGENTS.md" \
-  --stage retro
+# Backwards-compatible: run the configured retro stage through the generic runner
+acp-factory run --stage retro
 ```
+
+Positional `TARGETS...` (`latest` or run IDs/unambiguous prefixes) are mutually exclusive with `--last`, `--issue`, `--branch`, and `--stage`; conflicting or unresolved selectors exit `1` with a `Selection Error`. Explicitly named retro run IDs are allowed, while retro runs are excluded from default and filter selection unless `--stage retro` is passed. If zero runs match, the command prints a no-match message and exits `0` without spawning an agent.
 
 ### B. Structured Run Artifacts & Fast Querying with `jq`
 
@@ -398,6 +405,7 @@ Each execution stores structured artifacts under `<runs-dir>/<run-id>/`, where `
 - **Branched runs (configured `branches`)**: per-branch artifacts live under `prime/attempt-<N>/` (the read-only prime session) and `<branch-slug>/attempt-<N>/` (one directory per configured branch, e.g. `code-reviewer/`, `security-auditor/`). Each branch directory holds only that branch's `transcript.md`, `transcript.json`, `transcript.summary.json`, `check-<N>-<slug>.log`, and optional prompt-check `check-<N>-<slug>/` transcripts, with no duplicated prime turns. Branch slugs are lowercased, sanitized to `[a-zA-Z0-9_-]`, and suffixed (`-2`, `-3`, …) on collision; `prime` is reserved. `run.json` additionally records a `prime` object (`dir`, `session_id`, `session_title`, `agent`, `succeeded`, `attempts_used`, `failure_reason`, `usage`) and a `branches` list (`name`, `dir`, `agent`, `session_id`, `parent_session_id`, `forked`, `succeeded`, `attempts_used`, `failure_reason`, `usage`). `parent_session_id` equals the prime `session_id` only for forked branches; fresh-session fallbacks record `null`. Top-level `usage` aggregates prime plus every branch when the caller does not supply a total.
 - **`report.md`**: Standalone clean Markdown review report (verdict, acceptance-criteria verification, findings, and security audit) written when the `review` stage completes. Non-review stages do not produce it.
 - **`implementation-notes.md`**: Standalone clean Markdown implementation summary (acceptance-criteria test mapping, Before/After evidence, Door & Blast Radius, and tested edge cases) extracted from the builder's response when the `build` stage completes. Non-build stages, or build responses without an `### Implementation Summary`, do not produce it.
+- **`retro-report.md`**: Secret-redacted Markdown retrospective report written when a `retro` run completes (via `acp-factory retro` or `acp-factory run --stage retro`). Non-retro stages and empty retro responses do not produce it.
 
 Every completed non-dry-run execution with at least one attempt refreshes the run directory pointer, regardless of stage:
 - **`<runs-dir>/latest`**: Symlink to the newest run directory (all stages).
@@ -405,6 +413,7 @@ Every completed non-dry-run execution with at least one attempt refreshes the ru
 Stage-specific pointers surface the newest report or notes without scanning run IDs. They live inside `<runs-dir>` and are scoped per issue and/or branch so notes from unrelated runs cannot leak into a review:
 - **`<runs-dir>/latest-report-issue-<n>.md`** / **`latest-report-branch-<slug>.md`**: Symlinks to `<run-id>/report.md` (or a direct copy when the platform refuses symlinks), written for `review` runs. Unscoped `latest-report.md` is used only when neither issue nor branch is known.
 - **`<runs-dir>/latest-build-notes-issue-<n>.md`** / **`latest-build-notes-branch-<slug>.md`**: Symlinks to `<run-id>/implementation-notes.md` (or a direct copy when the platform refuses symlinks), written for `build` runs. An issue build on `factory/issue-<n>` updates both its issue and branch pointers; unscoped `latest-build-notes.md` is used only when neither issue nor branch is known.
+- **`<runs-dir>/latest-retro.md`**: Symlink to `<run-id>/retro-report.md` (or a direct copy when the platform refuses symlinks), updated whenever a `retro` run completes. The pointer is intentionally unscoped because retrospectives span multiple runs across a workspace.
 - Standalone `acp-factory review` only injects prior build notes when the backing build run records the same branch and (when both sides have one) the same `head_sha`, so earlier commits or unrelated branches never attach stale notes.
 
 ```bash

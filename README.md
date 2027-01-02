@@ -293,6 +293,24 @@ Each denial is attributed to the layer that blocked it (`source:` in the diagnos
 
 The diagnostic also prints a `hint:` line with the concrete configuration change that unblocks the call. Intentional guardrail redirect nudges (`uv.lock` → `pyproject.toml`, recursive `grep` → `rg`, broad `find` → `fd`) are exempt by default so the agent can self-correct; any subsequent hard denial still aborts. Pass `--strict-denials` (which implies `--stop-on-denial` on both `run` and `issue`) to abort on every denial, including those redirects.
 
+### 5. Run Targeted Retrospectives
+
+Run a retrospective over deterministically selected local runs without hand-writing a prompt. With no selectors, `acp-factory retro` selects all non-retro runs since the previous completed retro (capped at 20, falling back to the last 20 non-retro runs when no prior retro exists) and exits `0` without spawning an agent when nothing matches:
+
+```bash
+# Default window: non-retro runs since the last completed retro
+acp-factory retro
+
+# Explicit selectors (mutually exclusive with the default window filters)
+acp-factory retro latest
+acp-factory retro 20261201-120000-abc123
+acp-factory retro --last 5 --stage build --focus "Check retry loops"
+acp-factory retro --issue 303
+acp-factory retro --branch factory/issue-303
+```
+
+Positional `TARGETS...` (`latest` or run IDs/prefixes) cannot be combined with `--last`, `--issue`, `--branch`, or `--stage`. Selected runs are injected as a compact Markdown table into the Turn-1 prompt, and `acp-factory retro` skips the pre-flight `git fetch`. A completed retro persists a secret-redacted `<runs-dir>/<run-id>/retro-report.md` and updates the `<runs-dir>/latest-retro.md` pointer (also when invoked via `acp-factory run --stage retro`).
+
 ---
 
 ## Execution Budget Guardrails

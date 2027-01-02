@@ -18,6 +18,7 @@ from .runner.worktree import (
 from .task import budget_usage_from_meta
 
 _SKIP_DIRS = {"latest", "dry-run"}
+DEFAULT_RETRO_LIMIT = 20
 
 
 def _sort_records(records: list[dict[str, Any]]) -> None:
@@ -116,6 +117,145 @@ def list_fleet_run_history(config: FactoryConfig) -> list[dict[str, Any]]:
 
     _sort_records(records)
     return records
+
+
+def _positive_selector_int(value: object, *, name: str) -> int:
+    """Return a positive int selector, rejecting bools, non-ints, and < 1."""
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ValueError(f"{name} must be a positive integer")
+    return value
+
+
+def _stage_filter_allows(record: dict[str, Any], stage: str | None) -> bool:
+    """Return True when a record passes the stage filter and retro exclusion."""
+    record_stage = record.get("stage")
+    if stage is not None and record_stage != stage:
+        return False
+    return not (stage != "retro" and record_stage == "retro")
+
+
+def select_retro_runs(
+    records: Sequence[dict[str, Any]],
+    *,
+    targets: Sequence[str] = (),
+    last: int | None = None,
+    issue: int | None = None,
+    branch: str | None = None,
+    stage: str | None = None,
+    default_limit: int = DEFAULT_RETRO_LIMIT,
+) -> list[dict[str, Any]]:
+    """Select runs for a retrospective from newest-first run metadata records.
+
+    Args:
+        records: Run records ordered newest first (as returned by
+            `list_run_history()`).
+        targets: Explicit ``"latest"`` token or run ID/prefix tokens. Mutually
+            exclusive with the filter flags.
+        last: Optional maximum number of newest matching runs.
+        issue: Optional issue number filter.
+        branch: Optional branch-name filter.
+        stage: Optional stage filter. Retro records are excluded unless
+            ``stage == "retro"``.
+        default_limit: Cap applied only to the default window and ``--last``
+            mode.
+
+    Returns:
+        Selected run records in deterministic order.
+
+    Raises:
+        ValueError: If selectors conflict, values are invalid, or a target
+            cannot be resolved unambiguously.
+    """
+    target_list = list(targets)
+    if target_list and any(value is not None for value in (last, issue, branch, stage)):
+        raise ValueError(
+            "positional targets cannot be combined with --last, --issue, "
+            "--branch, or --stage"
+        )
+    if last is not None:
+        last = _positive_selector_int(last, name="last")
+    if issue is not None:
+        issue = _positive_selector_int(issue, name="issue")
+    if not isinstance(default_limit, bool) and isinstance(default_limit, int):
+        default_cap = _positive_selector_int(default_limit, name="default_limit")
+    else:
+        raise ValueError("default_limit must be a positive integer")
+
+    if target_list:
+        selected: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for raw_token in target_list:
+            if not isinstance(raw_token, str) or not raw_token.strip():
+                raise ValueError("Run ID or prefix target must not be empty")
+            selector = raw_token.strip()
+            if selector == "latest":
+                match = next(
+                    (record for record in records if record.get("stage") != "retro"),
+                    None,
+                )
+                if match is None:
+                    if len(target_list) == 1:
+                        return []
+                    raise ValueError(
+                        "Run ID or prefix not found: 'latest' (no non-retro runs)"
+                    )
+            else:
+                exact = next(
+                    (
+                        record
+                        for record in records
+                        if str(record.get("run_id") or "") == selector
+                    ),
+                    None,
+                )
+                if exact is not None:
+                    match = exact
+                else:
+                    prefix_matches = [
+                        record
+                        for record in records
+                        if str(record.get("run_id") or "").startswith(selector)
+                    ]
+                    if not prefix_matches:
+                        raise ValueError(f"Run ID or prefix not found: {selector}")
+                    if len(prefix_matches) > 1:
+                        listed = ", ".join(
+                            str(record.get("run_id") or "")
+                            for record in prefix_matches[:5]
+                        )
+                        raise ValueError(
+                            f"Ambiguous run ID prefix '{selector}': matches {listed}"
+                        )
+                    match = prefix_matches[0]
+            key = str(match.get("run_id") or "") or str(id(match))
+            if key not in seen:
+                seen.add(key)
+                selected.append(match)
+        return selected
+
+    default_window = last is None and issue is None and branch is None
+    if default_window:
+        pool = list(records)
+        for index, record in enumerate(pool):
+            if record.get("stage") == "retro" and record.get("succeeded") is True:
+                pool = pool[:index]
+                break
+        matching = [record for record in pool if _stage_filter_allows(record, stage)]
+        return matching[:default_cap]
+
+    matching = [record for record in records if _stage_filter_allows(record, stage)]
+    if issue is not None:
+        matching = [
+            record
+            for record in matching
+            if type(record.get("issue_number")) is int
+            and record["issue_number"] == issue
+        ]
+    if branch is not None:
+        matching = [record for record in matching if record.get("branch") == branch]
+    if last is not None:
+        matching = matching[:last]
+    return matching
 
 
 @dataclass(frozen=True, slots=True)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import re
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -415,6 +416,126 @@ def has_existing_spec(task: TaskContext) -> bool:
     if not block:
         return False
     return any(marker in block for marker in _SPEC_MARKERS)
+
+
+_RETRO_TABLE_COLUMNS = (
+    "run_id",
+    "stage",
+    "issue",
+    "branch",
+    "attempts_used",
+    "succeeded",
+    "tokens",
+    "cost",
+    "duration",
+    "failure_reason",
+)
+
+
+def _retro_cell(value: object) -> str:
+    """Render one table-safe cell value, collapsing whitespace and pipes."""
+    if value is None:
+        return "-"
+    text = " ".join(str(value).replace("|", " ").split())
+    return text or "-"
+
+
+def _retro_usage_value(record: Mapping[str, Any], key: str) -> object:
+    usage = record.get("usage")
+    if not isinstance(usage, Mapping):
+        return None
+    return usage.get(key)
+
+
+def _retro_finite_number(value: object) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        return None
+    parsed = float(value)
+    if not math.isfinite(parsed) or parsed < 0.0:
+        return None
+    return parsed
+
+
+def _retro_tokens_cell(record: Mapping[str, Any]) -> str:
+    value = _retro_usage_value(record, "total_tokens")
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return "-"
+    return str(value)
+
+
+def _retro_cost_cell(record: Mapping[str, Any]) -> str:
+    value = _retro_finite_number(_retro_usage_value(record, "total_cost_usd"))
+    return "-" if value is None else f"${value:.4f}"
+
+
+def _retro_duration_cell(record: Mapping[str, Any]) -> str:
+    value = _retro_finite_number(record.get("duration_seconds"))
+    return "-" if value is None else f"{value:.2f}s"
+
+
+def _retro_issue_cell(record: Mapping[str, Any]) -> str:
+    issue = record.get("issue_number")
+    if type(issue) is int:
+        return str(issue)
+    return "-"
+
+
+def _retro_attempts_cell(record: Mapping[str, Any]) -> str:
+    attempts = record.get("attempts_used")
+    if isinstance(attempts, bool) or not isinstance(attempts, int):
+        return "-"
+    return str(attempts)
+
+
+def _retro_succeeded_cell(record: Mapping[str, Any]) -> str:
+    succeeded = record.get("succeeded")
+    if isinstance(succeeded, bool):
+        return "true" if succeeded else "false"
+    return "-"
+
+
+def format_retro_runs_table(records: Sequence[dict[str, Any]]) -> str:
+    """Render selected runs as a compact Markdown table for retro prompts."""
+    lines = [
+        "| " + " | ".join(_RETRO_TABLE_COLUMNS) + " |",
+        "| " + " | ".join("---" for _ in _RETRO_TABLE_COLUMNS) + " |",
+    ]
+    for record in records:
+        cells = [
+            _retro_cell(record.get("run_id")),
+            _retro_cell(record.get("stage")),
+            _retro_issue_cell(record),
+            _retro_cell(record.get("branch")),
+            _retro_attempts_cell(record),
+            _retro_succeeded_cell(record),
+            _retro_tokens_cell(record),
+            _retro_cost_cell(record),
+            _retro_duration_cell(record),
+            _retro_cell(record.get("failure_reason")),
+        ]
+        lines.append("| " + " | ".join(cells) + " |")
+    return "\n".join(lines)
+
+
+def build_retro_prompt(
+    base_prompt: str,
+    selected_runs: Sequence[dict[str, Any]],
+    *,
+    focus: str | None = None,
+) -> str:
+    """Append the selected-runs table and optional focus to a retro prompt."""
+    lines = [
+        base_prompt.strip(),
+        "",
+        f"## Target Runs ({len(selected_runs)} selected)",
+        "",
+        format_retro_runs_table(selected_runs),
+        "",
+        "Inspect these exact runs rather than rescanning unrelated history.",
+    ]
+    if focus is not None and focus.strip():
+        lines.extend(["", "## Focus", "", focus.strip()])
+    return "\n".join(lines)
 
 
 def build_spec_revision_brief(task: TaskContext) -> str:
