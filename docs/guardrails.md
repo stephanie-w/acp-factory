@@ -4,7 +4,7 @@
 
 - **OS sandbox (`[sandbox]` — `bwrap` / `podman`):** Enforces kernel-level filesystem isolation (`--tmpfs $HOME`, read-only workspaces on `triage`/`spec`/`review`/`retro`, `/dev/null` over `.env`, `runs_dir` hidden outside `retro`, and isolated PID namespaces). See [`docs/sandboxing.md`](sandboxing.md).
 - **Subprocess environment isolation & read-only `gh` shim (`env.py`):** Scrubs host credentials and blocks mutating `gh` commands.
-- **Optional ACP permission hook (`acp_factory.runner.guardrails`):** Lightweight token-economy nudges (`rg`/`fd`/lockfiles/noisy dirs/`blocked_paths`) and destructive-command seatbelts (`git push`, `rm -rf`, `gh auth`, `denied_commands`).
+- **Optional ACP permission hook (`acp_factory.runner.guardrails`):** Lightweight token-economy nudges (`rg`/`fd`/lockfiles/noisy dirs/`blocked_paths`) and minimal destructive-command seatbelts (`git push`, `git reset --hard`, `git clean -f`, `gh auth`, plus custom `denied_commands`).
 
 All enforcement lives in the orchestrator—agents cannot disable or bypass these controls.
 
@@ -32,14 +32,8 @@ For file-read requests (`read` / `view`), target paths collected from `ACPTERM_P
 For `execute` / `command` / `bash` and untyped requests, every non-empty candidate from `ACPTERM_PERMISSION_COMMAND`, raw-input `command` / `cmd`, `ACPTERM_PERMISSION_PATH` (command kinds only), and `ACPTERM_PERMISSION_TITLE` is checked against:
 
 - **Built-in dangerous command patterns (`DANGEROUS_COMMAND_PATTERNS`):**
-  - Privilege escalation: `sudo`, `su`, `doas`
-  - Recursive deletion: `rm -rf`, `rm -r`, `rmdir -r`, `unlink -r`
-  - Remote script piping: `curl ... | sh`, `wget ... | bash` (and `zsh`/`dash`/`ash`)
-  - Disk/filesystem formatting: `mkfs*`, `newfs_*`, `wipefs`, `parted`, `fdisk`, `gdisk`, `sgdisk`, `cryptsetup`
-  - Raw device writes: `dd ... of=/dev/...`
   - Destructive or unauthorized git/GitHub operations: `git push`, `git reset --hard`, `git clean -f` / `--force`, `gh auth`
-  - System power commands: `shutdown`, `reboot`, `poweroff`, `init 0`
-  - Output redirection (`>` / `>>`) into system/credential paths (`/dev/sd*`, `/dev/nvme*`, `/etc/`, `/boot/`, `/root/`, `~/.ssh/`, `~/.aws/`, `~/.gnupg/`, `~/.config/gh/`, `~/.config/gcloud/`)
+  - Host-path containment, privilege escalation, local deletion, and system commands are enforced by the OS sandbox ([`docs/sandboxing.md`](sandboxing.md)); add extra rules via `[guardrails].denied_commands` (`custom_denied`) if you need userspace seatbelts without `[sandbox]`.
 - **Lockfile dumps (redirect nudge):** File-dump commands (`cat`, `head`, `tail`, `less`, `more`, `nl`, `sed`, `awk`) targeting generated lockfiles are denied when `nudges = true`. Noisy cache/vendor directories and configured `blocked_paths` are enforced for direct ACP file access, not by shell command scanning.
 - **Broad recursive `grep` redirection (redirect nudge):** When `rg` is on `PATH` and `nudges = true`, workspace-wide recursive `grep`/`egrep`/`fgrep` forms targeting `.`, `./`, `$PWD`, `${PWD}`, or the workspace root are denied in favour of `rg`. Targeted subdirectory scans remain permitted.
 - **Broad `find` redirection (redirect nudge):** When `fd` (or `fdfind`) is on `PATH` and `nudges = true`, workspace-wide `find` invocations without `-maxdepth` (or `-maxdepth > 1`) are denied in favour of `fd`. Shallow or subdirectory scans remain permitted.

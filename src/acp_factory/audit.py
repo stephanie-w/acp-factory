@@ -1884,8 +1884,8 @@ def evaluate_guardrails_probe(
                         ),
                         recommendation=(
                             "Set [guardrails] nudges = false in .factory/config.toml so "
-                            "redirect nudges do not abort turns while keeping security and "
-                            "containment guardrails active."
+                            "redirect nudges do not abort turns while keeping "
+                            "destructive-command seatbelts and blocked_paths active."
                         ),
                     )
                 )
