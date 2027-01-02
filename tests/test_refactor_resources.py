@@ -287,3 +287,24 @@ STATUS: ACCEPTED
     errors, normalized = review_validator.validate_review_text(sample_report)
     assert errors == []
     assert normalized.endswith("STATUS: ACCEPTED\n")
+
+
+def test_refactor_review_report_with_resolved_findings_passes_validate_review() -> None:
+    """A refactor report with a `### Resolved Findings` ledger passes validation."""
+    review_validator = _load_review_validator()
+    sample_report = """\
+### Risk Classification: LOW
+- **Reason**: Internal seam extraction with no public API change.
+
+### Findings
+- None.
+
+### Resolved Findings
+- `[major]` prior seam issue is fixed.
+- `[blocking]` prior test gap is closed.
+
+STATUS: ACCEPTED
+"""
+    errors, normalized = review_validator.validate_review_text(sample_report)
+    assert errors == []
+    assert normalized.endswith("STATUS: ACCEPTED\n")

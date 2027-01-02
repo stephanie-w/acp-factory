@@ -9,7 +9,7 @@ Use this skill during the `review` stage (or review checks) to verify a branch a
 
 ## Resources in This Skill Package
 - **Template**: `templates/review-report.md` — canonical Markdown review report skeleton.
-- **Validation Script**: `scripts/validate_review.py` — deterministic validator verifying `### Risk Classification`, `### Findings`, severity/status consistency, and privacy rules.
+- **Validation Script**: `scripts/validate_review.py` — deterministic validator verifying `### Risk Classification`, `### Findings`, severity/status consistency (scoped to open finding lines under `### Findings`), and privacy rules.
 
 ## 1. Two-Axis Review Procedure
 
@@ -67,3 +67,5 @@ Always classify the change's risk tier based on what the diff touches:
 ## 4. Output Contract
 
 Output ONLY the structured Markdown report matching `templates/review-report.md` ending with the `STATUS:` line (validated by `scripts/validate_review.py`).
+
+On delta review rounds, preserve cross-round traceability with an optional `### Resolved Findings` section after `### Findings` logging prior findings verified fixed (e.g. `- [major] path/to/file.ext:123 resolved by <evidence>`). Severity/status validation only checks list-formatted open finding lines under `### Findings`, so mention of resolved findings in prose or `### Resolved Findings` does not conflict with `STATUS: ACCEPTED`.

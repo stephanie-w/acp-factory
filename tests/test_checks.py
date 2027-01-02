@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import os
 import stat
 from pathlib import Path
@@ -1073,6 +1074,176 @@ def test_all_skill_validators_and_templates_exist_and_work(tmp_path: Path) -> No
         check=False,
     )
     assert res_comb_sec.returncode == 0
+
+
+def _load_review_validator() -> Any:
+    from acp_factory.resources import get_bundled_resources_dir
+
+    script = (
+        get_bundled_resources_dir()
+        / "skills"
+        / "code-reviewer"
+        / "scripts"
+        / "validate_review.py"
+    )
+    spec = importlib.util.spec_from_file_location("validate_review", script)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _review_report(
+    *, findings: str, status: str = "ACCEPTED", extra_sections: str = ""
+) -> str:
+    return (
+        "### Risk Classification: LOW\n"
+        "- **Reason**: Test-only update.\n\n"
+        "### Acceptance Criteria Verification\n"
+        "| ID | Status | Evidence |\n"
+        "| :--- | :--- | :--- |\n"
+        "| AC-1 | PASS | `tests/test_checks.py:1` |\n\n"
+        f"### Findings\n{findings}\n\n"
+        f"{extra_sections}"
+        f"STATUS: {status}\n"
+    )
+
+
+@pytest.mark.parametrize("status", ["ACCEPTED", "PASS"])
+@pytest.mark.parametrize(
+    "findings",
+    [
+        "*(Prior Round-1 findings are resolved: the [major] issue is fixed)*",
+        "- None. (Prior [blocking] fixed.)",
+        "1. `[minor]` `[unambiguous]` `src/app.py:1`\n"
+        "   - **Problem**: Prior [major] regression is fixed.",
+        "Prose mentioning a resolved\n[major] finding on a continuation line.",
+    ],
+)
+def test_validate_review_prose_mentions_do_not_contradict_accepted(
+    status: str, findings: str
+) -> None:
+    validator = _load_review_validator()
+    errors, _ = validator.validate_review_text(
+        _review_report(findings=findings, status=status)
+    )
+    assert errors == []
+
+
+def test_validate_review_earlier_section_mentions_do_not_contradict_accepted() -> None:
+    validator = _load_review_validator()
+    report = (
+        "### Risk Classification: LOW\n"
+        "- **Reason**: Prior [major] and [blocking] findings are resolved.\n\n"
+        "### Findings\n"
+        "- None.\n\n"
+        "STATUS: ACCEPTED\n"
+    )
+    errors, _ = validator.validate_review_text(report)
+    assert errors == []
+
+
+@pytest.mark.parametrize(
+    "extra_sections",
+    [
+        "### Resolved Findings\n"
+        "- `[major]` prior finding is fixed.\n"
+        "1. `[blocking]` prior finding is fixed.\n\n",
+        "### Verified Resolved\n- Prior [blocking] issue fixed.\n\n",
+    ],
+)
+def test_validate_review_resolved_findings_section_passes_accepted(
+    extra_sections: str,
+) -> None:
+    validator = _load_review_validator()
+    errors, _ = validator.validate_review_text(
+        _review_report(findings="- None.", extra_sections=extra_sections)
+    )
+    assert errors == []
+
+
+def test_validate_review_resolved_findings_before_findings_passes_accepted() -> None:
+    validator = _load_review_validator()
+    report = (
+        "### Risk Classification: LOW\n"
+        "- **Reason**: Delta review.\n\n"
+        "### Resolved Findings\n"
+        "- `[major]` prior finding is fixed.\n\n"
+        "### Findings\n"
+        "- None.\n\n"
+        "STATUS: ACCEPTED\n"
+    )
+    errors, _ = validator.validate_review_text(report)
+    assert errors == []
+
+
+@pytest.mark.parametrize("subheading", ["Resolved Findings", "Verified Resolved"])
+def test_validate_review_nested_resolved_subheading_excluded(subheading: str) -> None:
+    validator = _load_review_validator()
+    findings = (
+        "- None.\n\n"
+        f"#### {subheading}\n"
+        "- `[blocking]` prior finding is fixed.\n"
+        "1. `[major]` prior finding is fixed.\n"
+    )
+    errors, _ = validator.validate_review_text(_review_report(findings=findings))
+    assert errors == []
+
+
+@pytest.mark.parametrize("status", ["ACCEPTED", "PASS"])
+@pytest.mark.parametrize(
+    "line",
+    [
+        "1. `[blocking]` `[unambiguous]` `src/app.py:10`",
+        "2) `[major]` `[unambiguous]` `src/app.py:20`",
+        "- `[blocking]` issue",
+        "* [major] issue",
+        "+ **[major]** issue",
+        "- *[blocking]* issue",
+        "- `[MAJOR]` issue",
+        "- [Major]: issue",
+        "- `[blocking]`, issue",
+    ],
+)
+def test_validate_review_open_finding_contradicts_accepted(
+    status: str, line: str
+) -> None:
+    validator = _load_review_validator()
+    errors, _ = validator.validate_review_text(
+        _review_report(findings=line, status=status)
+    )
+    assert errors == [
+        "STATUS is ACCEPTED/PASS, but '[blocking]' or '[major]' findings are listed under '### Findings'. Use 'STATUS: REVISION_NEEDED'."
+    ]
+
+
+def test_validate_review_open_finding_under_non_resolved_subheading_fails() -> None:
+    validator = _load_review_validator()
+    findings = "#### Axis 1\n- `[major]` issue\n"
+    errors, _ = validator.validate_review_text(_review_report(findings=findings))
+    assert errors == [
+        "STATUS is ACCEPTED/PASS, but '[blocking]' or '[major]' findings are listed under '### Findings'. Use 'STATUS: REVISION_NEEDED'."
+    ]
+
+
+def test_validate_review_fenced_code_block_finding_does_not_contradict_accepted() -> (
+    None
+):
+    validator = _load_review_validator()
+    findings = "```markdown\n1. `[blocking]` example\n- [major] example\n```\n"
+    errors, _ = validator.validate_review_text(_review_report(findings=findings))
+    assert errors == []
+
+
+@pytest.mark.parametrize("status", ["REVISION_NEEDED", "NEEDS_HUMAN", "FAIL"])
+def test_validate_review_open_finding_allowed_for_non_accepted_status(
+    status: str,
+) -> None:
+    validator = _load_review_validator()
+    errors, _ = validator.validate_review_text(
+        _review_report(findings="1. `[major]` issue", status=status)
+    )
+    assert errors == []
 
 
 async def test_run_shell_command_forwards_keep_env(tmp_path: Path) -> None:
