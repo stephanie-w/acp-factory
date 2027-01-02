@@ -115,7 +115,7 @@ nudges = false
 
 ```
 
-The `[guardrails]` section supports `enabled`, `nudges`, `allowed_paths`, `blocked_paths`, and `denied_commands`. Named profiles (`.factory/profiles/<name>.toml`) may override any of these under `[guardrails]`; omitting `nudges` in a profile preserves the base value. `nudges = false` disables the token-economy redirect nudges (`grep_redirect`, `find_redirect`, `lockfile_redirect`) while keeping all security and containment guardrails enforced.
+The `[guardrails]` section supports `enabled`, `nudges`, `blocked_paths`, and `denied_commands`. Named profiles (`.factory/profiles/<name>.toml`) may override any of these under `[guardrails]`; omitting `nudges` in a profile preserves the base value. `nudges = false` disables the token-economy redirect nudges (`grep_redirect`, `find_redirect`, `lockfile_redirect`) while keeping all security and containment guardrails enforced.
 
 Run `acp-factory audit --profile work-copilot --json` to validate the merged config
 with the resolved profile agent(s) at zero tokens (preserving ADR-0002: `read_only =

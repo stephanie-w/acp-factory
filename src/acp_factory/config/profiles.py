@@ -268,9 +268,6 @@ class GuardrailsProfileConfig(BaseModel):
     enabled: bool | None = None
     nudges: bool | None = None
     denied_commands: list[str] | None = None
-    allowed_paths: list[str] | None = (
-        None  # Deprecated no-op for backward compatibility.
-    )
     blocked_paths: list[str] | None = None
 
 

@@ -976,13 +976,6 @@ class GuardrailsConfig(BaseModel):
         default_factory=list,
         description="Additional custom command substrings or regex patterns to deny",
     )
-    allowed_paths: list[str] = Field(
-        default_factory=list,
-        description=(
-            "Deprecated no-op retained for config compatibility; filesystem "
-            "containment is enforced by the OS sandbox"
-        ),
-    )
     blocked_paths: list[str] = Field(
         default_factory=list,
         description=(

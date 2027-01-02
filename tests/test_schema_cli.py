@@ -431,10 +431,25 @@ def test_schema_validates_real_samples() -> None:
         ("config", {"checks": {"lint": 42}}),
         ("config", {"checks": {"lint": {"command": 42}}}),
         ("config", {"checks": [{"cmd": "echo hi"}]}),
+        ("profile", {"guardrails": {"allowed_paths": ["/tmp/allowed"]}}),
     ]
     for target, instance in invalid_cases:
         for fmt in ("yaml", "json"):
             _assert_invalid(instance, schemas[(target, fmt)])
+
+
+def test_schema_omits_deprecated_allowed_paths() -> None:
+    """Removed deprecated no-op field is absent from exported schemas."""
+    schemas = _exported_schemas()
+    for fmt in ("yaml", "json"):
+        config_properties = schemas[("config", fmt)]["$defs"]["GuardrailsConfig"][
+            "properties"
+        ]
+        assert "allowed_paths" not in config_properties
+        profile_properties = schemas[("profile", fmt)]["$defs"][
+            "GuardrailsProfileConfig"
+        ]["properties"]
+        assert "allowed_paths" not in profile_properties
 
 
 # ---------------------------------------------------------------------------
