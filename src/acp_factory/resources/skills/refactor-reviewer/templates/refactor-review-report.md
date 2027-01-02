@@ -17,4 +17,7 @@
    - **Fix**: <concrete action to resolve>
 *(Write `- None.` if no findings.)*
 
+### Resolved Findings
+*(Optional, delta review rounds only. Log prior findings verified fixed, e.g. `- [major] path/to/file.ext:123 resolved by <evidence>`. Omit if none.)*
+
 STATUS: <ACCEPTED | REVISION_NEEDED | NEEDS_HUMAN>

@@ -25,10 +25,18 @@ _RISK_HEADING_RE = re.compile(
     re.IGNORECASE | re.MULTILINE,
 )
 _FINDINGS_HEADING_RE = re.compile(
-    r"^###+\s+Findings\b",
+    r"^(#{3,})\s+Findings\b",
     re.IGNORECASE | re.MULTILINE,
 )
-_BLOCKING_OR_MAJOR_RE = re.compile(r"`?\[(?:blocking|major)\]`?", re.IGNORECASE)
+_FINDING_BLOCKING_OR_MAJOR_RE = re.compile(
+    r"^\s*(?:[-*+]|\d+[.)])\s+(?:[*_`]{0,3})\[(?:blocking|major)\](?:[*_`]{0,3})(?=$|\s|[:.,;\u2014\u2013-])",
+    re.IGNORECASE | re.MULTILINE,
+)
+_RESOLVED_SUBHEADING_RE = re.compile(
+    r"^#{4,6}\s+(?:Resolved\s+Findings|Verified\s+Resolved)\b",
+    re.IGNORECASE,
+)
+_HEADING_LINE_RE = re.compile(r"^(#{1,6})\s+")
 _HOST_PATH_RE = re.compile(
     r"(?:/home/[a-zA-Z0-9][a-zA-Z0-9._-]*|/Users/[a-zA-Z0-9][a-zA-Z0-9._-]*)"
 )
@@ -36,6 +44,35 @@ _HOST_PATH_RE = re.compile(
 
 def _mask_code_blocks(text: str) -> str:
     return _CODE_BLOCK_RE.sub(lambda m: " " * len(m.group(0)), text)
+
+
+def _strip_resolved_subsections(section: str) -> str:
+    kept: list[str] = []
+    skip_until_level: int | None = None
+    for line in section.splitlines(keepends=True):
+        heading = _HEADING_LINE_RE.match(line)
+        if heading:
+            level = len(heading.group(1))
+            if skip_until_level is not None and level <= skip_until_level:
+                skip_until_level = None
+            if skip_until_level is None and _RESOLVED_SUBHEADING_RE.match(line):
+                skip_until_level = level
+                continue
+        if skip_until_level is None:
+            kept.append(line)
+    return "".join(kept)
+
+
+def _extract_open_findings_body(masked_body: str) -> str:
+    sections: list[str] = []
+    for match in _FINDINGS_HEADING_RE.finditer(masked_body):
+        level = len(match.group(1))
+        stop_re = re.compile(rf"^#{{1,{level}}}\s+", re.MULTILINE)
+        stop = stop_re.search(masked_body, match.end())
+        section_end = stop.start() if stop else len(masked_body)
+        section = masked_body[match.end() : section_end]
+        sections.append(_strip_resolved_subsections(section))
+    return "\n".join(sections)
 
 
 def validate_review_text(raw_text: str) -> tuple[list[str], str]:
@@ -80,7 +117,8 @@ def validate_review_text(raw_text: str) -> tuple[list[str], str]:
     if not _FINDINGS_HEADING_RE.search(masked_body):
         errors.append("Missing required section '### Findings'.")
 
-    has_blocking_or_major = bool(_BLOCKING_OR_MAJOR_RE.search(masked_body))
+    findings_body = _extract_open_findings_body(masked_body)
+    has_blocking_or_major = bool(_FINDING_BLOCKING_OR_MAJOR_RE.search(findings_body))
     if status_token in ("ACCEPTED", "PASS") and has_blocking_or_major:
         errors.append(
             "STATUS is ACCEPTED/PASS, but '[blocking]' or '[major]' findings are listed under '### Findings'. Use 'STATUS: REVISION_NEEDED'."
