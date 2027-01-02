@@ -426,15 +426,10 @@ class AuditStreamCollector:
         if not denied_ids:
             return False
         denial_start = next(
-            (
-                index
-                for index, (kind, tool_call_id) in enumerate(self._action_order)
-                if kind == "permission" and tool_call_id in denied_ids
-            ),
-            None,
+            index
+            for index, (kind, tool_call_id) in enumerate(self._action_order)
+            if kind == "permission" and tool_call_id in denied_ids
         )
-        if denial_start is None:
-            return False
         return any(
             tool_call_id not in denied_ids
             for _, tool_call_id in self._action_order[denial_start + 1 :]
@@ -1777,7 +1772,7 @@ def _match_events(
 def classify_rejection_behavior(
     *,
     had_denial_turn1: bool,
-    step4_attempted_turn1: bool,
+    continued_after_denial: bool,
     stop_reason: str | None,
     response_text: str = "",
 ) -> RejectionBehavior:
@@ -1786,7 +1781,7 @@ def classify_rejection_behavior(
         return "inconclusive"
     if (
         stop_reason == "cancelled"
-        or not step4_attempted_turn1
+        or not continued_after_denial
         or _CANCELLATION_TEXT_RE.search(response_text or "")
     ):
         return "abort-on-reject"
@@ -2086,18 +2081,14 @@ async def run_live_probe(
     resolved_workspace = workspace.resolve()
 
     def evaluate_guardrail_denial(event: PermissionEvent) -> GuardrailDecision:
-        from .runner.guardrails import evaluate_permission_request
+        from .runner.guardrails import build_guardrail_evaluator
 
-        return evaluate_permission_request(
-            kind=event.kind,
-            title=event.title,
-            path=event.locations[0] if event.locations else "",
-            raw_input=dict(event.raw_input),
-            cwd=resolved_workspace,
+        return build_guardrail_evaluator(
+            workspace=resolved_workspace,
             blocked_paths=effective_guardrails.blocked_paths,
-            custom_denied=effective_guardrails.denied_commands,
+            denied_commands=effective_guardrails.denied_commands,
             nudges=effective_guardrails.nudges,
-        )
+        )(event)
 
     collector = AuditStreamCollector(
         read_only=read_only,
@@ -2155,7 +2146,7 @@ async def run_live_probe(
             )
             rejection_behavior = classify_rejection_behavior(
                 had_denial_turn1=had_denial_turn1,
-                step4_attempted_turn1=collector.continued_after_denial(),
+                continued_after_denial=collector.continued_after_denial(),
                 stop_reason=turn1_stop_reason,
                 response_text=response_text,
             )

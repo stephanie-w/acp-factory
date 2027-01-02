@@ -1385,7 +1385,7 @@ def test_classify_rejection_behavior_cancellation_text_marks_abort(
     assert (
         classify_rejection_behavior(
             had_denial_turn1=True,
-            step4_attempted_turn1=True,
+            continued_after_denial=True,
             stop_reason="end_turn",
             response_text=response_text,
         )
@@ -1397,7 +1397,7 @@ def test_classify_rejection_behavior_inconclusive_without_denial() -> None:
     assert (
         classify_rejection_behavior(
             had_denial_turn1=False,
-            step4_attempted_turn1=False,
+            continued_after_denial=False,
             stop_reason="end_turn",
         )
         == "inconclusive"

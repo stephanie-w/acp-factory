@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import io
+import shutil
 import subprocess
 from pathlib import Path
 from typing import Any, cast
@@ -350,6 +351,14 @@ async def test_fetch_workspace_origin_cases(
         _, target = _setup_remote_and_local(tmp_path)
 
     assert await fetch_workspace_origin(target, offline=offline) is expected
+
+
+async def test_fetch_workspace_origin_raises_on_fetch_failure(tmp_path: Path) -> None:
+    bare, local = _setup_remote_and_local(tmp_path)
+    # Remove the backing object store so ``git fetch --prune origin`` fails.
+    shutil.rmtree(bare)
+    with pytest.raises(GitSyncError, match="Pre-flight sync failed"):
+        await fetch_workspace_origin(local)
 
 
 @pytest.mark.parametrize(

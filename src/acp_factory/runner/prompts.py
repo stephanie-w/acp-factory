@@ -162,11 +162,9 @@ def _format_response_excerpt(
 
 def _format_denied_permissions_section(
     denied_permissions: Sequence[Mapping[str, Any]] | None,
-    *,
-    workspace: Path | None = None,
 ) -> list[str]:
     """Render deduplicated, redacted denial context shared by retry prompts."""
-    denied_items: list[tuple[str, str, str, str, str]] = []
+    denied_items: list[tuple[str, str, str, str]] = []
     seen_denied: set[tuple[str, str, str, str]] = set()
     for entry in denied_permissions or ():
         outcome = str(entry.get("outcome", "denied")).lower()
@@ -175,7 +173,6 @@ def _format_denied_permissions_section(
         kind = str(entry.get("kind") or "tool")
         title = redact_denial_text(str(entry.get("title") or "")).strip()
         source = redact_denial_text(str(entry.get("denial_source") or "").strip())
-        category = str(entry.get("denial_category") or "").strip()
         raw_reason = str(entry.get("denial_reason") or "").strip()
         reason = redact_denial_text(raw_reason) if raw_reason else ""
         if not title:
@@ -189,7 +186,7 @@ def _format_denied_permissions_section(
         dedupe_key = (kind, title, source, reason)
         if dedupe_key not in seen_denied:
             seen_denied.add(dedupe_key)
-            denied_items.append((kind, title, source, category, reason))
+            denied_items.append((kind, title, source, reason))
             if len(denied_items) >= 10:
                 break
 
@@ -202,7 +199,7 @@ def _format_denied_permissions_section(
         "(which may have aborted the turn). Follow the reason/alternative for each "
         "instead of repeating the blocked call:",
     ]
-    for kind, title, source, _category, reason in denied_items:
+    for kind, title, source, reason in denied_items:
         if source and reason:
             lines.append(f"- `{kind}`: `{title}` — denied by `{source}`: {reason}")
         elif source:
@@ -211,20 +208,6 @@ def _format_denied_permissions_section(
             lines.append(f"- `{kind}`: `{title}` — {reason}")
         else:
             lines.append(f"- `{kind}`: `{title}`")
-    has_outside_workspace = any(
-        not source
-        and not category
-        and kind.lower() in ("read", "view", "edit", "write", "delete", "move")
-        and title.startswith("/")
-        for kind, title, source, category, _reason in denied_items
-    )
-    if workspace is not None and has_outside_workspace:
-        resolved_ws = workspace.resolve()
-        lines.append(
-            f"- Active workspace: `{resolved_ws}`. Use workspace-relative paths "
-            f"(e.g. `src/...`, `tests/...`) or `{resolved_ws}/...` for all repository files—"
-            "never copy a parent-repository path prefix from `# Active Skills`."
-        )
     lines.append("")
     return lines
 
@@ -276,7 +259,6 @@ def build_denial_abort_retry_prompt(
     lines.extend(
         _format_denied_permissions_section(
             denied_permissions,
-            workspace=workspace,
         )
     )
     lines.extend(
@@ -352,7 +334,6 @@ def build_retry_prompt(
     lines.extend(
         _format_denied_permissions_section(
             denied_permissions,
-            workspace=workspace,
         )
     )
 

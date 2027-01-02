@@ -205,14 +205,16 @@ def test_schema_cli_output_and_errors(tmp_path: Path) -> None:
     # Writing to a directory fails with exit code 1.
     result = runner.invoke(app, ["schema", "-o", str(tmp_path)])
     assert result.exit_code == 1
-    assert "Schema Error" in result.output
+    assert "Schema Error" in result.stderr
+    assert result.stdout == ""
 
     # A parent path that is a regular file also fails cleanly with exit code 1.
     blocker = tmp_path / "blocker"
     blocker.write_text("not a directory", encoding="utf-8")
     result = runner.invoke(app, ["schema", "-o", str(blocker / "config.yaml")])
     assert result.exit_code == 1
-    assert "Schema Error" in result.output
+    assert "Schema Error" in result.stderr
+    assert result.stdout == ""
 
     # Invalid option values are rejected by Typer validation with exit code 2.
     result = runner.invoke(app, ["schema", "--target", "bogus"])

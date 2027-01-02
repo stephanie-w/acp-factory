@@ -168,7 +168,7 @@ async def test_collect_context_commands_strict_budget_and_skips_failures(
     from acp_factory.runner.orchestrator import _collect_context_commands
 
     result = await _collect_context_commands(
-        ["exit 1", "printf '%0.sA' {1..200}"],
+        ["exit 1", "head -c 200 /dev/zero | tr '\\0' 'A'"],
         tmp_path,
         max_total_chars=80,
     )
@@ -309,7 +309,6 @@ def test_build_denial_abort_retry_prompt_formats_attribution_and_redaction(
     assert (
         "`edit`: `Write file` — denied by `factory-guardrails`: No token here" in prompt
     )
-    assert f"Active workspace: `{tmp_path.resolve()}`" in prompt
     assert "## Instructions" in prompt
     assert "without repeating" in prompt.lower()
     assert "## Failing Check Details" not in prompt
@@ -361,7 +360,6 @@ def test_build_retry_prompt_preserves_denial_section_and_check_details(
     assert (
         "`read`: `(unnamed)` — denied by `factory-guardrails`: blocked path" in prompt
     )
-    assert f"Active workspace: `{tmp_path.resolve()}`" in prompt
 
 
 async def test_collect_context_commands_per_command_max_chars_prevents_starvation(
@@ -373,7 +371,7 @@ async def test_collect_context_commands_per_command_max_chars_prevents_starvatio
 
     verbose = ContextCommandConfig(
         name="Verbose outline",
-        cmd="printf '%0.sA' {1..500}",
+        cmd="head -c 500 /dev/zero | tr '\\0' 'A'",
         max_chars=60,
     )
     secondary = ContextCommandConfig(
@@ -437,7 +435,7 @@ async def test_collect_context_commands_warns_on_budget_exhaustion(
     caplog.set_level(logging.WARNING)
     result = await _collect_context_commands(
         [
-            "printf 'x%.0s' {1..200}",
+            "head -c 200 /dev/zero | tr '\\0' 'x'",
             ContextCommandConfig(name="Second signal", cmd="echo second"),
             "echo third",
         ],

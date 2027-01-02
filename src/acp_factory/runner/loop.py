@@ -52,6 +52,7 @@ from .prompts import (  # noqa: F401
 from .stage_config import resolve_stage_config
 from .verdict_applier import (
     IssueGitHubAdapter,
+    _oscillation_kind,
     apply_dirty_worktree_abort,
     apply_orchestrator_stage,
     apply_oscillation_abort,
@@ -357,9 +358,7 @@ async def run_issue_stage(
             seen_trees = parse_seen_trees(parse_factory_meta(task.factory_block))
             if review_snapshot.tree_sha and review_snapshot.tree_sha in seen_trees:
                 matched_round = seen_trees.index(review_snapshot.tree_sha) + 1
-                kind = (
-                    "no-op retry" if matched_round == len(seen_trees) else "oscillation"
-                )
+                kind = _oscillation_kind(matched_round, seen_trees)
                 failure_reason = (
                     f"Review aborted: detected {kind} - commit "
                     f"{review_snapshot.head_sha} has Git tree "

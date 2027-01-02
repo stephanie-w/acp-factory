@@ -9,9 +9,13 @@ import re
 import shlex
 import shutil
 import sys
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from ..acp.permissions import PermissionEvent
 
 
 @dataclass(frozen=True)
@@ -1129,6 +1133,13 @@ def evaluate_permission_request(
     commands = _extract_permission_commands(
         command, raw_input, path, title, kind=normalized_kind
     )
+    # For command operations, also treat the collected path text (locations and
+    # rawInput path/list keys) as command candidates so adversarial argv strings
+    # smuggled into ``locations``/``path`` fields cannot bypass command safety.
+    if normalized_kind in _COMMAND_OPERATION_KINDS:
+        for candidate_path in target_paths:
+            if candidate_path not in commands:
+                commands.append(candidate_path)
     for cmd_candidate in commands:
         decision = _evaluate_command_safety(
             cmd_candidate,
@@ -1143,6 +1154,53 @@ def evaluate_permission_request(
             return decision
 
     return _allowed()
+
+
+def resolve_guardrails_nudges(configured: bool) -> bool:
+    """Resolve the effective nudges flag, honoring ``FACTORY_GUARDRAILS_NUDGES``.
+
+    The permission hook resolves the flag via ``FACTORY_GUARDRAILS_NUDGES`` (and
+    ``--no-nudges``), but the in-process denial observer previously used only the
+    configured value. This helper keeps both paths aligned so nudges cannot drift.
+    """
+    env_nudges = os.environ.get("FACTORY_GUARDRAILS_NUDGES", "").strip()
+    if env_nudges.lower() in {"0", "false", "no", "off"}:
+        return False
+    if env_nudges.lower() in {"1", "true", "yes", "on"}:
+        return True
+    return configured
+
+
+def build_guardrail_evaluator(
+    *,
+    workspace: Path,
+    blocked_paths: Sequence[str | Path] | None,
+    denied_commands: Sequence[str] | None,
+    nudges: bool = True,
+) -> Callable[[PermissionEvent], GuardrailDecision]:
+    """Build an in-process guardrail evaluator for ACP permission events.
+
+    Shared by :class:`FactoryACPClient` and the audit live-probe so that callers
+    wire ``evaluate_permission_request`` arguments identically (including
+    ``nudges`` resolution via :func:`resolve_guardrails_nudges`).
+    """
+
+    def _evaluate(event: PermissionEvent) -> GuardrailDecision:
+        # ``acpterm`` resolves the hook's ``ACPTERM_PERMISSION_PATH`` from the
+        # first ACP location (then rawInput keys). Mirror that precedence here
+        # so in-process attribution cannot diverge from the hook's decision.
+        return evaluate_permission_request(
+            kind=event.kind,
+            title=event.title,
+            path=event.locations[0] if event.locations else "",
+            raw_input=dict(event.raw_input),
+            cwd=workspace,
+            blocked_paths=blocked_paths,
+            custom_denied=denied_commands,
+            nudges=resolve_guardrails_nudges(nudges),
+        )
+
+    return _evaluate
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -1164,7 +1222,7 @@ def main(argv: list[str] | None = None) -> None:
         action="store_true",
         default=False,
         help=(
-            "Allow token-economy redirect nudges (grep/find/lockfile redirects) "
+            "Disable token-economy redirect nudges (grep/find/lockfile redirects) "
             "while keeping destructive-command seatbelts enforced"
         ),
     )

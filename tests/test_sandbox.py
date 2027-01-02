@@ -735,10 +735,7 @@ def test_wrap_copilot_home_precedence_and_no_fallback_to_default(
     idx = cmd.index(expected_resolved)
     assert cmd[idx - 1] == "--bind"
     assert str(default_dir.resolve()) not in cmd
-    if expected_attr == "inline":
-        assert str(env_dir.resolve()) not in cmd
-    else:
-        assert str(env_dir.resolve()) not in cmd
+    assert str(env_dir.resolve()) not in cmd
 
 
 @pytest.mark.parametrize(

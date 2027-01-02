@@ -160,7 +160,8 @@ class FactoryConfig(BaseModel):
         description=(
             "Optional directory for run artifacts. Relative paths anchor at the main "
             "repository root. FACTORY_RUNS_DIR takes precedence; when unset, a repo-scoped "
-            "directory under the XDG data home is used."
+            "directory under the XDG data home is used. Values resolving inside the "
+            "repository workspace or main root are rejected (see resolve_runs_dir)."
         ),
     )
     resource_dirs: list[str] = Field(

@@ -5200,6 +5200,13 @@ def test_parse_mapping_file_rejects_oversized_and_alias_bomb(tmp_path: Path) -> 
         parse_mapping_file(big, max_size=4)
     with pytest.raises(ValueError, match="positive"):
         parse_mapping_file(big, max_size=0)
+    # A file exactly at ``max_size`` is accepted (size cap is exclusive).
+    assert parse_mapping_file(big, max_size=len(big.read_bytes())) == {"key": "value"}
+
+    # ``max_size=1`` is a valid positive limit for a one-byte YAML file.
+    one = tmp_path / "tiny.yaml"
+    one.write_text("\n", encoding="utf-8")
+    assert parse_mapping_file(one, max_size=1) == {}
 
     bomb = tmp_path / "bomb.yaml"
     aliases = ",".join(["*a"] * 25)

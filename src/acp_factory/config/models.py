@@ -403,6 +403,7 @@ class ContextCommandConfig(BaseModel):
     timeout: int | None = Field(
         default=None,
         ge=1,
+        le=3600,
         description="Optional per-command execution timeout override in seconds.",
     )
 
@@ -1156,7 +1157,7 @@ def _normalize_runs_dir(raw: str | Path, workspace: Path) -> Path:
         resolved = (main_root / candidate).resolve()
 
     workspace_root = workspace.resolve()
-    if resolved == workspace_root or resolved.is_relative_to(workspace_root):
+    if resolved.is_relative_to(workspace_root):
         raise ValueError(
             f"runs_dir/FACTORY_RUNS_DIR ({raw!r}) resolves inside the repository "
             f"workspace ({workspace_root}). Run artifacts must live outside the "
@@ -1165,7 +1166,7 @@ def _normalize_runs_dir(raw: str | Path, workspace: Path) -> Path:
             "(~/.local/share/acp-factory/runs/<slug>-<hash12>) or point to an external "
             "directory such as $RUNNER_TEMP/factory-runs."
         )
-    if resolved == main_root or resolved.is_relative_to(main_root):
+    if resolved.is_relative_to(main_root):
         raise ValueError(
             f"runs_dir/FACTORY_RUNS_DIR ({raw!r}) resolves inside the main repository "
             f"root ({main_root}). Run artifacts must live outside the repository "

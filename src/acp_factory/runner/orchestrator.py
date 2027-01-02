@@ -188,15 +188,9 @@ def _format_denial_abort_failure_reason(
         if outcome and outcome not in ("denied", "cancelled"):
             continue
         kind = str(entry.get("kind") or "tool").strip() or "tool"
-        title = redact_secrets(
-            redact_denial_text(str(entry.get("title") or "").strip())
-        )
-        source = redact_secrets(
-            redact_denial_text(str(entry.get("denial_source") or "").strip())
-        )
-        reason = redact_secrets(
-            redact_denial_text(str(entry.get("denial_reason") or "").strip())
-        )
+        title = redact_denial_text(str(entry.get("title") or "").strip())
+        source = redact_denial_text(str(entry.get("denial_source") or "").strip())
+        reason = redact_denial_text(str(entry.get("denial_reason") or "").strip())
         if not title:
             if not source and not reason:
                 continue

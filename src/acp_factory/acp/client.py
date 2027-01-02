@@ -414,21 +414,14 @@ class FactoryACPClient:
 
     def _evaluate_guardrail_denial(self, event: PermissionEvent) -> GuardrailDecision:
         """Re-evaluate a denied tool call against this client's guardrail policy."""
-        from ..runner.guardrails import evaluate_permission_request
+        from ..runner.guardrails import build_guardrail_evaluator
 
-        # ``acpterm`` resolves the hook's ``ACPTERM_PERMISSION_PATH`` from the
-        # first ACP location (then rawInput keys). Mirror that precedence here
-        # so in-process attribution cannot diverge from the hook's decision.
-        return evaluate_permission_request(
-            kind=event.kind,
-            title=event.title,
-            path=event.locations[0] if event.locations else "",
-            raw_input=dict(event.raw_input),
-            cwd=self.workspace,
+        return build_guardrail_evaluator(
+            workspace=self.workspace,
             blocked_paths=self.guardrails.blocked_paths,
-            custom_denied=self.guardrails.denied_commands,
+            denied_commands=self.guardrails.denied_commands,
             nudges=self.guardrails.nudges,
-        )
+        )(event)
 
     @staticmethod
     def _option_category(option: ConfigOptionLike) -> str | None:

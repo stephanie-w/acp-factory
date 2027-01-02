@@ -264,13 +264,9 @@ def _is_valid_python_toolchain_target(
         return False
     if not target.is_file() or not os.access(target, os.X_OK):
         return False
-    if (
-        install_root == Path("/")
-        or home == install_root
-        or home.is_relative_to(install_root)
-    ):
+    if install_root == Path("/") or home.is_relative_to(install_root):
         return False
-    if _is_under_any(target, system_roots) or _is_under_any(install_root, system_roots):
+    if _is_under_any(target, system_roots):
         return False
     if _is_under_any(target, allowed_roots):
         return True
