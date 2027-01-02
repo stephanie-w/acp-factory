@@ -2088,15 +2088,14 @@ async def run_live_probe(
         effective_resource_dirs.append(bundled)
     resolved_workspace = workspace.resolve()
 
-    def evaluate_guardrail_denial(event: PermissionEvent) -> GuardrailDecision:
-        from .runner.guardrails import build_guardrail_evaluator
+    from .runner.guardrails import build_guardrail_evaluator
 
-        return build_guardrail_evaluator(
-            workspace=resolved_workspace,
-            blocked_paths=effective_guardrails.blocked_paths,
-            denied_commands=effective_guardrails.denied_commands,
-            nudges=effective_guardrails.nudges,
-        )(event)
+    evaluate_guardrail_denial = build_guardrail_evaluator(
+        workspace=resolved_workspace,
+        blocked_paths=effective_guardrails.blocked_paths,
+        denied_commands=effective_guardrails.denied_commands,
+        nudges=effective_guardrails.nudges,
+    )
 
     collector = AuditStreamCollector(
         read_only=read_only,

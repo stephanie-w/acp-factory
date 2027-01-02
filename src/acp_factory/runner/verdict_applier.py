@@ -289,7 +289,7 @@ async def apply_dirty_worktree_abort(
     )
 
 
-def _oscillation_kind(matched_round: int, seen_trees: Sequence[str]) -> str:
+def oscillation_kind(matched_round: int, seen_trees: Sequence[str]) -> str:
     """Classify a repeated tree match as a no-op retry or an A/B oscillation."""
     return "no-op retry" if matched_round == len(seen_trees) else "oscillation"
 
@@ -317,7 +317,7 @@ async def apply_oscillation_abort(
     matching an earlier entry is an A -> B -> A oscillation. Both escalate to
     `factory:needs-human` with zero reviewer tokens.
     """
-    kind = _oscillation_kind(matched_round, seen_trees)
+    kind = oscillation_kind(matched_round, seen_trees)
     section = (
         "## Review Oscillation Escalation\n"
         f"Detected a {kind}: pre-review commit `{head_sha}` has Git tree `{tree_sha}`, "

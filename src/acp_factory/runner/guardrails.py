@@ -1220,9 +1220,7 @@ def main(argv: list[str] | None = None) -> None:
     )
     args = parser.parse_args(argv)
 
-    env_nudges = os.environ.get("FACTORY_GUARDRAILS_NUDGES", "")
-    env_disables_nudges = env_nudges.strip().lower() in {"0", "false", "no", "off"}
-    nudges = not (args.no_nudges or env_disables_nudges)
+    nudges = resolve_guardrails_nudges(not args.no_nudges)
 
     kind = os.environ.get("ACPTERM_PERMISSION_KIND", "").strip().lower()
     title = os.environ.get("ACPTERM_PERMISSION_TITLE", "").strip()
