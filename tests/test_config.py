@@ -3730,6 +3730,23 @@ def test_context_command_config_rejects_non_positive_fields(
         ContextCommandConfig.model_validate({"cmd": "echo hi", field: value})
 
 
+@pytest.mark.parametrize("value", [3600, 1])
+def test_context_command_config_accepts_timeout_within_bounds(value: int) -> None:
+    """ContextCommandConfig accepts timeout in [1, 3600]."""
+    from acp_factory.config import ContextCommandConfig
+
+    cfg = ContextCommandConfig.model_validate({"cmd": "echo hi", "timeout": value})
+    assert cfg.timeout == value
+
+
+def test_context_command_config_rejects_timeout_above_upper_bound() -> None:
+    """ContextCommandConfig rejects timeout > 3600."""
+    from acp_factory.config import ContextCommandConfig
+
+    with pytest.raises(ValidationError):
+        ContextCommandConfig.model_validate({"cmd": "echo hi", "timeout": 3601})
+
+
 def test_context_command_config_parses_from_toml_stage() -> None:
     """TOML stage parsing keeps string entries and parses structured max_chars/timeout."""
     from acp_factory.config import ContextCommandConfig
@@ -5200,7 +5217,7 @@ def test_parse_mapping_file_rejects_oversized_and_alias_bomb(tmp_path: Path) -> 
         parse_mapping_file(big, max_size=4)
     with pytest.raises(ValueError, match="positive"):
         parse_mapping_file(big, max_size=0)
-    # A file exactly at ``max_size`` is accepted (size cap is exclusive).
+    # A file exactly at ``max_size`` is accepted (size cap is inclusive).
     assert parse_mapping_file(big, max_size=len(big.read_bytes())) == {"key": "value"}
 
     # ``max_size=1`` is a valid positive limit for a one-byte YAML file.

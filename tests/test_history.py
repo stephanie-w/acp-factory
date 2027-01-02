@@ -899,6 +899,49 @@ def test_history_cmd_short_with_json_keeps_full_json(tmp_path: Path) -> None:
     assert data[0]["model"] == "deepseek/deepseek-flash"
 
 
+def test_history_cmd_json_preserves_long_strings_without_wrapping(
+    tmp_path: Path,
+) -> None:
+    runs_dir = tmp_path / ".factory" / "runs"
+    long_title = "A" * 200
+    _write_run(
+        runs_dir,
+        "run-long-title",
+        "2026-11-13T16:00:00+00:00",
+        issue_title=long_title,
+    )
+
+    out = StringIO()
+    with patch(
+        "acp_factory.cli.console",
+        new=Console(file=out, force_terminal=False, width=80),
+    ):
+        history_cmd(workspace=tmp_path, limit=10, json_output=True)
+
+    data = json.loads(out.getvalue())
+    assert data[0]["issue_title"] == long_title
+
+
+def test_history_cmd_json_preserves_markup_like_sequences(tmp_path: Path) -> None:
+    runs_dir = tmp_path / ".factory" / "runs"
+    _write_run(
+        runs_dir,
+        "run-markup",
+        "2026-11-13T16:00:00+00:00",
+        issue_title="[red]hello[/red]",
+    )
+
+    out = StringIO()
+    with patch(
+        "acp_factory.cli.console",
+        new=Console(file=out, force_terminal=False, width=200),
+    ):
+        history_cmd(workspace=tmp_path, limit=10, json_output=True)
+
+    data = json.loads(out.getvalue())
+    assert data[0]["issue_title"] == "[red]hello[/red]"
+
+
 @pytest.mark.parametrize("flag", ["--short", "-s"])
 def test_history_cli_short_flag(tmp_path: Path, flag: str) -> None:
     from typer.testing import CliRunner

@@ -1133,10 +1133,11 @@ def evaluate_permission_request(
     commands = _extract_permission_commands(
         command, raw_input, path, title, kind=normalized_kind
     )
-    # For command operations, also treat the collected path text (locations and
-    # rawInput path/list keys) as command candidates so adversarial argv strings
-    # smuggled into ``locations``/``path`` fields cannot bypass command safety.
-    if normalized_kind in _COMMAND_OPERATION_KINDS:
+    # For command operations and untyped requests, also treat the collected path
+    # text (locations and rawInput path/list keys) as command candidates so
+    # adversarial argv strings smuggled into ``locations``/``path`` fields cannot
+    # bypass command safety.
+    if normalized_kind in _COMMAND_OPERATION_KINDS | _UNTYPED_PERMISSION_KINDS:
         for candidate_path in target_paths:
             if candidate_path not in commands:
                 commands.append(candidate_path)
@@ -1159,15 +1160,14 @@ def evaluate_permission_request(
 def resolve_guardrails_nudges(configured: bool) -> bool:
     """Resolve the effective nudges flag, honoring ``FACTORY_GUARDRAILS_NUDGES``.
 
-    The permission hook resolves the flag via ``FACTORY_GUARDRAILS_NUDGES`` (and
-    ``--no-nudges``), but the in-process denial observer previously used only the
-    configured value. This helper keeps both paths aligned so nudges cannot drift.
+    Mirrors the permission hook (:func:`main`), where the env var can only
+    *disable* nudges: a falsey value (``0``/``false``/``no``/``off``) disables
+    them, and any other value leaves the configured value (or ``--no-nudges``)
+    in effect. The env var never re-enables nudges that configuration disabled.
     """
     env_nudges = os.environ.get("FACTORY_GUARDRAILS_NUDGES", "").strip()
     if env_nudges.lower() in {"0", "false", "no", "off"}:
         return False
-    if env_nudges.lower() in {"1", "true", "yes", "on"}:
-        return True
     return configured
 
 

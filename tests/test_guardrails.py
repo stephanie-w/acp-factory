@@ -1348,3 +1348,99 @@ def test_guardrails_hook_nudges_cli_precedence_and_security(
     ):
         guardrails_main(["--no-nudges"])
     assert exc.value.code == 1
+
+
+# ---------------------------------------------------------------------------
+# resolve_guardrails_nudges / build_guardrail_evaluator / path-command routing
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("env_value", "configured", "expected"),
+    [
+        # Falsey env always disables nudges.
+        ("0", True, False),
+        ("false", True, False),
+        ("no", True, False),
+        ("off", True, False),
+        (" FALSE ", True, False),
+        # Truthy/absent env never re-enables nudges config disabled.
+        ("1", False, False),
+        ("true", False, False),
+        ("yes", False, False),
+        ("on", False, False),
+        ("", False, False),
+        # Truthy/absent env leaves the configured value in effect.
+        ("1", True, True),
+        ("true", True, True),
+        ("", True, True),
+    ],
+)
+def test_resolve_guardrails_nudges_matches_hook_semantics(
+    env_value: str, configured: bool, expected: bool
+) -> None:
+    """AC-3: the env var only disables nudges; it never re-enables them."""
+    from acp_factory.runner.guardrails import resolve_guardrails_nudges
+
+    with patch.dict("os.environ", {"FACTORY_GUARDRAILS_NUDGES": env_value}, clear=True):
+        assert resolve_guardrails_nudges(configured) is expected
+
+
+def test_build_guardrail_evaluator_forwards_arguments(tmp_path: Path) -> None:
+    """build_guardrail_evaluator wires evaluate_permission_request consistently."""
+    from acp_factory.acp.permissions import PermissionEvent
+    from acp_factory.runner.guardrails import build_guardrail_evaluator
+
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    (ws / "uv.lock").touch()
+
+    evaluator = build_guardrail_evaluator(
+        workspace=ws,
+        blocked_paths=["secret.txt"],
+        denied_commands=["npm publish"],
+        nudges=False,
+    )
+    event = PermissionEvent(
+        request_id=1,
+        tool_call_id="tc-1",
+        kind="execute",
+        title="git push origin main",
+        locations=["git push origin main"],
+        raw_input={},
+    )
+    decision = evaluator(event)
+    assert decision.allowed is False
+    assert decision.category == "dangerous_command"
+
+
+@pytest.mark.parametrize("kind", ["execute", "command", "bash", "", "unknown"])
+@pytest.mark.parametrize(
+    "smuggle",
+    [
+        "path",
+        "locations",
+        "raw_input_path",
+        "raw_input_locations_list",
+    ],
+)
+def test_permission_request_denies_command_smuggled_in_path_fields(
+    tmp_path: Path, kind: str, smuggle: str
+) -> None:
+    """Command text in path fields is routed through command safety for all command-like kinds."""
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+
+    kwargs: dict[str, Any] = {"kind": kind, "cwd": ws}
+    if smuggle == "path":
+        kwargs["path"] = "git push origin main"
+    elif smuggle == "locations":
+        kwargs["locations"] = ["git push origin main"]
+    elif smuggle == "raw_input_path":
+        kwargs["raw_input"] = {"path": "git push origin main"}
+    elif smuggle == "raw_input_locations_list":
+        kwargs["raw_input"] = {"locations": ["git push origin main"]}
+
+    decision = evaluate_permission_request(**kwargs)
+    assert decision.allowed is False
+    assert decision.category == "dangerous_command"

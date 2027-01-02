@@ -1624,7 +1624,7 @@ def history_cmd(
 
     limited = records[: limit or 50]
     if json_output:
-        console.print(json.dumps(limited, indent=2), soft_wrap=True)
+        console.print(json.dumps(limited, indent=2), soft_wrap=True, markup=False)
         return
 
     if not records:
