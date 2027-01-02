@@ -134,7 +134,6 @@ def test_factory_config_guardrails_schema_defaults() -> None:
     cfg = FactoryConfig()
     assert cfg.guardrails.enabled is True
     assert cfg.guardrails.denied_commands == []
-    assert cfg.guardrails.allowed_paths == []
     assert cfg.guardrails.blocked_paths == []
 
 
@@ -181,7 +180,6 @@ async def test_factory_acp_client_injects_guardrail_hook(tmp_path: Path) -> None
         guardrails=GuardrailsConfig(
             enabled=True,
             denied_commands=["npm publish"],
-            allowed_paths=["/tmp/allowed"],
             blocked_paths=["dist"],
         ),
         deny_runs=True,

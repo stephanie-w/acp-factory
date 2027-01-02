@@ -26,6 +26,7 @@ from acp_factory.config import (
     CheckConfig,
     FactoryConfig,
     GuardrailsConfig,
+    GuardrailsProfileConfig,
     ProfileConfig,
     SandboxConfig,
     StageBranchConfig,
@@ -2961,7 +2962,6 @@ max_output_lines = 80
 [guardrails]
 enabled = true
 denied_commands = ["rm -rf"]
-allowed_paths = ["/tmp/allowed"]
 """,
         encoding="utf-8",
     )
@@ -3057,7 +3057,6 @@ blocked_paths = ["secrets/"]
     assert cfg.retry.max_output_lines == 80
     assert cfg.guardrails.enabled is True
     assert cfg.guardrails.denied_commands == []
-    assert cfg.guardrails.allowed_paths == ["/tmp/allowed"]
     assert cfg.guardrails.blocked_paths == ["secrets/"]
 
     resolved = cfg.resolve_stage("spec", workspace=workspace)
@@ -3069,6 +3068,12 @@ blocked_paths = ["secrets/"]
     assert overridden.active_profile == "work-copilot"
     assert overridden.agent.name == "cli-agent"
     assert overridden.agent.model == "cli-model"
+
+
+def test_guardrails_profile_config_rejects_allowed_paths() -> None:
+    """Removed deprecated no-op field is rejected by GuardrailsProfileConfig."""
+    with pytest.raises(ValidationError):
+        GuardrailsProfileConfig.model_validate({"allowed_paths": ["/tmp/allowed"]})
 
 
 def test_profile_merge_agent_command_derives_name_and_clears(

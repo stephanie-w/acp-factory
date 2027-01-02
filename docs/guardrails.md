@@ -26,7 +26,7 @@ For file-read requests (`read` / `view`), target paths collected from `ACPTERM_P
 - **Noisy cache/vendor directories (`noisy_dir`):** Reads inside `node_modules`, `__pycache__`, `.pytest_cache`, `.ruff_cache`, `.mypy_cache`, `.ty_cache`, `.tox`, `.nox`, and `.git/objects` are denied (checked via workspace-relative path components). `.venv` stays readable by default unless added to `blocked_paths`.
 - **Custom blocked paths (`blocked_path`):** Workspace-relative or absolute paths listed in `[guardrails].blocked_paths` (`--block-path` / `FACTORY_GUARDRAILS_BLOCKED_PATHS`) are denied for direct access and file-dump commands.
 
-*(Host filesystem containment, `.env` masking, `runs_dir` isolation, and read-only stage enforcement are handled by `[sandbox]`, not by `guardrails.py`. `[guardrails].allowed_paths` is retained only as a deprecated no-op for backwards config compatibility.)*
+*(Host filesystem containment, `.env` masking, `runs_dir` isolation, and read-only stage enforcement are handled by `[sandbox]`, not by `guardrails.py`.)*
 
 ### Command Filtering (`is_command_safe`)
 For `execute` / `command` / `bash` and untyped requests, every non-empty candidate from `ACPTERM_PERMISSION_COMMAND`, raw-input `command` / `cmd`, `ACPTERM_PERMISSION_PATH` (command kinds only), and `ACPTERM_PERMISSION_TITLE` is checked against:
