@@ -39,42 +39,11 @@ def _allowed() -> GuardrailDecision:
     return GuardrailDecision(allowed=True)
 
 
-# Built-in patterns for catastrophic, unrecoverable, or unauthorized host operations.
-# Modeled after the headless hard-block rules in coding-ai-resources/pi-extensions/bash-guard.
+# Minimal destructive-git and remote/auth seatbelts. Host filesystem containment,
+# privilege escalation, and destructive local operations are enforced by the OS
+# sandbox ([sandbox] / ADR-0004) rather than userspace shell regexes. Operators can
+# add extra rules via [guardrails].denied_commands.
 DANGEROUS_COMMAND_PATTERNS: list[tuple[re.Pattern[str], str]] = [
-    (
-        re.compile(r"\b(sudo|su|doas)\b", re.IGNORECASE),
-        "Elevated privileges (sudo/su/doas) are strictly disallowed",
-    ),
-    (
-        re.compile(
-            r"\b(rm|rmdir|unlink)\b\s+.*-(?:[a-zA-Z]*r[a-zA-Z]*f|f[a-zA-Z]*r)\b",
-            re.IGNORECASE,
-        ),
-        "Forced recursive deletion (rm -rf) is blocked",
-    ),
-    (
-        re.compile(r"\b(rm|rmdir|unlink)\b\s+.*-[a-zA-Z]*r\b", re.IGNORECASE),
-        "Recursive file deletion (rm -r) is blocked",
-    ),
-    (
-        re.compile(
-            r"\b(curl|wget)\b.*\|\s*(?:ba|z|da|a)?sh\b",
-            re.IGNORECASE,
-        ),
-        "Piping remote scripts into a shell (curl/wget | sh) is blocked",
-    ),
-    (
-        re.compile(
-            r"\b(mkfs(?:\.[a-zA-Z0-9]+)?|newfs_[a-zA-Z0-9]+|wipefs|parted|fdisk|gdisk|sgdisk|cryptsetup)\b",
-            re.IGNORECASE,
-        ),
-        "Filesystem/disk partition formatting commands are blocked",
-    ),
-    (
-        re.compile(r"\bdd\b.*(?:of\s*=\s*/dev/|of=/dev/)", re.IGNORECASE),
-        "Direct raw device overwrite (dd of=/dev/...) is blocked",
-    ),
     (
         re.compile(r"\bgit\s+push\b", re.IGNORECASE),
         "Git push is reserved for human/orchestrator control and blocked for agents",
@@ -89,20 +58,6 @@ DANGEROUS_COMMAND_PATTERNS: list[tuple[re.Pattern[str], str]] = [
             re.IGNORECASE,
         ),
         "Forced git clean is blocked",
-    ),
-    (
-        re.compile(
-            r"\b(shutdown|reboot|poweroff|init\s+0)\b",
-            re.IGNORECASE,
-        ),
-        "System shutdown or reboot commands are blocked",
-    ),
-    (
-        re.compile(
-            r"(?:>|>>)\s*(?:/dev/sd[a-z]|/dev/nvme|/etc/|/boot/|/root/|~?/\.ssh/|~?/\.aws/|~?/\.gnupg/|~?/\.config/gh/|~?/\.config/gcloud/)",
-            re.IGNORECASE,
-        ),
-        "Output redirection targeting system or sensitive host credential paths is blocked",
     ),
     (
         re.compile(r"\bgh\s+auth\b", re.IGNORECASE),

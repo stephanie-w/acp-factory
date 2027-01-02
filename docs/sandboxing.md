@@ -231,6 +231,6 @@ acp-factory audit --sandbox none --json
 OS sandboxing (`[sandbox]`, or running inside an external container with `backend = "none"`) is the **sole filesystem and write-isolation boundary** for `acp-factory`:
 
 - **Removed from `guardrails.py`:** Userspace host path containment (`outside_workspace`, `SENSITIVE_HOST_PATHS`), `.env` read regexes, `env_dump` inspection, `runs_dir` path checks, and `deny_writes` file-kind blocking are all gone—enforced at the kernel level by the sandbox mount table and `env.py`.
-- **Remaining in `guardrails.py` (optional):** Lightweight token-economy nudges (`uv.lock`, `node_modules`, broad `find .` / `grep -r .`, `blocked_paths`) and destructive-git / remote seatbelts (`git push`, `gh auth`, `rm -rf`).
+- **Remaining in `guardrails.py` (optional):** Lightweight token-economy nudges (`uv.lock`, `node_modules`, broad `find .` / `grep -r .`, `blocked_paths`) and minimal destructive-git / remote seatbelts (`git push`, `git reset --hard`, `git clean -f`, `gh auth`).
 - **Opting out under `[sandbox]`:** Because `bwrap`/`podman` hides `~/.ssh`, `~/.git-credentials`, and `~/.config/gh` under `--tmpfs $HOME` and `env.py` already scrubs secrets, sets `RIPGREP_CONFIG_PATH`, and wraps `gh` read-only, you can cleanly set `[guardrails] enabled = false` in your sandbox profile (`~/.acp-factory/profiles/bwrap.toml`) to eliminate hook latency and regex false positives.
 - **Unsandboxed warning:** When `sandbox.backend = "none"`, `acp-factory audit` emits a `WARN` noting that host filesystem isolation is not enforced by `acp-factory`.
