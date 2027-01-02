@@ -519,7 +519,7 @@ def test_review_stage_declares_prime_branches_and_branch_concurrency(
     config_path = (
         get_bundled_resources_dir() / "templates" / "config.toml"
         if config_source == "bundled"
-        else Path(__file__).resolve().parents[1] / ".factory" / "config.toml"
+        else Path(__file__).resolve().parents[1] / ".factory" / "config.yaml"
     )
     cfg = FactoryConfig.from_file(config_path)
 
