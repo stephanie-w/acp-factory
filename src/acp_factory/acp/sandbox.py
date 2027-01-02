@@ -36,9 +36,15 @@ _PODMAN_TLS_RO_DIRS: tuple[str, ...] = (
 
 _ENV_VAR_RE = re.compile(r"\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))")
 _PYTHON_EXE_NAME_RE = re.compile(r"^python(?:3(?:\.\d+)?)?t?$")
-_PYTHON_TOOLCHAIN_ROOT_RE = re.compile(
-    r"(?:^|[-_.])(?:uv|python|cpython|pypy|venv)(?:$|[-_.\d])|^\d+\.\d+",
-    re.IGNORECASE,
+_KNOWN_PYTHON_TOOLCHAIN_REL_ROOTS: tuple[tuple[str, ...], ...] = (
+    (".local", "share", "uv"),
+    (".pyenv",),
+    (".local", "share", "mise"),
+    (".asdf",),
+    ("miniconda3",),
+    ("anaconda3",),
+    ("miniforge3",),
+    ("mambaforge",),
 )
 
 _DEFAULT_AGENT_RW_PATHS: dict[str, tuple[str, ...]] = {
@@ -268,9 +274,7 @@ def _is_valid_python_toolchain_target(
         return False
     if _is_under_any(target, system_roots):
         return False
-    if _is_under_any(target, allowed_roots):
-        return True
-    return bool(_PYTHON_TOOLCHAIN_ROOT_RE.search(install_root.name))
+    return _is_under_any(target, allowed_roots)
 
 
 def _collect_uv_python_dirs(
@@ -298,7 +302,9 @@ def _collect_uv_python_dirs(
     if custom_uv_root is not None:
         _add(custom_uv_root)
 
-    allowed_roots: list[Path] = [home / ".local" / "share" / "uv"]
+    allowed_roots: list[Path] = [
+        home.joinpath(*parts) for parts in _KNOWN_PYTHON_TOOLCHAIN_REL_ROOTS
+    ]
     if custom_uv_root is not None:
         allowed_roots.append(custom_uv_root.resolve())
     allowed_root_tuple = tuple(allowed_roots)
